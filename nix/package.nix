@@ -32,7 +32,7 @@
 }:
 
 let
-  version = "0.0.21-alpha";
+  version = "0.0.22-alpha";
 
   # Maps each Nix system to its release-asset arch token and the tarball sha256.
   # VERSION BUMP: bump `version`, then `nix store prefetch-file <url>` per arch
@@ -40,11 +40,11 @@ let
   arches = {
     "x86_64-linux" = {
       arch = "amd64";
-      hash = "sha256-Ptd3YYZGMtc7+/fXc9xP1Pj/z8pcVd864QC1h7VuPJc=";
+      hash = "sha256-hvu5nEmOhK5sRj1ZTdz5VEPdjJjiKwIFcQx7yXkFhDc=";
     };
     "aarch64-linux" = {
       arch = "arm64";
-      hash = "sha256-nMaml5e+Wyo2zU+lSQbsmmDDYVBPeIIvJ4UCsWQh7bk=";
+      hash = "sha256-bZcDqgIt/o8HJKqRi8ZHdkEioseRRe2wtTjVXuCGzC0=";
     };
   };
 
