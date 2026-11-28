@@ -187,7 +187,7 @@ pub(crate) fn forward(event: &PlayerEvent, owner: LoadOrigin) {
         PlayerEvent::AudioDevices(..)
         | PlayerEvent::MediaFormat { .. }
         | PlayerEvent::Version(..)
-        | PlayerEvent::VolumeSync(..) => None,
+        | PlayerEvent::VolumeSync { .. } => None,
         // An internal re-arm instruction, not a transport transition: whatever it re-arms
         // to announces itself with its own `StateChange`.
         PlayerEvent::ReplayRequest { .. } => None,

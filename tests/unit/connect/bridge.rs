@@ -202,7 +202,10 @@ fn events_of_a_track() -> Vec<PlayerEvent> {
             position: None,
             play: true,
         },
-        PlayerEvent::VolumeSync(50.0),
+        PlayerEvent::VolumeSync {
+            level: 50.0,
+            muted: false,
+        },
     ]);
     events
 }

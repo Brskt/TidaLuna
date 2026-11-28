@@ -67,7 +67,7 @@ fn the_level_an_unmute_restores_follows_every_way_of_muting() {
 async fn a_level_the_os_mixer_reported_is_the_one_a_mute_restores() {
     let player = silent_player();
     player.set_volume(70.0, None).expect("thread alive");
-    player.note_volume(30.0);
+    player.note_session(30.0, false);
 
     player.set_mute(true).expect("thread alive");
     let unmuted = player.set_mute(false).expect("thread alive");
@@ -130,7 +130,7 @@ async fn a_controllers_level_is_reported_as_the_newer_one() {
 async fn an_os_mixer_move_is_reported_as_the_newer_level() {
     let player = silent_player();
     player.set_volume(70.0, None).expect("thread alive");
-    let level = player.note_volume(25.0);
+    let level = player.note_session(25.0, false);
     assert!(level.report().chosen);
     assert!(!player.output_level().admits(Some(0)));
 }
@@ -220,7 +220,7 @@ async fn an_os_mixer_level_survives_a_restart() {
     let dir = tempfile::tempdir().expect("temp dir");
     let first = launch(dir.path());
     first.player.set_volume(70.0, None).expect("thread alive");
-    first.player.note_volume(25.0);
+    first.player.note_session(25.0, false);
     first.quit();
 
     assert_eq!(

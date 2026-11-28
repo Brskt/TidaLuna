@@ -36,8 +36,9 @@ impl Volume {
 
 /// The level the output plays at, and the one an unmute gives back.
 ///
-/// Muted is a level of zero and nothing else: a Connect `setMute` carries no level, and an
-/// unmute restores the last audible one, whoever set it. No mute flag can go stale behind it.
+/// Muted is a level of zero and nothing else: a Connect `setMute` and a Windows mixer mute carry
+/// no level, and an unmute restores the last audible one, whoever set it. No mute flag can go
+/// stale behind it.
 ///
 /// One level for the install, whichever TIDAL account a page loads: once anyone chose it
 /// (`chosen`), the page takes it instead of TIDAL's per-account restore. A page level decided
@@ -155,7 +156,8 @@ impl OutputLevel {
         self.stamp(by);
     }
 
-    /// Only a Connect controller mutes: TIDAL's own mute reaches Rust as a level of zero.
+    /// A Connect controller or the Windows mixer mutes; TIDAL's own mute reaches Rust as a level
+    /// of zero.
     fn mute(&mut self) {
         self.volume = Volume(0.0);
         self.stamp(LevelWriter::Remote);
@@ -274,11 +276,15 @@ impl Player {
         Ok(*level)
     }
 
-    /// The OS mixer moved this app's session. The thread already plays that level: it is only
-    /// recorded, and the frontend adopts it without sending it back.
-    pub fn note_volume(&self, volume: f64) -> OutputLevel {
+    /// The OS mixer moved or muted this app's session. The thread already plays that: it is only
+    /// recorded, a mute keeping `volume` as the level an unmute gives back, and the frontend
+    /// adopts it without sending it back.
+    pub fn note_session(&self, volume: f64, muted: bool) -> OutputLevel {
         let mut level = self.output_level.lock().unwrap_or_else(|e| e.into_inner());
         level.set(Volume::from_percent(volume), LevelWriter::Remote);
+        if muted {
+            level.mute();
+        }
         self.keep(*level);
         *level
     }

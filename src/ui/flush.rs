@@ -350,8 +350,8 @@ pub(crate) fn handle_player_event(event: PlayerEvent, owner: crate::player::Load
                     ));
                 }
             }
-            PlayerEvent::VolumeSync(v) => {
-                let level = state.player.note_volume(v);
+            PlayerEvent::VolumeSync { level, muted } => {
+                let level = state.player.note_session(level, muted);
                 state
                     .pending_player_events
                     .push(PlayerBridgeEvent::volume(&level.report()));

@@ -59,16 +59,30 @@ impl Drop for ComGuard {
     }
 }
 
+/// A session's two settings: Windows mutes without touching the level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionState {
+    pub level: f32,
+    pub muted: bool,
+}
+
+impl SessionState {
+    /// The level the session plays at, which is the app's: 0 when muted.
+    pub fn effective(self) -> f32 {
+        if self.muted { 0.0 } else { self.level }
+    }
+}
+
 #[implement(IAudioSessionEvents)]
 struct VolumeCallback {
-    tx: mpsc::Sender<f64>,
+    tx: mpsc::Sender<SessionState>,
 }
 
 impl IAudioSessionEvents_Impl for VolumeCallback_Impl {
     fn OnSimpleVolumeChanged(
         &self,
         newvolume: f32,
-        _newmute: BOOL,
+        newmute: BOOL,
         eventcontext: *const GUID,
     ) -> Result<()> {
         if !eventcontext.is_null() {
@@ -77,8 +91,10 @@ impl IAudioSessionEvents_Impl for VolumeCallback_Impl {
                 return Ok(());
             }
         }
-        let level = (newvolume * 100.0) as f64;
-        let _ = self.tx.send(level);
+        let _ = self.tx.send(SessionState {
+            level: newvolume,
+            muted: newmute.as_bool(),
+        });
         Ok(())
     }
 
@@ -130,7 +146,7 @@ pub struct VolumeSync {
 }
 
 impl VolumeSync {
-    pub fn new(output: &OpenOutput, tx: mpsc::Sender<f64>) -> Result<Self> {
+    pub fn new(output: &OpenOutput, tx: mpsc::Sender<SessionState>) -> Result<Self> {
         unsafe {
             let dev_enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -169,15 +185,27 @@ impl VolumeSync {
         &self.endpoint
     }
 
+    /// The session at the app's level, unmuted when that level is audible: the app's mute is a
+    /// level of 0, which leaves a mixer's mute as it was. Level first: unmuting first plays the
+    /// old level. An error can come after the level was written, which a caller must not assume.
     pub fn set(&self, level: f32) -> Result<()> {
         unsafe {
             self.simple_volume
-                .SetMasterVolume(level, &TIDALUNAR_VOLUME_GUID)
+                .SetMasterVolume(level, &TIDALUNAR_VOLUME_GUID)?;
+            if level > 0.0 {
+                self.simple_volume.SetMute(false, &TIDALUNAR_VOLUME_GUID)?;
+            }
         }
+        Ok(())
     }
 
-    pub fn get(&self) -> Result<f32> {
-        unsafe { self.simple_volume.GetMasterVolume() }
+    pub fn state(&self) -> Result<SessionState> {
+        unsafe {
+            Ok(SessionState {
+                level: self.simple_volume.GetMasterVolume()?,
+                muted: self.simple_volume.GetMute()?.as_bool(),
+            })
+        }
     }
 }
 

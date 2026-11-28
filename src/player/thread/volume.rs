@@ -1,6 +1,6 @@
 use super::PlayerThread;
 #[cfg(target_os = "windows")]
-use crate::platform::volume_sync::{OpenOutput, VolumeSync};
+use crate::platform::volume_sync::{OpenOutput, SessionState, VolumeSync};
 use crate::player::PlayerEvent;
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(target_os = "windows")]
@@ -85,35 +85,39 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
-    /// Each event carries the session's level, in percent: the last one says it all.
+    /// Each event carries the session's whole state, level and mute: the last one says it all.
     #[cfg(target_os = "windows")]
-    fn take_session_event(&self) -> Option<f64> {
+    fn take_session_event(&self) -> Option<SessionState> {
         self.volume_rx.as_ref()?.try_iter().last()
     }
 
-    /// The level is read live, which no queued event can outdate; a stale binding is not read and
-    /// its last event says the level. A failed read records nothing: an event can be Windows
-    /// restating the level after a reroute.
+    /// The state is read live, which no queued event can outdate; a stale binding is not read and
+    /// its last event says the state. A failed read records nothing: an event can be Windows
+    /// restating the state after a reroute. A mute is a move to 0, the level kept to unmute to.
     #[cfg(target_os = "windows")]
-    fn record_session_level(&mut self, event: f64, stale: bool) {
-        let level = if stale {
-            Some((event / 100.0) as f32)
+    fn record_session_level(&mut self, event: SessionState, stale: bool) {
+        let state = if stale {
+            Some(event)
         } else {
-            self.volume_sync.as_ref().and_then(|vs| vs.get().ok())
+            self.volume_sync.as_ref().and_then(|vs| vs.state().ok())
         };
-        let Some(level) = level else {
+        let Some(state) = state else {
             return;
         };
-        if (level - f32::from_bits(self.last_volume.load(Relaxed))).abs() < SAME_LEVEL {
+        let effective = state.effective();
+        if (effective - f32::from_bits(self.last_volume.load(Relaxed))).abs() < SAME_LEVEL {
             return;
         }
-        self.own_level(level);
-        self.report_session(level);
+        self.own_level(effective);
+        self.report_session(state);
     }
 
     #[cfg(target_os = "windows")]
-    fn report_session(&self, level: f32) {
-        (self.callback)(PlayerEvent::VolumeSync((level * 100.0) as f64));
+    fn report_session(&self, state: SessionState) {
+        (self.callback)(PlayerEvent::VolumeSync {
+            level: (state.level * 100.0) as f64,
+            muted: state.muted,
+        });
     }
 
     /// Bind the session of the stream that plays now. A binding left behind is never called: its
@@ -166,15 +170,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 app_vol * 100.0
             );
         } else {
-            // Cold start, no level anywhere: the session's persisted level becomes the app's.
-            match vs.get() {
+            // Cold start, no level anywhere: the session's persisted level and mute become the
+            // app's; a session the user left muted stays silent.
+            match vs.state() {
                 Ok(initial) => {
-                    self.own_level(initial);
+                    self.own_level(initial.effective());
                     self.report_session(initial);
                     self.volume.store(f32::to_bits(1.0), Relaxed);
                     crate::vprintln!(
-                        "[VOLUME] Session sync active, initial level: {:.0}%",
-                        initial * 100.0
+                        "[VOLUME] Session sync active, initial level: {:.0}%{}",
+                        initial.level * 100.0,
+                        if initial.muted { " (muted)" } else { "" }
                     );
                 }
                 Err(e) => {
@@ -234,6 +240,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         self.volume.store(f32::to_bits(level), Relaxed);
         if let Err(e) = vs.set(1.0) {
+            // The level may be at 1.0 already, with only the unmute failed: back to the app's.
+            let _ = vs.set(level);
             self.volume.store(f32::to_bits(1.0), Relaxed);
             if let Some(ref muted) = self.cpal_muted {
                 muted.store(false, Relaxed);

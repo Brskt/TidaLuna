@@ -223,8 +223,12 @@ pub enum PlayerEvent {
         position: Option<f64>,
         play: bool,
     },
+    /// The Windows mixer moved or muted the app's session; `level` is a percentage.
     #[cfg_attr(all(not(target_os = "windows"), not(test)), expect(dead_code))]
-    VolumeSync(f64),
+    VolumeSync {
+        level: f64,
+        muted: bool,
+    },
 }
 
 pub(super) enum PlayerCommand {

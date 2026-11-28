@@ -343,7 +343,7 @@ pub(super) struct PlayerThread<F> {
     #[cfg(target_os = "windows")]
     volume_sync: Option<crate::platform::volume_sync::VolumeSync>,
     #[cfg(target_os = "windows")]
-    volume_rx: Option<mpsc::Receiver<f64>>,
+    volume_rx: Option<mpsc::Receiver<crate::platform::volume_sync::SessionState>>,
     #[cfg(target_os = "windows")]
     volume_sync_enabled: bool,
     #[cfg(target_os = "windows")]
