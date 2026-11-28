@@ -454,7 +454,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return false;
         };
 
-        self.cpal_stream = Some(stream);
+        self.cpal_stream = Some(super::OpenStream {
+            stream,
+            #[cfg(target_os = "windows")]
+            output: self.open_output(&device),
+        });
         self.decode_cmd_tx = Some(decode_cmd_tx);
         self.decode_event_rx = Some(decode_event_rx);
         self.decode_handle = Some(decode_handle);
@@ -469,12 +473,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.pending_resume_seek = Some(queued);
         }
 
-        // Volume sync: only init once - rebinding at each track causes drift because
-        // the PID-based session lookup can pick a stale/wrong session during transitions.
-        // Re-init happens on device switch (device.rs) or toggle (handle_set_volume_sync).
+        // A first bind, or a binding the new stream left behind (another device, or a default
+        // Windows moved while no signal reached the player).
         #[cfg(target_os = "windows")]
         if self.volume_sync.is_none() {
             self.init_volume_sync();
+        } else {
+            self.rebind_stale_session();
         }
 
         // Pre-seek

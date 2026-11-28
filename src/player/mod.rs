@@ -92,10 +92,6 @@ pub struct Player {
 
 pub(crate) use crate::util::fmt::{format_bytes, format_ms, short_id};
 
-// Gated: its only caller outside `player` is Windows-only, and clippy denies an unused re-export.
-#[cfg(target_os = "windows")]
-pub(crate) use thread::output::is_default_selector;
-
 impl Player {
     #[cfg(test)]
     pub fn new<F>(callback: F, rt_handle: tokio::runtime::Handle) -> Self

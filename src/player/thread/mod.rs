@@ -120,25 +120,30 @@ enum DecodeEvent {
     },
 }
 
+/// The shared stream with what it plays on, dropped together: the identity cannot outlive it.
+struct OpenStream {
+    stream: cpal::Stream,
+    /// What the session sync binds; `None` when the endpoint could not be read (software gain).
+    #[cfg(target_os = "windows")]
+    output: Option<crate::platform::volume_sync::OpenOutput>,
+}
+
 pub(super) struct PlayerThread<F> {
     cmd_rx: mpsc::Receiver<PlayerCommand>,
     callback: F,
     // Audio output
-    cpal_stream: Option<cpal::Stream>,
+    cpal_stream: Option<OpenStream>,
     volume: Arc<AtomicU32>, // f32 bits stored as u32
-    // The app's authoritative volume (f32 bits): written by handle_set_volume on
-    // every user/echoed change, seeded with a restored level or else adopted from the
-    // session at cold start (see volume_baseline_established). The sole seed source for
-    // the exclusive/ASIO digital gain, never a live GetMasterVolume() query, which can
-    // be a fresh 1.0.
+    // The app's volume (f32 bits), only written by own_level, seeded with a restored level or
+    // 1.0. What a switch seeds the exclusive/ASIO digital gain from, never a live
+    // GetMasterVolume() query, which can be a fresh 1.0.
     #[cfg(target_os = "windows")]
     last_volume: Arc<AtomicU32>,
     // Digital gain for the exclusive WASAPI render (it bypasses the OS mixer).
     #[cfg(target_os = "windows")]
     exclusive_gain: Arc<AtomicU32>,
-    // True once a session baseline was adopted (cold start), or from the start when a level
-    // was restored. From then on, (re-)inits assert last_volume into the session rather than
-    // adopt its level.
+    // The app owns a level: restored, set, moved on the mixer, or adopted at cold start. From
+    // then on, (re-)inits assert last_volume into the session rather than adopt its level.
     #[cfg(target_os = "windows")]
     volume_baseline_established: bool,
     // Decode thread
@@ -668,15 +673,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.poll_asio_teardown();
 
             #[cfg(target_os = "windows")]
-            if let Some(ref rx) = self.volume_rx {
-                let mut last = None;
-                while let Ok(v) = rx.try_recv() {
-                    last = Some(v);
-                }
-                if let Some(v) = last {
-                    (self.callback)(PlayerEvent::VolumeSync(v));
-                }
-            }
+            self.drain_session_events();
 
             #[cfg(target_os = "windows")]
             if self.pending_unmute
@@ -765,6 +762,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             #[cfg(target_os = "windows")]
             PlayerCommand::DefaultOutputChanged => {
                 self.reopen_lost_default_output();
+                self.rebind_stale_session();
             }
             PlayerCommand::SetAudioDevice { id, mode } => {
                 self.handle_set_audio_device(id, mode);

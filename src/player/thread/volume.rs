@@ -1,17 +1,29 @@
 use super::PlayerThread;
+#[cfg(target_os = "windows")]
+use crate::platform::volume_sync::{OpenOutput, VolumeSync};
 use crate::player::PlayerEvent;
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(target_os = "windows")]
 use std::sync::mpsc;
 
+/// A session level this close to the app's is the one it already plays: f32 rounding, no move.
+#[cfg(target_os = "windows")]
+const SAME_LEVEL: f32 = 1e-4;
+
 impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     pub(super) fn handle_set_volume(&mut self, vol: crate::player::Volume) {
         let vol_f32 = vol.as_gain();
-        // Record the real UI level on every path (incl. the session-sync Ok path
-        // below, which pins self.volume to 1.0). The reliable seed for the
-        // exclusive digital gain when volume_sync.get() later fails on switch.
+        // The session takes this level, over any mixer move queued before it.
         #[cfg(target_os = "windows")]
-        self.last_volume.store(f32::to_bits(vol_f32), Relaxed);
+        {
+            if let Some(ref rx) = self.volume_rx {
+                rx.try_iter().for_each(drop);
+            }
+            // Never through a binding the stream left: Windows answers that call by copying the
+            // old level onto the new session and reporting it as a mixer move.
+            self.rebind_stale_session();
+            self.own_level(vol_f32);
+        }
         // Exclusive and ASIO bypass the OS session mixer; drive the shared digital
         // gain (the ASIO control thread reads the same cell as the WASAPI render).
         #[cfg(target_os = "windows")]
@@ -20,152 +32,226 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         #[cfg(target_os = "windows")]
         if let Some(ref vs) = self.volume_sync {
-            match vs.set(vol_f32) {
-                Ok(()) => {
-                    self.volume.store(f32::to_bits(1.0), Relaxed);
-                    return;
-                }
-                Err(_) => {
-                    crate::vprintln!("[VOLUME] Session set failed, falling back to software gain");
-                }
+            if vs.set(vol_f32).is_ok() {
+                self.volume.store(f32::to_bits(1.0), Relaxed);
+                return;
             }
-            self.volume_sync = None;
-            self.volume_rx = None;
+            crate::vprintln!("[VOLUME] Session set failed, falling back to software gain");
+            self.drop_volume_sync();
+            return;
         }
         self.volume.store(f32::to_bits(vol_f32), Relaxed);
     }
 
+    /// The app's level from here on: (re-)inits assert it rather than adopt the session's.
+    #[cfg(target_os = "windows")]
+    fn own_level(&mut self, gain: f32) {
+        self.last_volume.store(f32::to_bits(gain), Relaxed);
+        self.volume_baseline_established = true;
+    }
+
+    /// What a stream opened on `device` plays on: the class of the request the open resolved, or
+    /// the device's endpoint id. A default stream's id is a snapshot of the default Windows then
+    /// moves it away from, so it is never recorded.
+    #[cfg(target_os = "windows")]
+    pub(super) fn open_output(&self, device: &cpal::Device) -> Option<OpenOutput> {
+        use cpal::traits::DeviceTrait;
+        if self.output_is_default {
+            return Some(OpenOutput::SystemDefault);
+        }
+        device.id().ok().map(|id| OpenOutput::Endpoint(id.1))
+    }
+
+    /// The bound session is no longer where the open stream plays: another device, or a default
+    /// Windows moved. A call on it then copies its level onto the stream's new session.
+    #[cfg(target_os = "windows")]
+    fn session_is_stale(&self) -> bool {
+        let Some(vs) = self.volume_sync.as_ref() else {
+            return false;
+        };
+        self.cpal_stream
+            .as_ref()
+            .and_then(|open| open.output.as_ref())
+            .and_then(OpenOutput::endpoint)
+            .is_some_and(|now| now != vs.endpoint())
+    }
+
+    /// A Windows mixer move on the app's session is the user's own: it becomes the app's level.
+    #[cfg(target_os = "windows")]
+    pub(super) fn drain_session_events(&mut self) {
+        if let Some(event) = self.take_session_event() {
+            let stale = self.session_is_stale();
+            self.record_session_level(event, stale);
+        }
+    }
+
+    /// Each event carries the session's level, in percent: the last one says it all.
+    #[cfg(target_os = "windows")]
+    fn take_session_event(&self) -> Option<f64> {
+        self.volume_rx.as_ref()?.try_iter().last()
+    }
+
+    /// The level is read live, which no queued event can outdate; a stale binding is not read and
+    /// its last event says the level. A failed read records nothing: an event can be Windows
+    /// restating the level after a reroute.
+    #[cfg(target_os = "windows")]
+    fn record_session_level(&mut self, event: f64, stale: bool) {
+        let level = if stale {
+            Some((event / 100.0) as f32)
+        } else {
+            self.volume_sync.as_ref().and_then(|vs| vs.get().ok())
+        };
+        let Some(level) = level else {
+            return;
+        };
+        if (level - f32::from_bits(self.last_volume.load(Relaxed))).abs() < SAME_LEVEL {
+            return;
+        }
+        self.own_level(level);
+        self.report_session(level);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn report_session(&self, level: f32) {
+        (self.callback)(PlayerEvent::VolumeSync((level * 100.0) as f64));
+    }
+
+    /// Bind the session of the stream that plays now. A binding left behind is never called: its
+    /// pending moves are taken from their events, and it is dropped after the new session holds
+    /// the app's level.
     #[cfg(target_os = "windows")]
     pub(super) fn init_volume_sync(&mut self) {
         if self._com_guard.is_none() || !self.volume_sync_enabled {
             return;
         }
-
-        let device_id = self.current_device_id.as_deref().unwrap_or("default");
+        let stale = self.session_is_stale();
+        if let Some(event) = self.take_session_event() {
+            self.record_session_level(event, stale);
+        }
+        let Some(output) = self
+            .cpal_stream
+            .as_ref()
+            .and_then(|open| open.output.clone())
+        else {
+            crate::vprintln!("[VOLUME] Output endpoint unknown, using software gain");
+            self.drop_volume_sync();
+            return;
+        };
 
         let (tx, rx) = mpsc::channel();
-        match crate::platform::volume_sync::VolumeSync::new(device_id, tx) {
-            Ok(vs) => {
-                if self.volume_baseline_established {
-                    // Re-init (mode/device switch), or a first init after a restored
-                    // level (`PlayerThread::new`): assert our known level into the
-                    // (possibly fresh) session instead of adopting its GetMasterVolume.
-                    // A never-set session reports 1.0 by default (MS docs), which would
-                    // poison last_volume to full scale and blast the exclusive/ASIO gain.
-                    let app_vol = f32::from_bits(self.last_volume.load(Relaxed));
-                    if let Err(e) = vs.set(app_vol) {
-                        // Failed re-assert: do NOT trust the session (a never-set one
-                        // sits at 1.0) and do NOT commit sync. Fall back to software
-                        // gain at the app's level: same policy as the re-enable path
-                        // in handle_set_volume_sync.
-                        self.volume.store(f32::to_bits(app_vol), Relaxed);
-                        crate::vprintln!(
-                            "[VOLUME] Session re-assert failed: {e}; using software gain"
-                        );
-                        return;
-                    }
+        let vs = match VolumeSync::new(&output, tx) {
+            Ok(vs) => vs,
+            Err(e) => {
+                // A binding still on the stream's session keeps it; one left behind goes.
+                if stale {
+                    self.drop_volume_sync();
+                }
+                crate::vprintln!("[VOLUME] VolumeSync init failed: {e}, using software gain");
+                return;
+            }
+        };
+        if self.volume_baseline_established {
+            // The app's level goes to the new session: the level Windows keeps per endpoint
+            // never wins. A never-set session reports 1.0.
+            let app_vol = f32::from_bits(self.last_volume.load(Relaxed));
+            if let Err(e) = vs.set(app_vol) {
+                // A session at an unknown level: software gain at the app's level.
+                self.drop_volume_sync();
+                crate::vprintln!("[VOLUME] Session re-assert failed: {e}; using software gain");
+                return;
+            }
+            self.volume.store(f32::to_bits(1.0), Relaxed);
+            crate::vprintln!(
+                "[VOLUME] Session sync re-asserted at {:.0}%",
+                app_vol * 100.0
+            );
+        } else {
+            // Cold start, no level anywhere: the session's persisted level becomes the app's.
+            match vs.get() {
+                Ok(initial) => {
+                    self.own_level(initial);
+                    self.report_session(initial);
                     self.volume.store(f32::to_bits(1.0), Relaxed);
                     crate::vprintln!(
-                        "[VOLUME] Session sync re-asserted at {:.0}%",
-                        app_vol * 100.0
+                        "[VOLUME] Session sync active, initial level: {:.0}%",
+                        initial * 100.0
                     );
-                } else {
-                    // Cold start: adopt the persisted session volume as the baseline and
-                    // record it in last_volume directly (don't wait on the UI echo).
-                    match vs.get() {
-                        Ok(initial) => {
-                            self.last_volume.store(f32::to_bits(initial), Relaxed);
-                            self.volume_baseline_established = true;
-                            let level = (initial * 100.0) as f64;
-                            (self.callback)(PlayerEvent::VolumeSync(level));
-                            self.volume.store(f32::to_bits(1.0), Relaxed);
-                            crate::vprintln!(
-                                "[VOLUME] Session sync active, initial level: {:.0}%",
-                                level
-                            );
-                        }
-                        Err(e) => {
-                            crate::vprintln!(
-                                "[VOLUME] Initial get failed: {e}, disabling OS volume sync"
-                            );
-                            return;
-                        }
-                    }
                 }
-                self.volume_sync = Some(vs);
-                self.volume_rx = Some(rx);
-            }
-            Err(e) => {
-                crate::vprintln!("[VOLUME] VolumeSync init failed: {e}, using software gain");
+                Err(e) => {
+                    crate::vprintln!("[VOLUME] Initial get failed: {e}, disabling OS volume sync");
+                    return;
+                }
             }
         }
+        self.volume_sync = Some(vs);
+        self.volume_rx = Some(rx);
+    }
+
+    /// Rebind when the open stream left the bound session: until then a stream Windows rerouted
+    /// plays at the level Windows keeps for the new endpoint, not the app's.
+    #[cfg(target_os = "windows")]
+    pub(super) fn rebind_stale_session(&mut self) {
+        if self.session_is_stale() {
+            self.init_volume_sync();
+        }
+    }
+
+    /// Leave session sync for software gain at the app's level; the next load binds again.
+    #[cfg(target_os = "windows")]
+    fn drop_volume_sync(&mut self) {
+        self.volume_sync = None;
+        self.volume_rx = None;
+        let app_vol = self.last_volume.load(Relaxed);
+        self.volume.store(app_vol, Relaxed);
     }
 
     #[cfg(target_os = "windows")]
     pub(super) fn handle_set_volume_sync(&mut self, enabled: bool) {
+        if !enabled {
+            // While still enabled, which init needs: the calls below must not reach a binding
+            // the stream left.
+            self.rebind_stale_session();
+        }
         self.volume_sync_enabled = enabled;
         if enabled {
-            if self.cpal_stream.is_some() && self._com_guard.is_some() {
-                let app_vol = f32::from_bits(self.volume.load(Relaxed));
-                let device_id = self.current_device_id.as_deref().unwrap_or("default");
-                let (tx, rx) = mpsc::channel();
-                match crate::platform::volume_sync::VolumeSync::new(device_id, tx) {
-                    Ok(vs) => {
-                        if let Err(e) = vs.set(app_vol) {
-                            crate::vprintln!(
-                                "[VOLUME] set failed on re-enable: {e}, staying on software gain"
-                            );
-                            return;
-                        }
-                        self.volume.store(f32::to_bits(1.0), Relaxed);
-                        self.volume_sync = Some(vs);
-                        self.volume_rx = Some(rx);
-                        crate::vprintln!(
-                            "[VOLUME] Session sync re-enabled at {:.0}%",
-                            app_vol * 100.0
-                        );
-                    }
-                    Err(e) => {
-                        crate::vprintln!("[VOLUME] VolumeSync init failed on re-enable: {e}");
-                    }
-                }
+            // A shared stream binds now; without one, the next load does.
+            if self.cpal_stream.is_some() {
+                self.init_volume_sync();
             }
-        } else if let Some(ref vs) = self.volume_sync {
-            let level = match vs.get() {
-                Ok(l) => l,
-                Err(e) => {
-                    crate::vprintln!("[VOLUME] Cannot disable sync: get() failed: {e}");
-                    self.volume_sync_enabled = true;
-                    return;
-                }
-            };
-            // Mute cpal: the audio buffer has samples produced with software_gain=1.0.
-            // Setting session to 1.0 would spike those to max. Muting lets at least
-            // one callback drain the stale buffer before unmute (via mute_ack).
-            if let Some(ref muted) = self.cpal_muted {
-                muted.store(true, Relaxed);
-            }
-            self.volume.store(f32::to_bits(level), Relaxed);
-            if let Err(e) = vs.set(1.0) {
-                self.volume.store(f32::to_bits(1.0), Relaxed);
-                if let Some(ref muted) = self.cpal_muted {
-                    muted.store(false, Relaxed);
-                }
-                crate::vprintln!("[VOLUME] Cannot disable sync: set(1.0) failed: {e}");
-                self.volume_sync_enabled = true;
-                return;
-            }
-            if let Some(ref ack) = self.cpal_mute_ack {
-                ack.store(false, Relaxed);
-            }
-            self.pending_unmute = true;
-            self.volume_sync = None;
-            self.volume_rx = None;
-            crate::vprintln!(
-                "[VOLUME] Session sync disabled, transferred {:.0}% to software gain",
-                level * 100.0
-            );
+            return;
         }
+        // The mixer's last move is the level software gain takes over.
+        self.drain_session_events();
+        let Some(ref vs) = self.volume_sync else {
+            return;
+        };
+        let level = f32::from_bits(self.last_volume.load(Relaxed));
+        // Mute cpal: the audio buffer has samples produced with software_gain=1.0.
+        // Setting session to 1.0 would spike those to max. Muting lets at least
+        // one callback drain the stale buffer before unmute (via mute_ack).
+        if let Some(ref muted) = self.cpal_muted {
+            muted.store(true, Relaxed);
+        }
+        self.volume.store(f32::to_bits(level), Relaxed);
+        if let Err(e) = vs.set(1.0) {
+            self.volume.store(f32::to_bits(1.0), Relaxed);
+            if let Some(ref muted) = self.cpal_muted {
+                muted.store(false, Relaxed);
+            }
+            crate::vprintln!("[VOLUME] Cannot disable sync: set(1.0) failed: {e}");
+            self.volume_sync_enabled = true;
+            return;
+        }
+        if let Some(ref ack) = self.cpal_mute_ack {
+            ack.store(false, Relaxed);
+        }
+        self.pending_unmute = true;
+        self.volume_sync = None;
+        self.volume_rx = None;
+        crate::vprintln!(
+            "[VOLUME] Session sync disabled, transferred {:.0}% to software gain",
+            level * 100.0
+        );
     }
 }
 

@@ -13,7 +13,7 @@ use super::{Change, Signal};
 
 /// The official engine's policy, read from its binary: a device added, removed or made active
 /// re-lists; a disable, a default change and a property change list nothing. A default change
-/// still retries an armed reopen of a lost default.
+/// still retries an armed reopen of a lost default, and rebinds a sync left on the old default.
 #[implement(IMMNotificationClient)]
 struct EndpointWatcher {
     signal: Signal,

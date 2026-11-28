@@ -1,6 +1,6 @@
 //! Tells the player thread the output devices changed, for a fresh page list: on a device added,
 //! removed or made active, as the official engine; a selected device's loss comes from its stream.
-//! A Windows default change lists nothing: it retries a lost default's reopen.
+//! A Windows default change lists nothing: it retries a lost default's reopen and rebinds the sync.
 
 #[cfg(target_os = "linux")]
 mod linux;

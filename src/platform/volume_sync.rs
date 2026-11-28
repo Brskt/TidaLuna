@@ -1,17 +1,27 @@
 use std::sync::mpsc;
 
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::*;
 
-// PKEY_Device_FriendlyName: {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14
-const PKEY_DEVICE_FRIENDLY_NAME: windows::Win32::Foundation::PROPERTYKEY =
-    windows::Win32::Foundation::PROPERTYKEY {
-        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
-        pid: 14,
-    };
+/// The output an open shared stream plays on, which a session binding must target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenOutput {
+    /// cpal's virtual default: Windows reroutes it, so its endpoint is asked for each time.
+    SystemDefault,
+    /// A pinned endpoint, by its IMMDevice id.
+    Endpoint(String),
+}
+
+impl OpenOutput {
+    /// The endpoint the stream plays on now; `None` when Windows cannot say.
+    pub fn endpoint(&self) -> Option<String> {
+        match self {
+            Self::SystemDefault => default_output_endpoint(),
+            Self::Endpoint(id) => Some(id.clone()),
+        }
+    }
+}
 
 const TIDALUNAR_VOLUME_GUID: GUID = GUID::from_u128(0x5449_4441_4c55_4e41_5256_4f4c_5359_4e43);
 
@@ -115,21 +125,26 @@ pub struct VolumeSync {
     simple_volume: ISimpleAudioVolume,
     session_ctl: IAudioSessionControl,
     _callback: IAudioSessionEvents,
+    /// The endpoint whose session this is: a session never follows a default Windows moves.
+    endpoint: String,
 }
 
 impl VolumeSync {
-    pub fn new(device_id: &str, tx: mpsc::Sender<f64>) -> Result<Self> {
+    pub fn new(output: &OpenOutput, tx: mpsc::Sender<f64>) -> Result<Self> {
         unsafe {
             let dev_enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
 
-            // The default-device sentinels, as on the exclusive and cpal paths: looked up by
-            // name, "auto" failed with E_FAIL and dropped volume_sync.
-            let device = if crate::player::is_default_selector(device_id) || device_id.is_empty() {
-                dev_enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?
-            } else {
-                find_device_by_name(&dev_enumerator, device_id)?
+            let device = match output {
+                // The console role, which cpal's default stream and the device watch follow.
+                OpenOutput::SystemDefault => {
+                    dev_enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
+                }
+                OpenOutput::Endpoint(id) => {
+                    dev_enumerator.GetDevice(&HSTRING::from(id.as_str()))?
+                }
             };
+            let endpoint = endpoint_id(&device)?;
 
             // Get the default process-specific session (GUID_NULL, StreamFlags=0).
             // This matches standard WASAPI behavior and should match cpal's default session.
@@ -145,8 +160,13 @@ impl VolumeSync {
                 simple_volume,
                 session_ctl,
                 _callback: callback,
+                endpoint,
             })
         }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     pub fn set(&self, level: f32) -> Result<()> {
@@ -171,44 +191,19 @@ impl Drop for VolumeSync {
     }
 }
 
-unsafe fn find_device_by_name(enumerator: &IMMDeviceEnumerator, name: &str) -> Result<IMMDevice> {
-    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
-    let count = unsafe { collection.GetCount()? };
-
-    let mut found: Option<IMMDevice> = None;
-    let mut duplicates = 0u32;
-
-    for i in 0..count {
-        let device = unsafe { collection.Item(i)? };
-        if let Ok(friendly) = unsafe { get_device_friendly_name(&device) }
-            && friendly == name
-        {
-            if found.is_none() {
-                found = Some(device);
-            } else {
-                duplicates += 1;
-            }
-        }
+/// The endpoint Windows routes this process's default output to, per-app preference included.
+fn default_output_endpoint() -> Option<String> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        endpoint_id(&device).ok()
     }
-
-    if duplicates > 0 {
-        crate::vprintln!(
-            "[VOLUME] Warning: {} devices share the name \"{}\", using the first match",
-            duplicates + 1,
-            name
-        );
-    }
-
-    found.ok_or_else(|| {
-        windows::core::Error::new(
-            windows::Win32::Foundation::E_FAIL,
-            format!("No audio device found with name \"{}\"", name),
-        )
-    })
 }
 
-unsafe fn get_device_friendly_name(device: &IMMDevice) -> Result<String> {
-    let store: IPropertyStore = unsafe { device.OpenPropertyStore(STGM_READ)? };
-    let prop: PROPVARIANT = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME)? };
-    Ok(prop.to_string())
+unsafe fn endpoint_id(device: &IMMDevice) -> Result<String> {
+    let id = unsafe { device.GetId()? };
+    let text = unsafe { id.to_string() };
+    unsafe { CoTaskMemFree(Some(id.0 as *const _)) };
+    text.map_err(|_| Error::from(windows::Win32::Foundation::E_FAIL))
 }

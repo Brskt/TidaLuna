@@ -381,6 +381,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 .and_then(|tid| self.resume_store.get(tid))
         });
 
+        // A mixer move still queued is the level the gain below starts from; taken while the
+        // stream still says which endpoint the session is on.
+        self.drain_session_events();
         self.stop_decode();
         self.cpal_stream = None;
         self.cpal_stream_error = None;
@@ -481,6 +484,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 .and_then(|tid| self.resume_store.get(tid))
         });
 
+        // A mixer move still queued is the level the gain below starts from; taken while the
+        // stream still says which endpoint the session is on.
+        self.drain_session_events();
         self.stop_decode();
         self.cpal_stream = None;
         // Drop the shared-stream error flag too: a stale device-loss signal must not
@@ -848,9 +854,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return Err(kind);
         };
 
-        let stream = opened.stream;
-
-        self.cpal_stream = Some(stream);
+        self.cpal_stream = Some(super::OpenStream {
+            stream: opened.stream,
+            #[cfg(target_os = "windows")]
+            output: self.open_output(&device),
+        });
         // An output is open again: the loss that armed a reopen is behind it.
         self.reopen_default_on_arrival = false;
         self.decode_cmd_tx = Some(decode_cmd_tx);

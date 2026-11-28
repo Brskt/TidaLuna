@@ -313,8 +313,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // a stream: the old `else` arms were dead; a missing stream already surfaces as a
         // `DeviceError` from `recover_audio_device`, which runs instead of this. `stream.play()`
         // failing is the one real failure left and nothing else reports it. It is logged ungated.
-        if let Some(ref stream) = self.cpal_stream {
-            match stream.play() {
+        if let Some(ref open) = self.cpal_stream {
+            match open.stream.play() {
                 Ok(()) => crate::vprintln!("[PLAY]   cpal stream.play() OK"),
                 Err(e) => crate::verr!("[ERROR]  cpal stream.play() failed: {e}"),
             }
@@ -410,8 +410,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             }
         }
 
-        if let Some(ref stream) = self.cpal_stream {
-            let _ = stream.pause();
+        if let Some(ref open) = self.cpal_stream {
+            let _ = open.stream.pause();
         }
         if let Some(ref tx) = self.decode_cmd_tx {
             let _ = tx.send(DecodeCommand::Pause);

@@ -161,10 +161,15 @@ impl OutputLevel {
         self.stamp(LevelWriter::Remote);
     }
 
-    /// A no-op on the level while audible: it is then the last audible one already.
-    fn unmute(&mut self) {
+    /// A no-op while audible: the level is then the last audible one already, and an unmute of
+    /// it is nobody's choice. Returns whether the level changed.
+    fn unmute(&mut self) -> bool {
+        if !self.volume.is_silent() {
+            return false;
+        }
         self.volume = self.audible;
         self.stamp(LevelWriter::Remote);
+        true
     }
 }
 
@@ -261,8 +266,8 @@ impl Player {
         let mut level = self.output_level.lock().unwrap_or_else(|e| e.into_inner());
         if mute {
             level.mute();
-        } else {
-            level.unmute();
+        } else if !level.unmute() {
+            return Ok(*level);
         }
         self.keep(*level);
         self.send_cmd(PlayerCommand::SetVolume(level.volume()))?;
