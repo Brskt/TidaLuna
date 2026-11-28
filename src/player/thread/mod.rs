@@ -762,6 +762,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.handle_get_audio_devices(None);
                 self.reopen_lost_default_output();
             }
+            #[cfg(target_os = "windows")]
+            PlayerCommand::DefaultOutputChanged => {
+                self.reopen_lost_default_output();
+            }
             PlayerCommand::SetAudioDevice { id, mode } => {
                 self.handle_set_audio_device(id, mode);
             }

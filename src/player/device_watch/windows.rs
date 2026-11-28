@@ -4,44 +4,54 @@ use std::thread::JoinHandle;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::{PCWSTR, implement};
 
-use super::Signal;
+use super::{Change, Signal};
 
 /// The official engine's policy, read from its binary: a device added, removed or made active
-/// re-lists; a disable, a default change and a property change list nothing.
+/// re-lists; a disable, a default change and a property change list nothing. A default change
+/// still retries an armed reopen of a lost default.
 #[implement(IMMNotificationClient)]
 struct EndpointWatcher {
     signal: Signal,
 }
 
+/// cpal opens the console role's output default, and Windows calls once per role that changed.
+fn follows_default(flow: EDataFlow, role: ERole) -> bool {
+    flow == eRender && role == eConsole
+}
+
 impl IMMNotificationClient_Impl for EndpointWatcher_Impl {
     fn OnDeviceStateChanged(&self, _id: &PCWSTR, state: DEVICE_STATE) -> windows::core::Result<()> {
         if state == DEVICE_STATE_ACTIVE {
-            (self.signal)();
+            (self.signal)(Change::Devices);
         }
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
-        (self.signal)();
+        (self.signal)(Change::Devices);
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
-        (self.signal)();
+        (self.signal)(Change::Devices);
         Ok(())
     }
 
+    /// The id is not read: the handlers ask for the default when they run.
     fn OnDefaultDeviceChanged(
         &self,
-        _flow: EDataFlow,
-        _role: ERole,
+        flow: EDataFlow,
+        role: ERole,
         _id: &PCWSTR,
     ) -> windows::core::Result<()> {
+        if follows_default(flow, role) {
+            (self.signal)(Change::DefaultOutput);
+        }
         Ok(())
     }
 

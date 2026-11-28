@@ -273,6 +273,10 @@ pub(super) enum PlayerCommand {
     GetAudioDevices(Option<String>),
     /// The OS added, removed or activated an output: the page gets the fresh list unasked.
     DevicesChanged,
+    /// The output default moved: a lost default's reopen retries. No list goes out here; a device
+    /// arriving or leaving reports itself through `DevicesChanged`.
+    #[cfg(target_os = "windows")]
+    DefaultOutputChanged,
     SetAudioDevice {
         id: String,
         mode: OutputMode,

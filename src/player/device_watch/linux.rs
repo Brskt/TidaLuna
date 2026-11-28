@@ -4,7 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::thread::JoinHandle;
 
-use super::Signal;
+use super::{Change, Signal};
 
 /// ALSA, the host cpal lists from, names each card by a `controlC<n>` node in `/dev/snd`: a card
 /// added or removed creates or deletes exactly one.
@@ -128,10 +128,10 @@ impl Watcher {
             };
             match react(&buf[..read]) {
                 Reaction::Ignore => {}
-                Reaction::Relist => (self.signal)(),
+                Reaction::Relist => (self.signal)(Change::Devices),
                 Reaction::Rearm => {
                     self.arm_snd();
-                    (self.signal)();
+                    (self.signal)(Change::Devices);
                 }
             }
         }

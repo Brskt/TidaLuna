@@ -97,7 +97,7 @@ fn a_card_is_seen_whether_its_directory_existed_or_not() {
     let seen = snd.clone();
     let _watch = start_at(
         dev.path(),
-        std::sync::Arc::new(move || {
+        std::sync::Arc::new(move |_| {
             let _ = tx.send(cards(&seen));
         }),
     )

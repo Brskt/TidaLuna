@@ -205,8 +205,13 @@ impl Player {
     /// Started by the app only: a unit test's player registers nothing with the OS.
     pub(crate) fn start_device_watch(&self) {
         let tx = self.cmd_tx.clone();
-        let signal: device_watch::Signal = std::sync::Arc::new(move || {
-            let _ = tx.send(PlayerCommand::DevicesChanged);
+        let signal: device_watch::Signal = std::sync::Arc::new(move |change| {
+            let command = match change {
+                device_watch::Change::Devices => PlayerCommand::DevicesChanged,
+                #[cfg(target_os = "windows")]
+                device_watch::Change::DefaultOutput => PlayerCommand::DefaultOutputChanged,
+            };
+            let _ = tx.send(command);
         });
         match device_watch::start(signal) {
             Ok(watch) => {

@@ -7,7 +7,7 @@ use objc2_core_audio::{
     kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
 };
 
-use super::Signal;
+use super::{Change, Signal};
 
 /// The system's device list: it changes when a device is added or removed.
 const DEVICES: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
@@ -50,7 +50,7 @@ unsafe extern "C-unwind" fn on_devices(
 ) -> i32 {
     // SAFETY: `data` is the `Signal` the registration boxed, alive until it is removed.
     let signal = unsafe { &*data.cast::<Signal>() };
-    signal();
+    signal(Change::Devices);
     0
 }
 
