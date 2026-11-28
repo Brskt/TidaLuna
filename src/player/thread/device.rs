@@ -68,6 +68,15 @@ impl OpenBy {
     }
 }
 
+/// A rebuild whose open failed after its teardown had already run.
+struct Refused {
+    /// Already reported, unless the open was automatic.
+    kind: DeviceErrorKind,
+    /// The position heard before the teardown cleared a seek in flight, when no reported error
+    /// answers that seek: TIDAL meets a requested open's error with a STOP, which settles it.
+    unanswered_seek: Option<f64>,
+}
+
 /// How a mode switch brings back the track it tears down.
 ///
 /// The bytes in memory are asked first. A whole track restarts on them at the live position,
@@ -202,10 +211,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// and the rebuild installs it again, paused at its position. A released track whose rebuild is
     /// refused ends, else the listener's Play would meet nothing to resume.
     #[cfg(target_os = "windows")]
-    fn reuse_in_shared(&mut self, position: Option<f64>) {
+    fn reuse_in_shared(&mut self, position: Option<f64>, was_seeking: bool) {
         let released = !self.has_track;
-        self.seeking = false;
-        self.seek_target = None;
         let seek_to = self
             .take_user_seek_override()
             .or(position)
@@ -215,17 +222,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     .and_then(|tid| self.resume_store.get(tid))
             })
             .unwrap_or(0.0);
-        match self.rebuild_held_pipeline(seek_to, OpenBy::Request) {
+        match self.rebuild_held_pipeline(seek_to, OpenBy::Request, was_seeking) {
             Ok(()) => {}
-            Err(kind) if released => self.end_failed_track(
+            Err(refused) if released => self.end_failed_track(
                 "shared output refused a released track".into(),
                 MediaErrorCode::UnreadableFile,
-                Some(kind),
+                Some(refused.kind),
             ),
-            Err(kind) => {
+            Err(refused) => {
                 crate::vprintln!(
                     "[AUDIO] shared rebuild refused ({}); Play retries",
-                    kind.as_str()
+                    refused.kind.as_str()
                 )
             }
         }
@@ -362,6 +369,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Reaching here is a real shared/exclusive -> ASIO switch (the idempotent
         // re-assert and the per-track skip both return before the readers are retired).
         let was_playing = self.is_playing;
+        // Before stop_decode() clears it: a spawn refused below falls back to shared, which
+        // re-arms the seek this teardown cut.
+        let was_seeking = self.seeking;
         // The owning backend's live position first: mid-switch the old mode flag is
         // still true, and the cpal counter there reads a frozen shared offset.
         // resume_store is the cold fallback, 200ms-sampled, unwritten past decoder EOF.
@@ -411,7 +421,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     crate::vprintln!(
                         "[ASIO] spawn failed; rebuilding shared on the retained buffer"
                     );
-                    self.reuse_in_shared(position);
+                    self.reuse_in_shared(position, was_seeking);
                 }
                 // Still streaming: a window swap or a from-0 restart can pull bytes from under
                 // the decoder probe. The track is re-loaded instead, as the siblings do.
@@ -559,14 +569,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         // Reuse the retained buffer when the track is fully in memory: rebuild the
         // shared pipeline on it in place (the device-switch path), no network
-        // re-download and no idle stall. A seek killed mid-flight by the exclusive
-        // entry must not survive into the rebuilt pipeline (it would pin the poll
-        // loop at a ghost position): clear it first.
+        // re-download and no idle stall. A seek the exclusive handle never acked is
+        // re-armed there, and the rebuilt decoder's ack settles it.
         let was_playing = self.is_playing;
         match self.switch_rearm(retained) {
             SwitchRearm::Reuse(_) => {
                 crate::vprintln!("[AUDIO] Switched back to shared mode (retained buffer)");
-                self.reuse_in_shared(position);
+                self.reuse_in_shared(position, self.seeking);
             }
             // Still-streaming buffer: the exclusive reader parks it mid-range, and a
             // fresh shared load probes cleanly instead of blocking the player loop.
@@ -602,7 +611,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 crate::vprintln!(
                     "[AUDIO] Switched back to shared mode (from ASIO, retained buffer)"
                 );
-                self.reuse_in_shared(position);
+                self.reuse_in_shared(position, self.seeking);
             }
             SwitchRearm::Replay(retained) => {
                 crate::vprintln!("[AUDIO] Switched back to shared mode (from ASIO)");
@@ -636,28 +645,53 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if !self.has_track {
             return;
         }
-        if let Err(kind) = self.rebuild_held_pipeline(position, by) {
-            crate::vprintln!("[AUDIO] rebuild refused ({}); Play retries", kind.as_str());
+        if let Err(refused) = self.rebuild_held_pipeline(position, by, self.seeking) {
+            crate::vprintln!(
+                "[AUDIO] rebuild refused ({}); Play retries",
+                refused.kind.as_str()
+            );
+            self.answer_abandoned_seek(refused.unanswered_seek);
         }
     }
 
-    /// Rebuild the held buffer's pipeline at `position`. The error is the device failure
-    /// already reported, unless `by` keeps it silent.
-    fn rebuild_held_pipeline(&mut self, position: f64, by: OpenBy) -> Result<(), DeviceErrorKind> {
+    /// Rebuild the held buffer's pipeline at `position`. `was_seeking` is read before any
+    /// teardown, like `was_playing`: only a rebuild that interrupted a real transport seek may
+    /// re-announce one.
+    fn rebuild_held_pipeline(
+        &mut self,
+        position: f64,
+        by: OpenBy,
+        was_seeking: bool,
+    ) -> Result<(), Refused> {
         let was_playing = self.is_playing;
-        // Sampled before stop_decode() clears it, like was_playing: only a rebuild that
-        // interrupted a real transport seek may re-announce one.
-        let was_seeking = self.seeking;
+        // Before the open replaces the counter: a refused one answers its seek with this.
+        let heard = self.played_position_secs();
         self.stop_decode();
         self.cpal_stream = None;
         // After the drop, which joins cpal's thread: nothing writes the old flag past this.
         self.cpal_stream_error = None;
         match self.current_buffer.clone() {
-            Some(buffer) => {
-                self.rebuild_pipeline_on_device(buffer, was_playing, was_seeking, position, by)
-            }
+            Some(buffer) => self
+                .rebuild_pipeline_on_device(buffer, was_playing, was_seeking, position, by)
+                .map_err(|kind| Refused {
+                    kind,
+                    unanswered_seek: (was_seeking && !by.reports_failure()).then_some(heard),
+                }),
             None => Ok(()),
         }
+    }
+
+    /// Settle a seek a refused rebuild tore down: the decoder that would have acked it is gone,
+    /// and the listener's next Play resumes from what was heard, not from the target.
+    fn answer_abandoned_seek(&mut self, heard: Option<f64>) {
+        let Some(heard) = heard else {
+            return;
+        };
+        (self.callback)(PlayerEvent::StateChange(
+            self.settled_state(),
+            self.current_seq,
+        ));
+        (self.callback)(PlayerEvent::TimeUpdate(heard, self.current_seq));
     }
 
     /// Rebuild a torn-down pipeline on the selected device at the last-heard position.
@@ -698,12 +732,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if !(self.default_output_present)() {
             self.handle_device_lost();
         } else if self.has_track
-            && self
-                .rebuild_held_pipeline(self.effective_position(), OpenBy::AutoReopen)
-                .is_err()
+            && let Err(refused) = self.rebuild_held_pipeline(
+                self.effective_position(),
+                OpenBy::AutoReopen,
+                self.seeking,
+            )
         {
             // The open just failed: the next device event retries, not this same moment.
             self.report_device_lost();
+            // After the loss's own pause, whatever that pause announced.
+            self.answer_abandoned_seek(refused.unanswered_seek);
         }
     }
 
