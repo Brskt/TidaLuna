@@ -172,8 +172,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.silence_bypass_and_arm_release("decode failure");
         // Cached bytes that will not decode must not stay indexed: every later play would fail
         // the same way, and the load path just refreshed their LRU position. Handed over rather
-        // than done here, this being the control thread where a cache wipe holds the lock for
-        // its whole duration. The ONLY retirement for a bypass decoder's failure: its
+        // than done here, this being the control thread, which cannot wait on a cache lock held
+        // across a disk access. The ONLY retirement for a bypass decoder's failure: its
         // `DecodeFailed` never reaches the arm that drains the shared channel.
         // A stall is the case this must not touch: those bytes decoded fine until they
         // stopped arriving, and evicting them would cost a re-download of a good file.

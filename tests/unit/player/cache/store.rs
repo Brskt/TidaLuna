@@ -4,8 +4,8 @@ use super::*;
 use crate::player::cache::HELD;
 use crate::player::cache::fixture::{generation_of, staged, wipe};
 
-/// An entry that fails to decrypt is kept (`CacheReadError::Unreadable`), so a row for the id can
-/// still be there when the track is re-fetched at a size no pass can make room for.
+/// An entry larger than the whole cache is refused without evicting the rest, and a row the id
+/// already holds (`reserve` refuses one in a store) goes with its file.
 #[test]
 fn an_entry_larger_than_the_whole_cache_is_refused_and_leaves_the_rest_and_no_row_of_its_own() {
     let tmp = tempfile::tempdir().unwrap();

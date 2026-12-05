@@ -98,8 +98,8 @@ impl AudioCache {
         let checkpointer = Checkpointer::start(&mut conn, &db_path);
 
         // No eviction here: a cache over its cap (the cap lowered by a session that ended before
-        // its own pass did) is trimmed by [`settle_after_open`] once the cache is shared. The init
-        // the lock waits behind never unlinks.
+        // its own pass did) is trimmed by [`settle_after_open`] once the cache is shared, which
+        // unlinks with the lock free between steps; here every lookup waits on the open.
         Ok(Self {
             checkpointer,
             conn: Some(conn),

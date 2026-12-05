@@ -234,7 +234,8 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
                 }
             });
         }
-        // Off the UI thread: a clear or a lowered cap holds the cache lock while it deletes.
+        // Off the UI thread: the lock can be held across a disk access (a store's row, a step of
+        // an eviction or a Clear), and a first use waits out the cache's open.
         "settings.audio_cache_state" => {
             crate::state::rt_handle().spawn_blocking(move || {
                 let Ok(mut cache) = crate::state::AUDIO_CACHE.lock() else {

@@ -228,7 +228,7 @@ impl AudioCache {
                 // Reported with both sizes, ungated, by the cache itself.
                 Ok(StoreOutcome::TooLarge) => {}
                 // Ungated (disk held over the cap, no other channel), and retried
-                // only by a later eviction pass or store of this id.
+                // only by a later eviction pass or a Clear.
                 Ok(StoreOutcome::TooLargeRetained) => crate::verr!(
                     "[CACHE]  Oversized entry could not be removed, indexed at {}: {}",
                     crate::player::format_bytes(len),
@@ -317,8 +317,8 @@ impl AudioCache {
         // entry bigger than the whole cache, holding `current_size` over the cap with nothing
         // else left to evict.
         //
-        // `drop_entry_with`, not a bare `remove_file`: a row for this id can already exist, an
-        // entry that failed to decrypt being kept on purpose (`CacheReadError::Unreadable`).
+        // `drop_entry_with`, not a bare `remove_file`: it says whether the file stayed (`FileKept`)
+        // and picks the outcome below; it takes the id's row along should one exist.
         let mut unremovable = false;
         if file_size > self.max_bytes {
             match self.drop_entry_with(track_id, remove) {

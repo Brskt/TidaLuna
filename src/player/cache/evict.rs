@@ -400,8 +400,8 @@ impl AudioCache {
 
     /// Under the lock, the last step of a batch: every id is given back. A file that went (or was
     /// already gone) is done; one that would not delete gets its row back as it was, its bytes
-    /// counted again, for a later pass, a Clear or a store of the id to retry. Nothing can have
-    /// removed that file in between: a doomed id is off limits to every store, drop and sweep.
+    /// counted again, for a later pass or a Clear to retry. Nothing can have removed that file in
+    /// between: a doomed id is off limits to every store, drop and sweep.
     fn settle_unlinks(&mut self, batch: Vec<Doomed>, results: Vec<std::io::Result<()>>) -> Settled {
         let mut settled = Settled::default();
         let mut put_back = Vec::new();

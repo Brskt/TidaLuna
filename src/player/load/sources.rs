@@ -113,7 +113,7 @@ pub(super) async fn try_cache_hit(ctx: &LoadContext, track_id: &str, key: &str) 
                     ),
                     // The row outlives the failed delete, leaving `lookup_path` to hand back
                     // the same bytes on every later read. Ungated because the only retries (an
-                    // eviction pass, the next store of this id) are not guaranteed to come.
+                    // eviction pass, a Clear) are not guaranteed to come.
                     cache::DropOutcome::FileKept => crate::verr!(
                         "[CACHE]  Unusable entry {} will keep failing, its file would not go: {reason}",
                         short_id(track_id, 40)

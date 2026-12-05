@@ -99,14 +99,13 @@ pub enum DropOutcome {
 pub enum StoreOutcome {
     /// Indexed and on disk.
     Kept,
-    /// Refused before insert: the file alone exceeds the whole cache. No row and no file
-    /// survive, including a row left behind by an earlier failed read.
+    /// Refused before insert: the file alone exceeds the whole cache; it is removed, not indexed.
     TooLarge,
     /// Oversized like [`TooLarge`](Self::TooLarge), but the file would not delete. Indexed
     /// at its true size instead; unindexed it escapes both accounting and eviction, and an
     /// indexed lie lets `lookup_path` serve it. Holds the total over the cap until the file
-    /// becomes deletable, which any later eviction pass and store of the same id both retry
-    /// (its own store's pass cannot free it, and does not try).
+    /// becomes deletable, retried by a later eviction pass or a Clear (a store of the id is refused
+    /// while the row stands).
     TooLargeRetained,
     /// Nothing indexed because the cache is off: turned off by the user, or left without an
     /// index. A file staged regardless (a download that began while it was on) is removed.

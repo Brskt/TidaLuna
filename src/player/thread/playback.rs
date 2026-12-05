@@ -342,8 +342,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         // Cached bytes that will not decode must not stay indexed: the load
                         // path already refreshed their LRU position, so nothing else would
                         // retire them and every later play would fail the same way. Handed
-                        // over rather than done here, this being the control thread where a
-                        // cache wipe holds the lock for its whole duration.
+                        // over rather than done here, this being the control thread, which
+                        // cannot wait on a cache lock held across a disk access.
                         if let Some(seen) = self.cached
                             && let Some(tid) = self.current_track_id.clone()
                         {
