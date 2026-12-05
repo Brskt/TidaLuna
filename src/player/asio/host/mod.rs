@@ -165,8 +165,9 @@ unsafe extern "system" fn stream_buffer_switch(
         return;
     }
     STREAM_SWITCHES.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: `STREAM_CTX` is a leaked `Box<StreamCtx>` set before `ASIOStart` and
-    // never freed, leaving the pointee live for any in-flight callback.
+    // SAFETY: `STREAM_CTX` is published (Release) before `ASIOStart` and freed only by
+    // `dispose_stream` after `ASIOStop`, past which the SDK bars any bufferSwitch call:
+    // a non-null pointer is live while the driver is started (smoke.rs never frees its own).
     let ctx = unsafe { &*ctx };
     let half = (double_buffer_index & 1) as usize;
     let frames = ctx.frames;

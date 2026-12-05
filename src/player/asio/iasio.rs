@@ -250,7 +250,8 @@ pub(crate) struct AsioDriver(*mut c_void);
 impl AsioDriver {
     #[inline]
     fn vtbl(&self) -> &IAsioVtbl {
-        // The COM pointer points at a `*const IAsioVtbl`.
+        // SAFETY: `self.0` is the live IASIO we hold a reference to; a COM object's first word
+        // is its vtable pointer, laid out as `IAsioVtbl` and valid while that reference is held.
         unsafe { &**(self.0 as *mut *const IAsioVtbl) }
     }
 
@@ -260,11 +261,14 @@ impl AsioDriver {
     pub(crate) unsafe fn create(clsid: u128) -> Result<AsioDriver, i32> {
         let guid = guid_from_u128(clsid);
         // STA. S_OK or S_FALSE (already initialized on this thread) are both fine.
+        // SAFETY: `pvReserved` is null as the API requires and no other pointer is passed.
         let hr = unsafe { CoInitializeEx(core::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         if hr < 0 {
             return Err(hr);
         }
         let mut ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `guid` and `ptr` outlive the call, `punkouter` is null (no aggregation) and COM
+        // is initialised on this thread above; `ptr` is read only after a success.
         let hr = unsafe {
             CoCreateInstance(
                 &guid,
@@ -356,6 +360,8 @@ impl AsioDriver {
 
 impl Drop for AsioDriver {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is the one reference `create` obtained and nothing else releases it.
+        // The raw pointer keeps `AsioDriver` `!Send`: it drops on the thread that made it.
         unsafe { (self.vtbl().base.release)(self.0) };
     }
 }

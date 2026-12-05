@@ -33,6 +33,7 @@ fn start_at(parent: &Path, signal: Signal) -> Result<Watch, String> {
     if inotify < 0 {
         return Err(os_error("inotify"));
     }
+    // SAFETY: just returned by inotify_init1 and checked non-negative: open, owned by nothing else.
     let inotify = unsafe { OwnedFd::from_raw_fd(inotify) };
     // SAFETY: a live descriptor and a NUL-terminated path.
     let watched = unsafe {
