@@ -49,6 +49,7 @@ pub(super) fn codec_name(codec: symphonia::core::codecs::audio::AudioCodecId) ->
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ProbeInfo {
     pub sample_rate: u32,
     pub channels: u16,

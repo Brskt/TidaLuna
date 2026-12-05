@@ -28,12 +28,14 @@ pub(super) struct DecodeThreadConfig {
 
 /// A command that ends a push, taken off the channel and owed to the caller. `Resume` is
 /// absent on purpose: it changes nothing while samples are still flowing.
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum PushInterrupt {
     Stop,
     Pause,
     Seek(f64, u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum PushOutcome {
     /// Every sample reached the ring.
     Drained,
@@ -117,6 +119,7 @@ pub(super) fn spawn_decode_thread(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 struct DecodeContext<'a> {
     track_id: u32,
     source_rate: u32,
@@ -137,7 +140,7 @@ fn undisturbed_position_secs(ctx: &DecodeContext) -> f64 {
 
 /// Whether the seek moved the reader. A refusal leaves it exactly where it was, which is what
 /// tells a caller still holding unpushed samples that they are wanted.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeekOutcome {
     Moved,
     Refused,
@@ -226,6 +229,7 @@ fn do_decode_seek(
 /// How a push of one buffer ended. `Paused` carries what the ring has not taken: neither the
 /// pipeline nor the reader hands those samples back a second time; dropping them here
 /// drops them for the track.
+#[derive(Debug, Clone, PartialEq)]
 enum PushRun {
     Drained,
     Stopped,

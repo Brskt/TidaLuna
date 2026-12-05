@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 /// Why the incoming decoder of a fade died. The two settle differently once the fade has
 /// already promoted the track they describe; they travel apart instead of flattened into a
 /// message: TIDAL reads any `MediaError` code as an unreadable file, which a stall is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum IncomingFailure {
     NetworkStalled,
     Decode(String),

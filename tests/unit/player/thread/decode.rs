@@ -28,8 +28,8 @@ fn ring(capacity: usize) -> (rtrb::Producer<f32>, rtrb::Consumer<f32>) {
     rtrb::RingBuffer::new(capacity)
 }
 
-/// What the thread said, in words. `DecodeEvent` carries no `Debug`, and a failure reporting a
-/// count alone cannot say which answer arrived instead of the expected one.
+/// What the thread said, in words: a failure reporting a count alone cannot say which answer
+/// arrived instead of the expected one.
 fn describe(events: &mpsc::Receiver<DecodeEvent>) -> Vec<String> {
     events
         .try_iter()

@@ -19,7 +19,7 @@ use crate::state::RetainedTrack;
 
 /// What decides whether a default that appeared reopens a System Default output lost with no
 /// device left; named fields keep two of them from trading places unseen.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReopenFacts {
     /// The loss that left no device armed the reopen, and nothing took it since.
     pub(super) armed: bool,
@@ -69,6 +69,7 @@ impl OpenBy {
 }
 
 /// A rebuild whose open failed after its teardown had already run.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Refused {
     /// Already reported, unless the open was automatic.
     kind: DeviceErrorKind,

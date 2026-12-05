@@ -86,6 +86,7 @@ pub(super) struct CrossfadeState {
     incoming_finished: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum DecodeCommand {
     /// Target seconds plus the identity minted for this dispatch, echoed back untouched.
     Seek(f64, u32),
@@ -94,6 +95,7 @@ enum DecodeCommand {
     Stop,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 enum DecodeEvent {
     /// Track decoded to completion (EOF).
     Finished,

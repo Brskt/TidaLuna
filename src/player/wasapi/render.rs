@@ -14,6 +14,7 @@ use crate::player::declick::{RESYNC_SILENCE_MS, silence_frames};
 use crate::player::normalization::{Normalization, TrackGains};
 use crate::player::packet_failure::PacketFailure;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenderState {
     Idle,
     Playing,
@@ -434,7 +435,7 @@ impl RenderContext {
             self.pending_transport = Some((stream_id, true));
             return;
         }
-        if matches!(self.state, RenderState::Playing) {
+        if self.state == RenderState::Playing {
             return;
         }
         crate::vprintln!("[WASAPI] render resumed by Play (stream {stream_id})");
@@ -814,17 +815,13 @@ fn render_thread_inner(
                     stall.lap(handler);
                 }
 
-                if !matches!(ctx.state, RenderState::Playing) {
+                if ctx.state != RenderState::Playing {
                     // This `continue` skips the whole loop body: a seek waiting on a state
                     // change leaves no trace at any of the checkpoints below.
                     if idle_it.is_multiple_of(100) {
                         crate::vprintln3!(
-                            "[WASAPI-DIAG] render parked it={idle_it} state={}",
-                            match ctx.state {
-                                RenderState::Idle => "Idle",
-                                RenderState::Playing => "Playing",
-                                RenderState::Paused => "Paused",
-                            }
+                            "[WASAPI-DIAG] render parked it={idle_it} state={:?}",
+                            ctx.state
                         );
                     }
                     idle_it += 1;
