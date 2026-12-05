@@ -16,6 +16,14 @@ use tokio::sync::oneshot;
 /// its sender behind; without this it would only be reclaimed at disconnect.
 const PENDING_MAX_AGE: Duration = Duration::from_secs(120);
 
+/// What became of a response handed to `resolve`.
+pub(crate) enum Resolution {
+    /// The request waiting on it took it.
+    Delivered,
+    /// No request takes it (none has its id, or its caller is gone): it is handed back.
+    Unclaimed(serde_json::Value),
+}
+
 pub(crate) struct PendingRequests {
     next_id: AtomicU32,
     pending: Mutex<HashMap<u32, (Instant, oneshot::Sender<serde_json::Value>)>>,
@@ -44,16 +52,18 @@ impl PendingRequests {
         (id, rx)
     }
 
-    pub fn resolve(&self, request_id: u32, response: serde_json::Value) -> bool {
-        if let Some((_, tx)) = self
+    pub fn resolve(&self, request_id: u32, response: serde_json::Value) -> Resolution {
+        let waiting = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&request_id)
-        {
-            tx.send(response).is_ok()
-        } else {
-            false
+            .remove(&request_id);
+        match waiting {
+            Some((_, tx)) => match tx.send(response) {
+                Ok(()) => Resolution::Delivered,
+                Err(response) => Resolution::Unclaimed(response),
+            },
+            None => Resolution::Unclaimed(response),
         }
     }
 

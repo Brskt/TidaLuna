@@ -110,13 +110,43 @@ async fn a_resume_waits_for_the_device_and_keeps_what_it_sent_first() {
     let commands: Vec<_> = frames
         .iter()
         .map(|f| match f {
-            WsClientEvent::Message(m) => m["command"].as_str().unwrap().to_owned(),
+            WsClientEvent::Message { frame, .. } => frame["command"].as_str().unwrap().to_owned(),
             _ => panic!("only frames are set aside"),
         })
         .collect();
     assert_eq!(
         commands,
         ["notifyPlayerStatusChanged", "notifySessionResumed"]
+    );
+}
+
+/// A device that sends frames under the size cap but never answers cannot make the wait hold
+/// more frame text than its budget: past it the dial fails, long before its deadline. The device
+/// sends while the wait reads, as one does: the reader reads no further than its inbound budget.
+#[tokio::test]
+async fn a_device_sending_too_much_before_its_answer_fails_the_wait() {
+    let mut server = MockWsServer::new().await.unwrap();
+    let (ws, mut events, mut conn) = dialled(&mut server).await;
+    let pad = "x".repeat(230 * 1024);
+    let device = async {
+        for _ in 0..5 {
+            conn.send(serde_json::json!({ "command": "notifyPlayerStatusChanged", "pad": pad }))
+                .await;
+        }
+    };
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            confirm_resume(&ws, &mut events, "s1", Duration::from_secs(60)),
+            device
+        )
+    })
+    .await
+    .expect("the budget ends the wait, not the deadline");
+    assert!(
+        matches!(&outcome, Err(ConnectFailure::Resume(m)) if m.contains("too much")),
+        "{:?}",
+        outcome.err().map(|f| f.message())
     );
 }
 

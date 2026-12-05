@@ -6,6 +6,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use crate::connect::consts;
@@ -25,6 +26,10 @@ pub(crate) const RESUME_DEADLINE: Duration = Duration::from_secs(5);
 /// The most frames of the new socket a start or a resume sets aside while it waits: a device past
 /// that is not answering.
 const ANSWER_FRAME_CAP: usize = 64;
+
+/// The most frame text a start or a resume sets aside while it waits. A device's notices before
+/// its answer are a few KiB, and parsed, a frame weighs up to 105 times its text.
+const ANSWER_TEXT_BUDGET: usize = 1024 * 1024;
 
 /// Longest part of untrusted text (a `fullname`, the echo of a malformed device, a refusal's
 /// details) that reaches a log line or an answer.
@@ -159,20 +164,28 @@ async fn read_answer<T>(
     mut judge: impl FnMut(&SessionNotification) -> Option<Result<T, String>>,
 ) -> Result<(T, Vec<WsClientEvent>), String> {
     let mut frames = Vec::new();
-    while let Some(event) = events.recv().await {
-        match &event {
-            WsClientEvent::Message(frame) => {
-                if let Ok(notice) = serde_json::from_value::<SessionNotification>(frame.clone())
+    let mut set_aside = 0;
+    while let Some(mut event) = events.recv().await {
+        match &mut event {
+            WsClientEvent::Message {
+                frame, bytes, held, ..
+            } => {
+                // A frame set aside gives its share of the inbound budget back, the answer
+                // included: the reader must reach the answer, and what waits here is bounded
+                // below instead.
+                held.release();
+                if let Ok(notice) = SessionNotification::deserialize(&*frame)
                     && let Some(ruling) = judge(&notice)
                 {
                     frames.push(event);
                     return ruling.map(|answer| (answer, frames));
                 }
+                set_aside += *bytes;
             }
             WsClientEvent::ConnectionLost => break,
             WsClientEvent::Error(_) => continue,
         }
-        if frames.len() >= ANSWER_FRAME_CAP {
+        if frames.len() >= ANSWER_FRAME_CAP || set_aside > ANSWER_TEXT_BUDGET {
             return Err(format!(
                 "The device sent too much before it answered the {what}"
             ));

@@ -129,10 +129,10 @@ async fn a_switch_off_during_a_stalled_queue_fetch_runs_the_epilogue_and_frees_t
         ConnectReceiver::launch(server, client_rx, stalled_http(&stall)).unwrap();
 
     client_tx
-        .send(ClientEvent::Message {
-            socket_id: 1,
-            message: serde_json::json!({ "command": "startSession" }),
-        })
+        .send(ClientEvent::message(
+            1,
+            serde_json::json!({ "command": "startSession" }),
+        ))
         .await
         .unwrap();
     let (before, _) = drain_wire(&mut wire, Duration::from_millis(500)).await;
@@ -142,10 +142,7 @@ async fn a_switch_off_during_a_stalled_queue_fetch_runs_the_epilogue_and_frees_t
     );
 
     client_tx
-        .send(ClientEvent::Message {
-            socket_id: 1,
-            message: load_cloud_queue(stall.port, 7),
-        })
+        .send(ClientEvent::message(1, load_cloud_queue(stall.port, 7)))
         .await
         .unwrap();
     recv_within(&stall.accepted, Duration::from_secs(5))
@@ -234,10 +231,10 @@ async fn a_switch_off_with_a_session_open_tells_the_phone_before_closing() {
     let (mut receiver, _bridge_tx) =
         ConnectReceiver::launch(server, client_rx, ConnectHttp::production()).unwrap();
     client_tx
-        .send(ClientEvent::Message {
-            socket_id: 1,
-            message: serde_json::json!({ "command": "startSession" }),
-        })
+        .send(ClientEvent::message(
+            1,
+            serde_json::json!({ "command": "startSession" }),
+        ))
         .await
         .unwrap();
     let (before, _) = drain_wire(&mut wire, Duration::from_millis(500)).await;
@@ -296,10 +293,7 @@ async fn a_command_taken_before_its_sockets_disconnect_leaves_nothing_of_the_soc
     let (client_tx, client_rx) = mpsc::channel::<ClientEvent>(128);
     for event in [
         ClientEvent::Connected(1),
-        ClientEvent::Message {
-            socket_id: 1,
-            message: serde_json::json!({ "command": "startSession" }),
-        },
+        ClientEvent::message(1, serde_json::json!({ "command": "startSession" })),
         ClientEvent::Disconnected(1),
     ] {
         client_tx.send(event).await.unwrap();
@@ -372,10 +366,7 @@ async fn a_socket_with_no_session_is_answered_nothing_and_fetches_no_queue() {
     client_tx.send(ClientEvent::Connected(1)).await.unwrap();
     for message in an_outsiders_commands(stall.port) {
         client_tx
-            .send(ClientEvent::Message {
-                socket_id: 1,
-                message,
-            })
+            .send(ClientEvent::message(1, message))
             .await
             .unwrap();
     }
@@ -400,18 +391,12 @@ async fn a_socket_outside_another_phones_session_is_answered_nothing() {
     let mut events = vec![
         ClientEvent::Connected(1),
         ClientEvent::Connected(2),
-        ClientEvent::Message {
-            socket_id: 2,
-            message: serde_json::json!({ "command": "startSession" }),
-        },
+        ClientEvent::message(2, serde_json::json!({ "command": "startSession" })),
     ];
     events.extend(
         an_outsiders_commands(stall.port)
             .into_iter()
-            .map(|message| ClientEvent::Message {
-                socket_id: 1,
-                message,
-            }),
+            .map(|message| ClientEvent::message(1, message)),
     );
     for event in events {
         client_tx.send(event).await.unwrap();
@@ -435,18 +420,9 @@ async fn a_command_right_behind_a_start_session_is_the_new_members() {
     let (client_tx, client_rx) = mpsc::channel::<ClientEvent>(128);
     for event in [
         ClientEvent::Connected(1),
-        ClientEvent::Message {
-            socket_id: 1,
-            message: serde_json::json!({ "command": "startSession" }),
-        },
-        ClientEvent::Message {
-            socket_id: 1,
-            message: serde_json::json!({ "command": "next", "requestId": 8 }),
-        },
-        ClientEvent::Message {
-            socket_id: 1,
-            message: load_cloud_queue(stall.port, 7),
-        },
+        ClientEvent::message(1, serde_json::json!({ "command": "startSession" })),
+        ClientEvent::message(1, serde_json::json!({ "command": "next", "requestId": 8 })),
+        ClientEvent::message(1, load_cloud_queue(stall.port, 7)),
     ] {
         client_tx.send(event).await.unwrap();
     }
@@ -487,7 +463,7 @@ async fn a_suspended_session_takes_its_phones_commands_again_once_resumed() {
         let client_tx = client_tx.clone();
         async move {
             client_tx
-                .send(ClientEvent::Message { socket_id, message })
+                .send(ClientEvent::message(socket_id, message))
                 .await
                 .unwrap();
         }
@@ -554,7 +530,7 @@ async fn two_sockets(http: ConnectHttp) -> Pair {
 impl Pair {
     async fn say(&self, socket_id: u32, message: serde_json::Value) {
         self.events
-            .send(ClientEvent::Message { socket_id, message })
+            .send(ClientEvent::message(socket_id, message))
             .await
             .unwrap();
     }
@@ -709,21 +685,12 @@ async fn a_replaced_sessions_phone_is_told_and_closed_and_the_new_one_hears_noth
     for event in [
         ClientEvent::Connected(1),
         ClientEvent::Connected(2),
-        ClientEvent::Message {
-            socket_id: 1,
-            message: serde_json::json!({ "command": "startSession" }),
-        },
+        ClientEvent::message(1, serde_json::json!({ "command": "startSession" })),
+        ClientEvent::message(2, serde_json::json!({ "command": "startSession" })),
+        ClientEvent::message(2, serde_json::json!({ "command": "play", "requestId": 9 })),
         ClientEvent::Message {
             socket_id: 1,
             message: serde_json::json!({ "command": "refreshQueue", "requestId": 5 }),
-        },
-        ClientEvent::Message {
-            socket_id: 2,
-            message: serde_json::json!({ "command": "startSession" }),
-        },
-        ClientEvent::Message {
-            socket_id: 2,
-            message: serde_json::json!({ "command": "play", "requestId": 9 }),
         },
     ] {
         client_tx.send(event).await.unwrap();

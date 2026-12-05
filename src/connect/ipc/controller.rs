@@ -429,7 +429,7 @@ fn relay_event(
     // a non-JSON `customData` costs the track display, and the frame goes on without the field.
     let mut relay = true;
     let event = match event {
-        WsClientEvent::Message(frame) => {
+        WsClientEvent::Message { frame, bytes, held } => {
             let (frame, text) = normalize_device_frame(frame);
             if let Some((field, state)) = text {
                 let latch = guard.frame_faults().latch(field);
@@ -442,13 +442,13 @@ fn relay_event(
                     TextField::Untouched => {}
                 }
             }
-            WsClientEvent::Message(frame)
+            WsClientEvent::Message { frame, bytes, held }
         }
         other => other,
     };
     let session_event = guard.handle_ws_event(&event);
-    if relay && let WsClientEvent::Message(ref json) = event {
-        page.notification(json);
+    if relay && let WsClientEvent::Message { ref frame, .. } = event {
+        page.notification(frame);
     }
     if let Some(se) = session_event {
         page.session_event(&se, guard.connection_gen());

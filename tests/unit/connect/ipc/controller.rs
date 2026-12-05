@@ -34,7 +34,7 @@ impl Page for Recorder {
 }
 
 fn server_error(description: &str) -> WsClientEvent {
-    WsClientEvent::Message(json!({
+    WsClientEvent::message(json!({
         "command": "notifyQueueServerError",
         "errorCode": 401,
         "details": { "description": description },
@@ -42,7 +42,7 @@ fn server_error(description: &str) -> WsClientEvent {
 }
 
 fn media(custom_data: &str) -> WsClientEvent {
-    WsClientEvent::Message(json!({
+    WsClientEvent::message(json!({
         "command": "notifyMediaChanged",
         "mediaInfo": { "itemId": "i", "mediaId": "1", "customData": custom_data },
     }))
@@ -273,7 +273,7 @@ async fn gone_session(
 ) {
     let (ctrl, _, conn) = live_controller(server, &device()).await;
     let lapse = if suspended {
-        WsClientEvent::Message(json!({
+        WsClientEvent::message(json!({
             "command": "notifySessionEnded", "sessionId": "s1", "suspended": true,
         }))
     } else {
@@ -614,7 +614,7 @@ async fn the_frames_before_a_start_notice_are_kept_and_the_notice_is_not() {
             return None;
         };
         let frames = started.frames.into_iter().map(|event| match event {
-            WsClientEvent::Message(frame) => frame["command"].clone(),
+            WsClientEvent::Message { frame, .. } => frame["command"].clone(),
             _ => json!(null),
         });
         Some((

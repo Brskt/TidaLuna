@@ -16,6 +16,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use crate::connect::runtime::TaskGroup;
+use crate::connect::ws::budget::{InboundBudget, Share};
 use crate::connect::ws::close::{CLOSE_DEADLINE, ReadEnd, answer_close, read_to_end};
 use crate::connect::ws::intake::{AcceptBackoff, Arrival, Roster};
 use crate::connect::ws::tls::build_tls_acceptor;
@@ -29,6 +30,9 @@ pub(crate) enum ClientEvent {
     Message {
         socket_id: u32,
         message: serde_json::Value,
+        /// The message's share of the inbound budget, its text's length, given back when the
+        /// event is dropped: what is read and not yet handled stays within the budget.
+        held: Share,
     },
     Disconnected(u32),
 }
@@ -73,6 +77,10 @@ const CLIENT_QUEUE: usize = 64;
 /// times its text: the cap keeps one tree under 7 MB.
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 
+/// Inbound text read and not yet handled by the routing loop, all sockets together. A reader
+/// waits for its message's share before parsing it; the trees queued for the loop stay bounded.
+const INBOUND_BUDGET_BYTES: usize = 256 * 1024;
+
 /// Sockets held at once, from their accept to their end, in a session or not.
 const MAX_SOCKETS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
@@ -86,6 +94,7 @@ struct Policy {
     handshake_deadline: Duration,
     sockets: NonZeroUsize,
     frame_cap: usize,
+    inbound_budget: usize,
 }
 
 impl Default for Policy {
@@ -94,6 +103,7 @@ impl Default for Policy {
             handshake_deadline: HANDSHAKE_DEADLINE,
             sockets: MAX_SOCKETS,
             frame_cap: MAX_WS_MESSAGE_BYTES,
+            inbound_budget: INBOUND_BUDGET_BYTES,
         }
     }
 }
@@ -148,6 +158,7 @@ struct Shared {
     clients: Arc<RwLock<HashMap<u32, ClientHandle>>>,
     events_tx: mpsc::Sender<ClientEvent>,
     seats: Arc<Mutex<Seats>>,
+    budget: InboundBudget,
     policy: Policy,
 }
 
@@ -179,6 +190,7 @@ impl WsServer {
     where
         L: Borrow<TcpListener> + Send + Sync + 'static,
     {
+        let budget = InboundBudget::new(policy.inbound_budget, policy.frame_cap)?;
         let tls_acceptor = build_tls_acceptor()?;
         let clients: Arc<RwLock<HashMap<u32, ClientHandle>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -191,6 +203,7 @@ impl WsServer {
                 roster: Roster::new(policy.sockets),
                 kills: HashMap::new(),
             })),
+            budget,
             policy,
         };
 
@@ -554,11 +567,13 @@ async fn serve_socket(
         let cancel = client_cancel.clone();
         let closing = closing.clone();
         let leaving = leaving.clone();
+        let budget = budget.clone();
         tokio::spawn(async move {
             read_until_gone(
                 socket_id,
                 read,
                 &events_tx,
+                &budget,
                 &pong_received,
                 &cancel,
                 &closing,
@@ -624,6 +639,7 @@ async fn read_until_gone(
     socket_id: u32,
     mut read: WsRead,
     events_tx: &mpsc::Sender<ClientEvent>,
+    budget: &InboundBudget,
     pong_received: &AtomicBool,
     cancel: &CancellationToken,
     closing: &CancellationToken,
@@ -678,6 +694,7 @@ async fn client_read_loop(
     socket_id: u32,
     read: &mut WsRead,
     events_tx: &mpsc::Sender<ClientEvent>,
+    budget: &InboundBudget,
     pong_received: &AtomicBool,
     cancel: &CancellationToken,
 ) -> ReadEnd {
@@ -692,10 +709,21 @@ async fn client_read_loop(
         };
         match result {
             Ok(WsMessage::Text(text)) => {
+                // Waits are raced with the token: a socket that lost its seat, parked behind a
+                // busy routing loop, still ends. The frame cap keeps a message within the budget.
+                let held = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return ReadEnd::Stopped,
+                    held = budget.take(text.len()) => match held {
+                        Some(held) => held,
+                        None => return ReadEnd::Stopped,
+                    },
+                };
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                     let message = ClientEvent::Message {
                         socket_id,
                         message: json,
+                        held,
                     };
                     let dispatched = tokio::select! {
                         biased;
@@ -753,6 +781,18 @@ async fn report_disconnect(
             "[connect::ws::server] Dropped Disconnected({}) event",
             socket_id
         );
+    }
+}
+
+/// A message built by hand: its share counts against no budget.
+#[cfg(test)]
+impl ClientEvent {
+    pub(crate) fn message(socket_id: u32, message: serde_json::Value) -> Self {
+        Self::Message {
+            socket_id,
+            message,
+            held: Share::none(),
+        }
     }
 }
 

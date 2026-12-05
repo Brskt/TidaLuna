@@ -939,3 +939,44 @@ async fn a_message_over_the_frame_cap_ends_its_socket_unheard() {
     server.shutdown().await;
 }
 
+/// A command the routing loop holds keeps its share of the inbound budget: the next one waits
+/// unparsed, however much room the channel has.
+#[cfg(has_connect_server_key)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_parked_on_the_inbound_budget_waits_unparsed() {
+    let (events_tx, mut events) = mpsc::channel(64);
+    let cap = 1024;
+    let policy = Policy {
+        frame_cap: cap,
+        inbound_budget: cap,
+        ..Policy::default()
+    };
+    let (mut server, port) = start_with(events_tx, policy).await;
+    let mut peer = connect_peer(port, 1 << 16).await;
+    let ClientEvent::Connected(_) = next_event(&mut events).await else {
+        panic!("no Connected")
+    };
+    for i in 0..2 {
+        let command =
+            serde_json::json!({ "command": "getQueue", "i": i, "pad": "x".repeat(cap / 2) });
+        peer.send(WsMessage::Text(command.to_string().into()))
+            .await
+            .unwrap();
+    }
+    let held = next_event(&mut events).await;
+    assert!(
+        matches!(held, ClientEvent::Message { .. }),
+        "the first command was not heard"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), events.recv())
+            .await
+            .is_err(),
+        "a second command came through while the first held the budget"
+    );
+
+    // The peer reads on, answering the server's Close as a phone would.
+    let (_write, read) = peer.split();
+    let _heard = tokio::spawn(hear_to_the_end(read));
+    server.shutdown().await;
+}

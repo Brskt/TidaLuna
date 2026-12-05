@@ -8,23 +8,47 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::connect::ws::budget::{InboundBudget, Share};
 use crate::connect::ws::close::{CLOSE_DEADLINE, ReadEnd, answer_close, read_to_end};
-use crate::connect::ws::pending::PendingRequests;
+use crate::connect::ws::pending::{PendingRequests, Resolution};
 
 type WsRead = futures_util::stream::SplitStream<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 >;
 
 pub(crate) enum WsClientEvent {
-    Message(serde_json::Value),
+    /// A device frame, with the length of the text it was parsed from.
+    Message {
+        frame: serde_json::Value,
+        bytes: usize,
+        /// The frame's share of the connection's inbound budget, given back once the frame is
+        /// handled or set aside: frames read ahead of their consumer stay within the budget.
+        held: Share,
+    },
     ConnectionLost,
     Error(String),
 }
 
+#[cfg(test)]
+impl WsClientEvent {
+    /// The event a device sending `frame` produces.
+    pub(crate) fn message(frame: serde_json::Value) -> Self {
+        let bytes = frame.to_string().len();
+        Self::Message {
+            frame,
+            bytes,
+            held: Share::none(),
+        }
+    }
+}
 
 /// Cap on a frame from a device. A device only notifies (one track's metadata, a server error's
 /// body), and parsed, a frame weighs up to 105 times its text.
 const MAX_DEVICE_FRAME_BYTES: usize = 256 * 1024;
+
+/// Device text read and not yet handled, per connection: one frame at the cap, or 32 of
+/// the largest a device sends (a track's metadata, under 8 KiB).
+const DEVICE_INBOUND_BUDGET_BYTES: usize = MAX_DEVICE_FRAME_BYTES;
 
 /// Bound on a dial (TCP, TLS, WS upgrade): without it an address nothing answers on holds the
 /// caller for the OS connect timeout. Half of what a command then gets (`CMD_TIMEOUT`).
@@ -105,6 +129,7 @@ impl WsClient {
             .map_err(|_| anyhow::anyhow!("Dial timed out after {}s", DIAL_TIMEOUT.as_secs()))??;
 
         let (write, read) = ws_stream.split();
+        let budget = InboundBudget::new(DEVICE_INBOUND_BUDGET_BYTES, MAX_DEVICE_FRAME_BYTES)?;
         let connected = Arc::new(AtomicBool::new(true));
         let pending = Arc::new(PendingRequests::new());
         let (write_tx, write_rx) = mpsc::channel::<WsMessage>(64);
@@ -133,6 +158,7 @@ impl WsClient {
                     read,
                     pending,
                     event_tx,
+                    budget,
                     connected,
                     pong_received,
                     cancel,
@@ -276,6 +302,7 @@ async fn read_task(
     mut read: WsRead,
     pending: Arc<PendingRequests>,
     event_tx: mpsc::Sender<WsClientEvent>,
+    budget: InboundBudget,
     connected: Arc<AtomicBool>,
     pong_received: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -287,7 +314,7 @@ async fn read_task(
     let end = tokio::select! {
         biased;
         _ = closing.cancelled() => None,
-        end = read_loop(&mut read, &pending, &event_tx, &pong_received, &cancel) => Some(end),
+        end = read_loop(&mut read, &pending, &event_tx, &budget, &pong_received, &cancel) => Some(end),
     };
     connected.store(false, Ordering::Relaxed);
     pending.fail_all();
@@ -310,6 +337,7 @@ async fn read_loop(
     read: &mut WsRead,
     pending: &PendingRequests,
     event_tx: &mpsc::Sender<WsClientEvent>,
+    budget: &InboundBudget,
     pong_received: &AtomicBool,
     cancel: &CancellationToken,
 ) -> ReadEnd {
@@ -324,16 +352,32 @@ async fn read_loop(
         };
         match result {
             Ok(WsMessage::Text(text)) => {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                    // Check if this is a response to a pending request
-                    if let Some(request_id) = json.get("requestId").and_then(|v| v.as_u64())
-                        && pending.resolve(request_id as u32, json.clone())
-                    {
-                        continue; // Consumed by pending request
-                    }
-                    // Otherwise, forward as an event
-                    let _ = event_tx.send(WsClientEvent::Message(json)).await;
-                }
+                // The share is taken before the parse: a consumer that falls behind parks the
+                // reader on unparsed text. Raced with the token, as a stop must not wait on it.
+                let held = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return ReadEnd::Stopped,
+                    held = budget.take(text.len()) => match held {
+                        Some(held) => held,
+                        None => return ReadEnd::Stopped,
+                    },
+                };
+                let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                // A frame with the requestId of a pending request is its answer, its share given
+                // back as it leaves; any other is forwarded as an event.
+                let frame = match frame.get("requestId").and_then(|v| v.as_u64()) {
+                    Some(request_id) => match pending.resolve(request_id as u32, frame) {
+                        Resolution::Delivered => continue,
+                        Resolution::Unclaimed(frame) => frame,
+                    },
+                    None => frame,
+                };
+                let bytes = text.len();
+                let _ = event_tx
+                    .send(WsClientEvent::Message { frame, bytes, held })
+                    .await;
             }
             Ok(WsMessage::Pong(_)) => {
                 pong_received.store(true, Ordering::Relaxed);

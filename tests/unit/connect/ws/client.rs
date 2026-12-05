@@ -84,6 +84,48 @@ fn padded(command: &str, bytes: usize) -> WsMessage {
     WsMessage::Text(frame.to_string().into())
 }
 
+/// The command of the next frame the consumer is handed within `within`, if one comes.
+async fn next_command(
+    events: &mut mpsc::Receiver<WsClientEvent>,
+    within: Duration,
+) -> Option<(String, WsClientEvent)> {
+    let event = tokio::time::timeout(within, events.recv()).await.ok()??;
+    let WsClientEvent::Message { frame, .. } = &event else {
+        return None;
+    };
+    Some((frame["command"].as_str()?.to_owned(), event))
+}
+
+/// A device frame of 200 KiB: one fits the 256 KiB inbound budget, two do not.
+const LARGE: usize = 200 * 1024;
+
+/// A device that outruns the consumer parks the reader on unparsed text: a frame waits while the
+/// one before it is held, and goes on once that one is handled.
+#[tokio::test]
+async fn a_device_outrunning_the_consumer_parks_the_reader_before_the_parse() {
+    use futures_util::SinkExt;
+    let (_ws, mut events, mut peer) = client_and_peer().await;
+
+    peer.send(padded("n0", LARGE)).await.unwrap();
+    let (command, first) = next_command(&mut events, WITHIN)
+        .await
+        .expect("the first frame");
+    assert_eq!(command, "n0");
+    peer.send(padded("n1", LARGE)).await.unwrap();
+    assert!(
+        next_command(&mut events, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "a second large frame came through while the first was held"
+    );
+
+    drop(first);
+    let (command, _second) = next_command(&mut events, WITHIN)
+        .await
+        .expect("the second frame once the first was handled");
+    assert_eq!(command, "n1");
+}
+
 /// A device presenting TIDAL's certificate without its key is not dialled: the dial a session
 /// takes, TLS and all, refuses its handshake. On the real clock, on purpose: from 2031-05-16 the
 /// certificate our receiver presents has expired, and this fails on it.
@@ -153,6 +195,7 @@ async fn the_reader_answers_the_peers_close_without_the_writer() {
         read,
         Arc::new(PendingRequests::new()),
         event_tx,
+        InboundBudget::new(MAX_DEVICE_FRAME_BYTES, MAX_DEVICE_FRAME_BYTES).unwrap(),
         Arc::default(),
         Arc::default(),
         CancellationToken::new(),

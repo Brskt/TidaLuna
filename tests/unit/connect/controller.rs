@@ -73,7 +73,7 @@ fn device_message(command: &str, extra: serde_json::Value) -> WsClientEvent {
     json.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    WsClientEvent::Message(json)
+    WsClientEvent::message(json)
 }
 
 /// A start installed over a live session ends it in the page, then announces itself, or TIDAL

@@ -199,7 +199,7 @@ async fn routing_loop(
                         crate::connect::bridge::set_client_connected(true);
                         crate::vprintln!("[connect::receiver] Client {} connected", socket_id);
                     }
-                    ClientEvent::Message { socket_id: sid, message } => {
+                    ClientEvent::Message { socket_id: sid, message, held } => {
                         let command = message.get("command")
                             .and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let request_id = message.get("requestId").and_then(|v| v.as_u64());
@@ -222,6 +222,9 @@ async fn routing_loop(
                                 queue_mgr.handle_command(socket_id, request_id, &command, &payload).await
                             }
                         };
+                        // The message's tree is gone with its command: its share of the inbound
+                        // budget goes back.
+                        drop(held);
                         // Sent ahead of the effects this command queued, which `settle` writes:
                         // the order the phones take.
                         if let Some(result) = result

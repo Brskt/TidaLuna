@@ -3,6 +3,7 @@ pub(crate) mod flight;
 pub(crate) mod server_info;
 pub(crate) mod session;
 
+use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -326,7 +327,7 @@ impl TidalConnectController {
 
     fn apply_ws_event(&mut self, event: &WsClientEvent) -> Option<ControllerSessionEvent> {
         match event {
-            WsClientEvent::Message(json) => {
+            WsClientEvent::Message { frame: json, .. } => {
                 let command = json.get("command").and_then(|v| v.as_str()).unwrap_or("");
 
                 match command {
@@ -336,8 +337,7 @@ impl TidalConnectController {
                     | "notifySessionResumed"
                     | "notifySessionError"
                     | "notifySessionState" => {
-                        if let Ok(notification) =
-                            serde_json::from_value::<SessionNotification>(json.clone())
+                        if let Ok(notification) = SessionNotification::deserialize(json)
                             && let Some(ref mut session) = self.session
                         {
                             let event = session.handle_notification(&notification);
