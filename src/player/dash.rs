@@ -11,6 +11,8 @@ pub struct DashManifest {
     #[serde(default)]
     pub sample_rate: Option<u32>,
     #[serde(default)]
+    pub bit_depth: Option<u32>,
+    #[serde(default)]
     pub bandwidth: Option<u32>,
     #[serde(default)]
     pub duration_secs: Option<f64>,
@@ -316,9 +318,22 @@ pub fn parse_dash_mpd(xml: &str) -> Result<DashManifest> {
         segment_urls,
         codec,
         sample_rate,
+        bit_depth,
         bandwidth,
         duration_secs: total_secs,
     })
+}
+
+/// The bit depth a Representation id names, read as TIDAL's page reads it: an id listing several
+/// fields ends with it, any other id names none.
+fn bit_depth_of(id: &str) -> Option<u32> {
+    if !id.contains(',') {
+        return None;
+    }
+    id.rsplit(|c: char| !c.is_ascii_digit())
+        .find(|digits| !digits.is_empty())?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]

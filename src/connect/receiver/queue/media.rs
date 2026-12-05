@@ -10,6 +10,8 @@
 //! machine never needs to reason about DASH/BTS manifest parsing, and the
 //! resolution logic is trivially unit-testable against synthesised inputs.
 
+use std::num::NonZeroU32;
+
 use base64::Engine as _;
 
 use crate::connect::consts;
@@ -254,6 +256,7 @@ async fn fetch_stream(
     }
     media.stream = Some(
         ResolvedStream::from_playbackinfo(&body)
+            .stated_by_manifest(parsed.bit_depth, parsed.sample_rate),
     );
     Ok(parsed.source)
 }
@@ -263,6 +266,9 @@ struct ParsedManifest {
     /// The codec without its profile, which the track announces as its stream type.
     codec: Option<String>,
     duration_ms: Option<u64>,
+    /// The format the manifest itself states, which only a DASH one does.
+    bit_depth: Option<NonZeroU32>,
+    sample_rate: Option<NonZeroU32>,
 }
 
 /// The codec a manifest names, without its profile (`mp4a.40.2` is `mp4a`).
@@ -287,6 +293,8 @@ fn parse_dash_manifest(manifest_bytes: &[u8]) -> Option<ParsedManifest> {
             Some(ParsedManifest {
                 codec: Some(format.clone()),
                 duration_ms: dash.duration_secs.map(|secs| (secs * 1000.0) as u64),
+                bit_depth: dash.bit_depth.and_then(NonZeroU32::new),
+                sample_rate: dash.sample_rate.and_then(NonZeroU32::new),
                 source: LoadSource::Dash {
                     init_url: dash.init_url,
                     segments: dash.segment_urls,
@@ -343,6 +351,8 @@ fn parse_bts_manifest(manifest_bytes: &[u8]) -> Option<ParsedManifest> {
         }),
         codec,
         duration_ms: None,
+        bit_depth: None,
+        sample_rate: None,
     })
 }
 

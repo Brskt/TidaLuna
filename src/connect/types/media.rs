@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
@@ -71,13 +72,14 @@ pub(crate) struct MediaInfo {
 
 /// The format of the stream a receiver resolved, as TIDAL's own `playbackinfo` answer names it:
 /// the quality the controller asked for is a request, this is what came back and plays. A field
-/// the answer omitted stays absent.
+/// the answer omitted stays absent, and so does a zero (TIDAL's mark of an unknown format).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResolvedStream {
     pub audio_quality: Option<String>,
-    pub bit_depth: Option<u32>,
-    pub sample_rate: Option<u32>,
+    pub audio_mode: Option<String>,
+    pub bit_depth: Option<NonZeroU32>,
+    pub sample_rate: Option<NonZeroU32>,
 }
 
 impl ResolvedStream {
@@ -86,16 +88,35 @@ impl ResolvedStream {
             body.get(key)
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
+                .and_then(NonZeroU32::new)
+        };
+        let text = |key: &str| {
+            body.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
         };
         Self {
-            audio_quality: body
-                .get("audioQuality")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
+            audio_quality: text("audioQuality"),
+            audio_mode: text("audioMode"),
             bit_depth: number("bitDepth"),
             sample_rate: number("sampleRate"),
         }
     }
+
+    /// The format a DASH manifest states, ahead of the answer's own fields: TIDAL's page reads a
+    /// DASH track's format off its manifest and never off the answer.
+    pub(crate) fn stated_by_manifest(
+        self,
+        bit_depth: Option<NonZeroU32>,
+        sample_rate: Option<NonZeroU32>,
+    ) -> Self {
+        Self {
+            bit_depth: bit_depth.or(self.bit_depth),
+            sample_rate: sample_rate.or(self.sample_rate),
+            ..self
+        }
+    }
+}
 
 /// A track as `notifyMediaChanged` announces it: what the controller named, `srcUrl` always empty.
 /// Listed field by field, which keeps anything unwritten off the wire.

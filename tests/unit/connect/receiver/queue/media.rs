@@ -6,6 +6,7 @@
 use super::queue_item_to_named;
 use crate::connect::types::{MediaInfo, QueueItem, ResolvedStream};
 use serde_json::json;
+use std::num::NonZeroU32;
 
 /// A window item as the wire sends it, carrying only what the test is about beside its ids.
 fn item(fields: serde_json::Value) -> QueueItem {
@@ -56,22 +57,23 @@ fn the_stream_is_what_the_playbackinfo_answer_names_and_nothing_it_omits_or_mist
         (
             json!({
                 "audioQuality": "LOSSLESS",
+                "audioMode": "STEREO",
                 "bitDepth": 16,
                 "sampleRate": 44_100,
                 "manifestMimeType": "application/vnd.tidal.bts",
             }),
             ResolvedStream {
                 audio_quality: Some("LOSSLESS".to_string()),
-                bit_depth: Some(16),
-                sample_rate: Some(44_100),
+                audio_mode: Some("STEREO".to_string()),
+                bit_depth: NonZeroU32::new(16),
+                sample_rate: NonZeroU32::new(44_100),
             },
         ),
         (
             json!({ "audioQuality": "HIGH", "bitDepth": null, "sampleRate": "44100" }),
             ResolvedStream {
                 audio_quality: Some("HIGH".to_string()),
-                bit_depth: None,
-                sample_rate: None,
+                ..ResolvedStream::default()
             },
         ),
         (
