@@ -21,6 +21,11 @@ pub(crate) enum WsClientEvent {
     Error(String),
 }
 
+
+/// Cap on a frame from a device. A device only notifies (one track's metadata, a server error's
+/// body), and parsed, a frame weighs up to 105 times its text.
+const MAX_DEVICE_FRAME_BYTES: usize = 256 * 1024;
+
 /// Bound on a dial (TCP, TLS, WS upgrade): without it an address nothing answers on holds the
 /// caller for the OS connect timeout. Half of what a command then gets (`CMD_TIMEOUT`).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,16 +81,18 @@ impl WsClient {
         let protocol = if disable_tls { "ws" } else { "wss" };
         let url = format!("{protocol}://{address}:{port}");
 
+        let config = Some(super::capped(MAX_DEVICE_FRAME_BYTES));
         let handshake = async {
             if disable_tls {
-                let (stream, _) = tokio_tungstenite::connect_async(&url).await?;
+                let (stream, _) =
+                    tokio_tungstenite::connect_async_with_config(&url, config, false).await?;
                 anyhow::Ok(stream)
             } else {
                 let tls_config = super::tls::tidal_client_tls_config()?;
                 let connector = tokio_tungstenite::Connector::Rustls(tls_config);
                 let (stream, _) = tokio_tungstenite::connect_async_tls_with_config(
                     &url,
-                    None,
+                    config,
                     false,
                     Some(connector),
                 )

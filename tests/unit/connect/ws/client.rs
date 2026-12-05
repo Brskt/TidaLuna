@@ -29,6 +29,61 @@ async fn dial(port: u16) -> WsClient {
         .unwrap()
 }
 
+fn kind(event: &WsClientEvent) -> &'static str {
+    match event {
+        WsClientEvent::Message { .. } => "message",
+        WsClientEvent::ConnectionLost => "lost",
+        WsClientEvent::Error(_) => "error",
+    }
+}
+
+/// A device frame past the cap ends the connection loudly and reaches no one; a frame well
+/// under it is delivered.
+#[tokio::test]
+async fn a_device_frame_past_the_cap_ends_the_connection_and_one_under_it_is_delivered() {
+    let cases = [
+        (MAX_DEVICE_FRAME_BYTES / 2, vec!["message"]),
+        (MAX_DEVICE_FRAME_BYTES * 2, vec!["error", "lost"]),
+    ];
+    for (pad, expected) in cases {
+        use futures_util::SinkExt;
+        let (_ws, mut events, mut peer) = client_and_peer().await;
+        // The client may drop the connection before the frame is written out: the send's own
+        // outcome is not what is tested.
+        let _ = peer.send(padded("notifyMediaChanged", pad)).await;
+
+        let mut seen = Vec::new();
+        for _ in 0..expected.len() {
+            let event = tokio::time::timeout(WITHIN, events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("pad {pad}: no event after {seen:?}"))
+                .expect("the channel is open");
+            seen.push(kind(&event));
+        }
+        assert_eq!(seen, expected, "pad {pad}");
+    }
+}
+
+type Peer = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// A client dialled in plain WebSocket, its events, and the device's end of the socket.
+async fn client_and_peer() -> (WsClient, mpsc::Receiver<WsClientEvent>, Peer) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (event_tx, events) = mpsc::channel(8);
+    let dialing =
+        tokio::spawn(async move { WsClient::connect("127.0.0.1", port, true, event_tx).await });
+    let (tcp, _) = listener.accept().await.unwrap();
+    let peer = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    (dialing.await.unwrap().expect("dial"), events, peer)
+}
+
+/// A device frame of `command` padded to about `bytes`.
+fn padded(command: &str, bytes: usize) -> WsMessage {
+    let frame = serde_json::json!({ "command": command, "pad": "x".repeat(bytes) });
+    WsMessage::Text(frame.to_string().into())
+}
+
 /// A device presenting TIDAL's certificate without its key is not dialled: the dial a session
 /// takes, TLS and all, refuses its handshake. On the real clock, on purpose: from 2031-05-16 the
 /// certificate our receiver presents has expired, and this fails on it.
