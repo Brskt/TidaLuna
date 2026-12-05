@@ -7,6 +7,7 @@ use super::{
 };
 use crate::player::normalization::{Normalization, NormalizationMode, TrackGains};
 use crate::player::thread::output::fixture::peak;
+use crate::player::thread::seek_epoch::SeekEpoch;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -85,7 +86,7 @@ fn callback_gained(
     let callback = build_cpal_callback(
         consumer,
         gain,
-        Arc::new(AtomicU32::new(0)),
+        Arc::new(SeekEpoch::default()),
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
         Arc::clone(&played_samples),
@@ -122,6 +123,38 @@ fn offer_fade_gained(
         len_samples,
         gains,
     });
+}
+
+/// A seek is adopted on the first unmuted tick, after that tick drained the audio decoded
+/// before it: adopted while muted, the decoder's gate would open onto a tick that discards.
+#[test]
+fn a_seek_is_adopted_only_by_an_unmuted_tick_that_drained_its_stale_audio() {
+    let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(CB_FRAMES * 4);
+    let epoch = Arc::new(SeekEpoch::default());
+    let muted = Arc::new(AtomicBool::new(true));
+    let mut callback = build_cpal_callback(
+        consumer,
+        full_level(TrackGains::UNITY, &Normalization::default()),
+        Arc::clone(&epoch),
+        Arc::clone(&muted),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+        CrossfadeLink::new(),
+    );
+    let mut data = vec![0.0f32; CB_FRAMES];
+
+    epoch.bump();
+    callback(&mut data, &callback_info());
+    assert!(!epoch.caught_up(), "a muted tick adopted the seek");
+
+    // Decoded before the seek landed, and still in the ring when the output unmutes.
+    for _ in 0..CB_FRAMES {
+        producer.push(0.5).expect("the ring was sized for this");
+    }
+    muted.store(false, Relaxed);
+    callback(&mut data, &callback_info());
+    assert!(epoch.caught_up(), "the unmuted tick left the gate shut");
+    assert_eq!(peak(&data), 0.0, "pre-seek audio reached the device");
 }
 
 #[test]

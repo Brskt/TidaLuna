@@ -1,8 +1,9 @@
 use super::output::AudioPipeline;
+use super::seek_epoch::SeekEpoch;
 use super::{DecodeCommand, DecodeEvent};
 use crate::player::buffer::{RamBuffer, ReadStop};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::Duration;
 use symphonia::core::codecs::CodecParameters;
@@ -20,7 +21,7 @@ pub(super) struct DecodeThreadConfig {
     pub event_tx: mpsc::Sender<DecodeEvent>,
     pub output_rate: u32,
     pub output_channels: u16,
-    pub seek_gen: Arc<AtomicU32>,
+    pub epoch: Arc<SeekEpoch>,
     /// Retires this thread's reader. A field rather than a call the spawner has to remember:
     /// a decoder parked in a starved read answers no command, and whoever joins it waits.
     pub reader_cancel: Arc<AtomicBool>,
@@ -50,6 +51,7 @@ enum PushOutcome {
 fn push_samples(
     samples: &[f32],
     producer: &mut rtrb::Producer<f32>,
+    epoch: &SeekEpoch,
     cmd_rx: &mpsc::Receiver<DecodeCommand>,
     decoded_samples: &AtomicU64,
     first_push_logged: &mut bool,
@@ -68,7 +70,13 @@ fn push_samples(
             }
         }
 
-        let available = producer.slots();
+        // Gated until the callback adopted the last seek: audio pushed before its drain would be
+        // drained with the old position's. The command poll above keeps running while gated.
+        let available = if epoch.caught_up() {
+            producer.slots()
+        } else {
+            0
+        };
         if available == 0 {
             std::thread::sleep(Duration::from_millis(1));
             continue;
@@ -125,7 +133,7 @@ struct DecodeContext<'a> {
     source_rate: u32,
     output_rate: u32,
     output_channels: u16,
-    seek_gen: &'a AtomicU32,
+    epoch: &'a SeekEpoch,
     decoded_samples: &'a AtomicU64,
     event_tx: &'a mpsc::Sender<DecodeEvent>,
 }
@@ -195,7 +203,7 @@ fn do_decode_seek(
             if let Some(p) = pipeline {
                 p.reset();
             }
-            ctx.seek_gen.fetch_add(1, Relaxed);
+            ctx.epoch.bump();
             let actual_ts = seeked.actual_ts.get() as u64;
             let out_ts = actual_ts * ctx.output_rate as u64 / ctx.source_rate as u64;
             ctx.decoded_samples
@@ -245,6 +253,7 @@ enum PushRun {
 fn push_until_settled(
     samples: &[f32],
     producer: &mut rtrb::Producer<f32>,
+    epoch: &SeekEpoch,
     cmd_rx: &mpsc::Receiver<DecodeCommand>,
     decoded_samples: &AtomicU64,
     first_push_logged: &mut bool,
@@ -255,6 +264,7 @@ fn push_until_settled(
         match push_samples(
             &samples[from..],
             producer,
+            epoch,
             cmd_rx,
             decoded_samples,
             first_push_logged,
@@ -308,7 +318,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
         event_tx,
         output_rate,
         output_channels,
-        seek_gen,
+        epoch,
         // Bound rather than dropped, because at one site the loop does have to poll it. A read
         // that fails names its stop in the error's payload, which is the precise answer and the
         // one `next_packet` is handed, but symphonia's probe scans for a format marker with
@@ -432,7 +442,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
         source_rate,
         output_rate,
         output_channels,
-        seek_gen: &seek_gen,
+        epoch: &epoch,
         decoded_samples: &decoded_samples,
         event_tx: &event_tx,
     };
@@ -515,6 +525,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
             match push_until_settled(
                 &carried_tail,
                 &mut producer,
+                &epoch,
                 &cmd_rx,
                 &decoded_samples,
                 &mut first_push_logged,
@@ -554,6 +565,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                     match push_until_settled(
                         &flushed,
                         &mut producer,
+                        &epoch,
                         &cmd_rx,
                         &decoded_samples,
                         &mut first_push_logged,
@@ -616,6 +628,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                             match push_until_settled(
                                 &pending_tail,
                                 &mut producer,
+                                &epoch,
                                 &cmd_rx,
                                 &decoded_samples,
                                 &mut first_push_logged,
@@ -761,6 +774,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
         match push_until_settled(
             samples_to_push,
             &mut producer,
+            &epoch,
             &cmd_rx,
             &decoded_samples,
             &mut first_push_logged,

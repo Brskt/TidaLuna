@@ -6,6 +6,7 @@ mod device;
 mod load;
 pub(super) mod output;
 mod playback;
+mod seek_epoch;
 mod transport;
 mod volume;
 
@@ -200,6 +201,9 @@ pub(super) struct PlayerThread<F> {
     /// The handles shared with the live cpal callback to run a fade. `None` until
     /// a cpal stream is open, and replaced wholesale whenever one is.
     cpal_xfade: Option<CrossfadeLink>,
+    /// The cpal stream's seek generation, handed to a fade's incoming decoder. Installed and
+    /// replaced with each stream, like `cpal_xfade`.
+    cpal_epoch: Option<Arc<seek_epoch::SeekEpoch>>,
     /// Last fade generation this thread has already promoted. The callback bumps
     /// its own counter; a difference is what says "a fade finished".
     xfade_seen_gen: u16,
@@ -354,7 +358,7 @@ pub(super) struct PlayerThread<F> {
     seeking: bool,
     seek_target: Option<f64>,
     /// Identity of the currently pinned seek, shared by all three backends and echoed back
-    /// on settlement. Monotonic, never reset. Distinct from `decode::seek_gen` and
+    /// on settlement. Monotonic, never reset. Distinct from the cpal `SeekEpoch` and
     /// `asio::flush_gen`, which drive ring drains and mean something else entirely.
     seek_ack_gen: u32,
     last_seek_emit: Option<f64>,
@@ -452,6 +456,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             current_duration: 0.0,
             crossfade_secs,
             cpal_xfade: None,
+            cpal_epoch: None,
             xfade_seen_gen: 0,
             xfade_refused_url: None,
             xfade_waiting_url: None,

@@ -395,7 +395,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let actual_channels = opened.channels;
         let stream = opened.stream;
         let ring_producer = opened.producer;
-        let seek_gen = opened.seek_gen;
+        let epoch = opened.epoch;
+        self.cpal_epoch = Some(Arc::clone(&epoch));
         self.cpal_muted = Some(opened.muted);
         self.cpal_mute_ack = Some(opened.mute_ack);
         self.cpal_stream_error = Some(opened.stream_error);
@@ -439,7 +440,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             event_tx: decode_event_tx,
             output_rate: actual_rate,
             output_channels: actual_channels,
-            seek_gen,
+            epoch,
             reader_cancel,
         }) else {
             // Same shape as the cpal-open failure above. The endpoint is open but nothing

@@ -4,6 +4,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Mutex};
 
+use super::super::seek_epoch::SeekEpoch;
 use crate::player::normalization::{Normalization, TrackGains};
 
 /// The incoming track's ring plus the fade length, handed to the callback when a
@@ -136,13 +137,12 @@ fn drain_into(c: &mut rtrb::Consumer<f32>, dst: &mut [f32]) -> usize {
 pub(super) fn build_cpal_callback(
     mut consumer: rtrb::Consumer<f32>,
     gain: OutputGain,
-    seek_gen: Arc<AtomicU32>,
+    epoch: Arc<SeekEpoch>,
     muted: Arc<AtomicBool>,
     mute_ack: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
     xfade: CrossfadeLink,
 ) -> impl FnMut(&mut [f32], &cpal::OutputCallbackInfo) + Send + 'static {
-    let mut local_gen: u32 = 0;
     let mut slot: Option<CrossfadeSlot> = None;
     let mut fade_pos: usize = 0;
     // One rescale per fade. `M` shrinks as the tail is drained; recomputing it every
@@ -165,6 +165,9 @@ pub(super) fn build_cpal_callback(
     // `consumer` is borrowed per use, never once at the top: a completed fade
     // reassigns it, and a borrow spanning the body would not compile.
     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+        // Read before `muted`: a user seek stores the mute before the decoder can bump; a tick
+        // that sees the bump and then an unmuted output cannot be adopting a seek still muted.
+        let pending_seek = epoch.pending();
         if muted.load(Relaxed) {
             let n = consumer.slots();
             if n > 0
@@ -179,16 +182,17 @@ pub(super) fn build_cpal_callback(
             return;
         }
 
-        // Seek gen changed - drain stale samples from before the seek
-        let cur_gen = seek_gen.load(Relaxed);
-        if cur_gen != local_gen {
+        // A seek moved the source: drain what was decoded before it, then open the decoder's gate.
+        // Only an unmuted tick adopts; a muted one discards whatever it is handed, and adopting
+        // there would feed it the post-seek audio.
+        if let Some(generation) = pending_seek {
             let n = consumer.slots();
             if n > 0
                 && let Ok(chunk) = consumer.read_chunk(n)
             {
                 chunk.commit_all();
             }
-            local_gen = cur_gen;
+            epoch.adopt(generation);
         }
 
         // Cancellation is drained BEFORE adoption, and that order is the contract. The

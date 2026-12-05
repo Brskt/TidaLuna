@@ -1,6 +1,7 @@
+use super::super::seek_epoch::SeekEpoch;
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use super::mixer::{CrossfadeLink, OutputGain, build_cpal_callback};
 use super::{STREAM_ERR_DEFAULT_GONE, STREAM_ERR_DEVICE_LOST, STREAM_ERR_UNKNOWN};
@@ -187,7 +188,7 @@ pub(in crate::player::thread) struct OpenedStream {
     pub producer: rtrb::Producer<f32>,
     pub rate: u32,
     pub channels: u16,
-    pub seek_gen: Arc<AtomicU32>,
+    pub epoch: Arc<SeekEpoch>,
     pub muted: Arc<AtomicBool>,
     pub mute_ack: Arc<AtomicBool>,
     pub stream_error: Arc<AtomicU8>,
@@ -234,7 +235,7 @@ fn open_with_config(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     gain: &OutputGain,
-    seek_gen: &Arc<AtomicU32>,
+    epoch: &Arc<SeekEpoch>,
     muted: &Arc<AtomicBool>,
     mute_ack: &Arc<AtomicBool>,
     stream_error: &Arc<AtomicU8>,
@@ -248,7 +249,7 @@ fn open_with_config(
     let cb = build_cpal_callback(
         consumer,
         gain.clone(),
-        seek_gen.clone(),
+        epoch.clone(),
         muted.clone(),
         mute_ack.clone(),
         played_samples.clone(),
@@ -279,7 +280,7 @@ fn open_with_config(
         producer,
         rate: config.sample_rate,
         channels: config.channels,
-        seek_gen: seek_gen.clone(),
+        epoch: epoch.clone(),
         muted: muted.clone(),
         mute_ack: mute_ack.clone(),
         stream_error: stream_error.clone(),
@@ -329,7 +330,7 @@ fn open_on_device(
     source_channels: u16,
     gain: &OutputGain,
 ) -> Result<OpenedStream, OpenFailure> {
-    let seek_gen = Arc::new(AtomicU32::new(0));
+    let epoch = Arc::new(SeekEpoch::default());
     let muted = Arc::new(AtomicBool::new(false));
     let mute_ack = Arc::new(AtomicBool::new(false));
     let stream_error = Arc::new(AtomicU8::new(0));
@@ -365,7 +366,7 @@ fn open_on_device(
             device,
             &config,
             gain,
-            &seek_gen,
+            &epoch,
             &muted,
             &mute_ack,
             &stream_error,

@@ -815,6 +815,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.cpal_stream_error = Some(opened.stream_error);
         self.played_samples = opened.played_samples;
         self.cpal_xfade = Some(opened.xfade);
+        self.cpal_epoch = Some(std::sync::Arc::clone(&opened.epoch));
         self.xfade_seen_gen = 0;
 
         self.sample_rate = actual_rate;
@@ -843,7 +844,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             event_tx: decode_event_tx,
             output_rate: actual_rate,
             output_channels: actual_channels,
-            seek_gen: opened.seek_gen,
+            epoch: opened.epoch,
             reader_cancel,
         }) else {
             // Reported like the open's other failures, unless `by` keeps it silent; nothing is

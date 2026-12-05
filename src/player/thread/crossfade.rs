@@ -3,7 +3,7 @@ use super::output::CrossfadeSlot;
 use super::{CrossfadeState, DecodeCommand, PlayerThread};
 use crate::player::{MediaErrorCode, MediaFormatSnapshot, PlayerEvent};
 use std::sync::atomic::{
-    AtomicU32, AtomicU64,
+    AtomicU64,
     Ordering::{Acquire, Relaxed},
 };
 use std::sync::mpsc;
@@ -112,6 +112,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return;
         }
         let Some(xfade) = self.cpal_xfade.clone() else {
+            return;
+        };
+        // The stream's own generation: the incoming decoder never seeks before promotion (a seek
+        // cancels the fade first), and once promoted it is the decoder the callback already watches.
+        let Some(epoch) = self.cpal_epoch.clone() else {
             return;
         };
 
@@ -277,7 +282,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             event_tx,
             output_rate: self.sample_rate,
             output_channels: self.channels,
-            seek_gen: Arc::new(AtomicU32::new(0)),
+            epoch,
             reader_cancel: reader_cancel.clone(),
         }) else {
             self.xfade_refused_url = Some(track.url);

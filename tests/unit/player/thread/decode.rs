@@ -18,9 +18,10 @@ use super::{
     push_samples, push_until_settled, spawn_decode_thread,
 };
 use crate::player::buffer::RamBuffer;
+use crate::player::thread::seek_epoch::SeekEpoch;
 use crate::player::thread::wav_fixture::wav_s16_mono;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -58,10 +59,51 @@ fn a_resume_does_not_interrupt_a_push() {
     // Samples only flow while the decoder runs; a resume arriving mid-push asks for
     // nothing, and absorbing it keeps the caller from a decision with no content.
     assert!(matches!(
-        push_samples(&[0.5f32; 8], &mut producer, &rx, &counted, &mut logged),
+        push_samples(
+            &[0.5f32; 8],
+            &mut producer,
+            &SeekEpoch::default(),
+            &rx,
+            &counted,
+            &mut logged
+        ),
         PushOutcome::Drained
     ));
     assert_eq!(consumer.slots(), 8, "a resume cost the push its samples");
+}
+
+/// A push after a seek waits until the callback adopted it: audio landing before that drain
+/// would be thrown away with the old position's.
+#[test]
+fn a_push_after_a_seek_waits_for_the_callback_to_adopt_it() {
+    let (mut producer, consumer) = ring(64);
+    let (_tx, rx) = mpsc::channel::<DecodeCommand>();
+    let epoch = Arc::new(SeekEpoch::default());
+    epoch.bump();
+    let pusher = {
+        let epoch = Arc::clone(&epoch);
+        std::thread::spawn(move || {
+            let counted = AtomicU64::new(0);
+            let mut logged = true;
+            let outcome = push_samples(
+                &[0.5f32; 8],
+                &mut producer,
+                &epoch,
+                &rx,
+                &counted,
+                &mut logged,
+            );
+            (outcome, producer)
+        })
+    };
+
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(consumer.slots(), 0, "the push ran ahead of the drain");
+    let generation = epoch.pending().expect("the bump is pending");
+    epoch.adopt(generation);
+    let (outcome, _producer) = pusher.join().unwrap();
+    assert!(matches!(outcome, PushOutcome::Drained));
+    assert_eq!(consumer.slots(), 8, "the adopted push lost samples");
 }
 
 #[test]
@@ -84,6 +126,7 @@ fn a_pause_hands_back_only_what_the_ring_did_not_take() {
     match push_until_settled(
         &samples,
         &mut producer,
+        &SeekEpoch::default(),
         &rx,
         &counted,
         &mut logged,
@@ -127,6 +170,7 @@ fn a_refused_seek_resumes_where_the_push_stopped() {
     let run = push_until_settled(
         &samples,
         &mut producer,
+        &SeekEpoch::default(),
         &rx,
         &counted,
         &mut logged,
@@ -168,6 +212,7 @@ fn a_moved_seek_abandons_what_is_left() {
     let run = push_until_settled(
         &samples,
         &mut producer,
+        &SeekEpoch::default(),
         &rx,
         &counted,
         &mut logged,
@@ -190,6 +235,7 @@ fn a_stop_ends_the_run() {
         push_until_settled(
             &[0.5f32; 8],
             &mut producer,
+            &SeekEpoch::default(),
             &rx,
             &counted,
             &mut logged,
@@ -224,6 +270,9 @@ struct Decoding {
     cmd_tx: mpsc::Sender<DecodeCommand>,
     events: mpsc::Receiver<DecodeEvent>,
     ring: rtrb::Consumer<f32>,
+    /// Adopted by `drain`, which plays the output callback's part: the decoder pushes nothing
+    /// after a seek until it is.
+    epoch: Arc<SeekEpoch>,
     decoded: Arc<AtomicU64>,
     completions: usize,
     /// Every seek answer in arrival order, generation and refusal together: a count alone
@@ -238,6 +287,7 @@ impl Decoding {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let decoded = Arc::new(AtomicU64::new(0));
+        let epoch = Arc::new(SeekEpoch::default());
         let thread = spawn_decode_thread(DecodeThreadConfig {
             buffer: RamBuffer::from_complete(bytes),
             producer,
@@ -246,7 +296,7 @@ impl Decoding {
             event_tx,
             output_rate,
             output_channels: 1,
-            seek_gen: Arc::new(AtomicU32::new(0)),
+            epoch: Arc::clone(&epoch),
             reader_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .expect("the OS gives this test its decode thread");
@@ -254,6 +304,7 @@ impl Decoding {
             cmd_tx,
             events,
             ring,
+            epoch,
             decoded,
             completions: 0,
             acks: Vec::new(),
@@ -279,6 +330,11 @@ impl Decoding {
     }
 
     fn drain(&mut self, into: &mut Vec<f32>) {
+        // Adopted before popping, unlike the callback: these tests read the residue a seek
+        // leaves in the ring, which the callback would discard.
+        if let Some(generation) = self.epoch.pending() {
+            self.epoch.adopt(generation);
+        }
         while let Ok(sample) = self.ring.pop() {
             into.push(sample);
         }
@@ -373,7 +429,7 @@ fn a_reader_retired_during_the_probe_reports_a_stop() {
         event_tx,
         output_rate: 44_100,
         output_channels: 1,
-        seek_gen: Arc::new(AtomicU32::new(0)),
+        epoch: Arc::new(SeekEpoch::default()),
         reader_cancel: Arc::clone(&retire),
     })
     .expect("the OS gives this test its decode thread");
@@ -434,7 +490,7 @@ fn a_buffer_cancelled_mid_stream_reports_a_stop() {
         event_tx,
         output_rate: RATE,
         output_channels: 1,
-        seek_gen: Arc::new(AtomicU32::new(0)),
+        epoch: Arc::new(SeekEpoch::default()),
         reader_cancel: Arc::new(AtomicBool::new(false)),
     })
     .expect("the OS gives this test its decode thread");
