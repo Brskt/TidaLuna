@@ -15,10 +15,13 @@ pub(crate) use auth::{
     AuthInfo, OAuthAuthInfo, OAuthFormParameters, OAuthParameters, OAuthServerInfo, ServerInfo,
 };
 pub(crate) use device::{DeviceType, MdnsDevice};
+pub(crate) use device_frame::{
+    DeviceText, Hearing, Notice, Payload, TextField, controller_notification,
+    normalize_device_frame,
+};
 pub(crate) use media::{
     LoadSource, MediaInfo, MediaMetadata, NamedMedia, ResolvedStream, default_policy,
 };
-pub(crate) use device_frame::{DeviceText, TextField, normalize_device_frame};
 pub(crate) use playback::{PbPlayState, PbState, PlaybackNotification, PlayerState, RequestResult};
 pub(crate) use queue::{
     HttpFailure, QueueChangeReason, QueueInfo, QueueItem, QueueNotification, RepeatMode,

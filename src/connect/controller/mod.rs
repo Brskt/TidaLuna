@@ -4,6 +4,7 @@ pub(crate) mod server_info;
 pub(crate) mod session;
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -11,13 +12,13 @@ use tokio_util::sync::CancellationToken;
 use crate::connect::failure_latch::FailureLatch;
 use crate::connect::mdns::browser::{BrowserEvent, MdnsBrowser};
 use crate::connect::types::{
-    DeviceText, MdnsDevice, MediaInfo, PlaybackNotification, PlayerState, SessionNotification,
+    DeviceText, Hearing, MdnsDevice, Notice, Payload, SessionNotification,
 };
 use crate::connect::ws::client::{WsClient, WsClientEvent};
 
 use dial::ConnectFailure;
 use server_info::{Queued, ServerInfoClaim, ServerInfoLedger};
-use session::{ControllerSession, ControllerSessionEvent, EndQueue, ResumePlan};
+use session::{ControllerSession, ControllerSessionEvent, DevicePlayback, EndQueue, ResumePlan};
 
 /// Cap on tracked discovered devices; a malicious LAN advertiser could otherwise
 /// grow the list without bound by announcing many instances.
@@ -55,13 +56,14 @@ fn insert_device_capped(
     DeviceUpsert::Added
 }
 
-/// One report per outage of a device sending frames whose text field is not JSON, a latch for
-/// each field: a chatty device cannot spend the budget of the `verr!` lines everything else
-/// shares, and one field's outage cannot hide or re-arm the other's.
+/// One report per outage of a device sending frames whose text field is not JSON, or media changes
+/// the page may not hear, a latch for each: a chatty device cannot spend the budget of the `verr!`
+/// lines everything else shares, and one fault's outage cannot hide or re-arm another's.
 #[derive(Default)]
 pub(crate) struct FrameFaults {
     description: FailureLatch,
     custom_data: FailureLatch,
+    media_info: FailureLatch,
 }
 
 impl FrameFaults {
@@ -70,6 +72,11 @@ impl FrameFaults {
             DeviceText::Description => &self.description,
             DeviceText::CustomData => &self.custom_data,
         }
+    }
+
+    /// The outage of media changes withheld from the page: no `mediaInfo` object, or no `metadata`.
+    pub(crate) fn media_info(&self) -> &FailureLatch {
+        &self.media_info
     }
 }
 
@@ -96,12 +103,6 @@ pub(crate) struct TidalConnectController {
     /// Bumped by every browser event applied to the list: what a connect request waits on
     /// for a device the browse has not resolved yet.
     device_changes: watch::Sender<()>,
-    /// Last known player state from notifyPlayerStatusChanged
-    last_player_state: PlayerState,
-    /// Last known playback progress (ms)
-    last_progress: u64,
-    /// Last known media info from notifyMediaChanged
-    last_media: Option<MediaInfo>,
     session_credential: Option<String>,
     /// Bumped on every WS install. `WsClient::shutdown()` emits `ConnectionLost`
     /// unconditionally on its way out: a socket we superseded on purpose looks exactly
@@ -128,9 +129,6 @@ impl TidalConnectController {
             session: None,
             discovered_devices: Vec::new(),
             device_changes: watch::channel(()).0,
-            last_player_state: PlayerState::Idle,
-            last_progress: 0,
-            last_media: None,
             session_credential: None,
             connection_gen: 0,
             end_owed: false,
@@ -370,25 +368,6 @@ impl TidalConnectController {
                             return event;
                         }
                     }
-                    // Cache playback state for play/pause routing and get_state snapshot
-                    "notifyPlayerStatusChanged" => {
-                        if let Ok(PlaybackNotification::NotifyPlayerStatusChanged {
-                            player_state,
-                            progress,
-                            ..
-                        }) = serde_json::from_value::<PlaybackNotification>(json.clone())
-                        {
-                            self.last_player_state = player_state;
-                            self.last_progress = progress;
-                        }
-                    }
-                    "notifyMediaChanged" => {
-                        if let Ok(PlaybackNotification::NotifyMediaChanged { media_info }) =
-                            serde_json::from_value::<PlaybackNotification>(json.clone())
-                        {
-                            self.last_media = Some(*media_info);
-                        }
-                    }
                     "notifyContentServerError" | "notifyQueueServerError" => {
                         self.server_info.forget_sent();
                     }
@@ -479,16 +458,57 @@ impl TidalConnectController {
         self.session.as_ref().map(|s| s.ws.clone())
     }
 
-    pub fn last_player_state(&self) -> PlayerState {
-        self.last_player_state
+    fn playback(&self) -> Option<&DevicePlayback> {
+        self.session.as_ref().and_then(ControllerSession::playback)
     }
 
-    pub fn last_progress(&self) -> u64 {
-        self.last_progress
+    /// Keeps what the page heard of the device's player, on the session, which ends it: play/pause
+    /// routing and the snapshot read it. Decided by `hearing` alone; the two readers cannot disagree.
+    pub fn hear(&mut self, hearing: &Hearing<'_>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Hearing::Heard { notice, payload } = hearing else {
+            return;
+        };
+        match (notice, payload) {
+            (Notice::MediaChanged, Payload::Field(Some(media))) => {
+                session.playback.media = Some((*media).clone());
+            }
+            (Notice::PlayerStatusChanged, Payload::Fields(fields)) => {
+                session.playback.status = Some(
+                    fields
+                        .iter()
+                        .map(|(name, value)| (*name, (*value).clone()))
+                        .collect(),
+                );
+            }
+            (
+                Notice::MediaChanged
+                | Notice::PlayerStatusChanged
+                | Notice::DeviceStatusChanged
+                | Notice::QueueChanged
+                | Notice::QueueItemsChanged
+                | Notice::ServerError,
+                _,
+            ) => {}
+        }
     }
 
-    pub fn last_media(&self) -> Option<&MediaInfo> {
-        self.last_media.as_ref()
+    /// Whether the device last said `PLAYING`, the one state TIDAL's controller pauses.
+    pub fn device_is_playing(&self) -> bool {
+        self.last_status()
+            .and_then(|status| status.get("playerState"))
+            .and_then(serde_json::Value::as_str)
+            == Some("PLAYING")
+    }
+
+    pub fn last_status(&self) -> Option<&BTreeMap<&'static str, serde_json::Value>> {
+        self.playback()?.status.as_ref()
+    }
+
+    pub fn last_media(&self) -> Option<&serde_json::Value> {
+        self.playback()?.media.as_ref()
     }
 
     pub fn session_info(&self) -> Option<(&str, &MdnsDevice, bool, u64)> {

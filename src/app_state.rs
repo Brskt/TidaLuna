@@ -813,8 +813,8 @@ pub(crate) static APP_STATE: std::sync::OnceLock<Arc<Mutex<AppState>>> = std::sy
 ///
 /// Posting earlier is safe on its own. CEF finds no task runner and answers
 /// false. It also logs a warning no embedder can configure, and CEF's own
-/// internals skip that path for exactly that reason; the two callers an OS
-/// event can reach before CEF is up ask here first, an outside quit request
+/// internals skip that path for exactly that reason; the callers an OS event
+/// or a Connect peer can reach before CEF is up ask here first, an outside quit request
 /// asks `quit`'s own phase, and a posted Quit reads the answer. Every other
 /// `post_task` sits inside a callback that already proves CEF runs.
 static CONTEXT_READY: AtomicBool = AtomicBool::new(false);
@@ -894,30 +894,42 @@ pub(crate) fn js_string_literal(s: &str) -> String {
     escape_js_line_terminators(serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()))
 }
 
+/// `json` as a JS expression whose value is the one JSON describes. Spliced raw as an object
+/// literal instead, a `"__proto__"` key would set the object's prototype, not make an own key.
+pub(crate) fn js_json_expr(json: &str) -> String {
+    format!("JSON.parse({})", js_string_literal(json))
+}
+
+/// The JS that hands `args`, JS expressions, to the page's listeners on `channel`.
+pub(crate) fn js_emit_call(channel: &str, args: &[String]) -> String {
+    let mut js = format!("{IPC_EMIT_PREFIX}{}", js_string_literal(channel));
+    for arg in args {
+        js.push(',');
+        js.push_str(arg);
+    }
+    js.push_str(");");
+    js
+}
+
+/// The JS that hands `data` to the page's listeners on `channel`; `None` when it does not serialize.
+pub(crate) fn js_emit_data(channel: &str, data: &impl serde::Serialize) -> Option<String> {
+    let json = serde_json::to_string(data).ok()?;
+    Some(js_emit_call(channel, &[js_json_expr(&json)]))
 }
 
 pub(crate) fn emit_ipc_event(channel: &str) {
-    let js = format!("{IPC_EMIT_PREFIX}{});", js_string_literal(channel));
-    let _ = eval_js(&js);
+    let _ = eval_js(&js_emit_call(channel, &[]));
 }
 
 pub(crate) fn emit_ipc_event_with_args(channel: &str, args: &[&str]) {
     let args_js: Vec<String> = args.iter().copied().map(js_string_literal).collect();
-    let js = format!(
-        "{IPC_EMIT_PREFIX}{},{});",
-        js_string_literal(channel),
-        args_js.join(",")
-    );
-    let _ = eval_js(&js);
+    let _ = eval_js(&js_emit_call(channel, &args_js));
 }
 
 pub(crate) fn emit_ipc_event_with_data(channel: &str, data: &impl serde::Serialize) {
-    let json = match serde_json::to_string(data) {
-        Ok(j) => escape_js_line_terminators(j),
-        Err(_) => return,
-    };
-    let js = format!("{IPC_EMIT_PREFIX}{},{json});", js_string_literal(channel));
-    let _ = eval_js(&js);
+    if let Some(js) = js_emit_data(channel, data) {
+        let _ = eval_js(&js);
+    }
 }
 
 /// Only allow `https://` URLs to be opened by the OS.

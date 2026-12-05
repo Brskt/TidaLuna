@@ -38,8 +38,8 @@ export interface MediaInfo {
     streamType?: string;
     metadata?: MediaMetadata;
     customData?: unknown;
-    mediaType: number;
-    policy: unknown;
+    mediaType?: number;
+    policy?: unknown;
 }
 
 export interface QueueInfo {
@@ -72,17 +72,9 @@ export interface ConnectionLostPayload {
     connection: number;
 }
 
-export interface MediaChangedPayload {
-    mediaInfo?: MediaInfo;
-}
-
 export interface PlayerStatusChangedPayload {
     playerState: PlayerState;
     progress: number;
-}
-
-export interface QueueChangedPayload {
-    queueInfo?: QueueInfo;
 }
 
 export interface ServerErrorPayload {

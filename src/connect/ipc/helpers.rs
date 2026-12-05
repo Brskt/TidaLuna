@@ -2,7 +2,7 @@
 //!
 //! Covers four kinds of functionality:
 //! * State lookups into `ConnectManager` (`existing_controller`, `get_session_ws`,
-//!   `get_last_player_state`).
+//!   `device_is_playing`).
 //! * Device command dispatch (`send_device_cmd`, `send_device_cmd_simple`).
 //! * CEF UI-thread posting for IPC event emission (`post_emit`,
 //!   `post_emit_with_data`), plus forwarding of controller WS notifications
@@ -20,7 +20,7 @@ use crate::connect::controller::server_info::{
     Delivery, Queued, ServerInfoClaim, build_content_server_info, build_server_info,
 };
 use crate::connect::controller::session::ControllerSessionEvent;
-use crate::connect::types::{PlayerState, ServerInfo};
+use crate::connect::types::{Hearing, Notice, Payload, ServerInfo, controller_notification};
 use crate::connect::ws::client::WsClient;
 use crate::ipc::plugin::{ipc_callback_err, ipc_callback_ok};
 use crate::platform::secure_store::StoredTokenState;
@@ -41,16 +41,16 @@ pub(super) fn existing_controller() -> Option<Arc<Mutex<TidalConnectController>>
     .flatten()
 }
 
-pub(super) fn get_last_player_state() -> PlayerState {
+pub(super) fn device_is_playing() -> bool {
     with_state(|state| {
         state.connect.as_ref().and_then(|cm| {
             let ctrl = cm.controller()?;
             let guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            Some(guard.last_player_state())
+            Some(guard.device_is_playing())
         })
     })
     .flatten()
-    .unwrap_or(PlayerState::Idle)
+    .unwrap_or(false)
 }
 
 pub(super) fn get_session_ws() -> Option<Arc<WsClient>> {
@@ -264,18 +264,27 @@ pub(super) fn send_device_cmd(cmd: serde_json::Value, callback: IpcCallback) {
     }
 }
 
-pub(super) fn forward_controller_notification(json: &serde_json::Value) {
-    let cmd = json.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    let channel = match cmd {
-        "notifyMediaChanged" => "connect.media_changed",
-        "notifyPlayerStatusChanged" => "connect.player_status_changed",
-        "notifyDeviceStatusChanged" => "connect.device_status_changed",
-        "notifyQueueChanged" => "connect.queue_changed",
-        "notifyQueueItemsChanged" => "connect.queue_items_changed",
-        "notifyContentServerError" | "notifyQueueServerError" => "connect.server_error",
-        _ => return,
-    };
-    post_emit_with_data(channel, json);
+pub(super) fn channel(notice: Notice) -> &'static str {
+    match notice {
+        Notice::MediaChanged => "connect.media_changed",
+        Notice::PlayerStatusChanged => "connect.player_status_changed",
+        Notice::DeviceStatusChanged => "connect.device_status_changed",
+        Notice::QueueChanged => "connect.queue_changed",
+        Notice::QueueItemsChanged => "connect.queue_items_changed",
+        Notice::ServerError => "connect.server_error",
+    }
+}
+
+pub(super) fn forward_controller_notification(frame: &serde_json::Value) {
+    match controller_notification(frame) {
+        // `relay_event` reports a withheld frame and never hands it here.
+        Hearing::Unforwarded | Hearing::Withheld { .. } => {}
+        Hearing::Heard { notice, payload } => match payload {
+            Payload::Field(Some(value)) => post_emit_with_data(channel(notice), value),
+            Payload::Field(None) => post_emit(channel(notice)),
+            Payload::Fields(fields) => post_emit_with_data(channel(notice), &fields),
+        },
+    }
 }
 
 /// TIDAL's `TCnotifyConnectFailed`: the frontend relays it as CONNECT_TO_DEVICE_FAILED.
@@ -329,28 +338,14 @@ pub(super) fn emit_controller_session_event(event: &ControllerSessionEvent, gene
 // the CEF UI thread. Since connect events originate in tokio tasks, we
 // serialise the JS string and post it via `wrap_task!`/`post_task`.
 
-fn build_emit_js(channel: &str, data_json: Option<&str>) -> String {
-    let chan = crate::app_state::js_string_literal(channel);
-    match data_json {
-        Some(json) => format!(
-            "if(typeof window.__LUNAR_IPC_EMIT__==='function')window.__LUNAR_IPC_EMIT__({chan},{json});"
-        ),
-        None => format!(
-            "if(typeof window.__LUNAR_IPC_EMIT__==='function')window.__LUNAR_IPC_EMIT__({chan});"
-        ),
-    }
-}
-
 pub(crate) fn post_emit(channel: &str) {
-    post_js_to_ui(build_emit_js(channel, None));
+    post_js_to_ui(crate::app_state::js_emit_call(channel, &[]));
 }
 
 pub(crate) fn post_emit_with_data(channel: &str, data: &impl serde::Serialize) {
-    let json = match serde_json::to_string(data) {
-        Ok(j) => crate::app_state::escape_js_line_terminators(j),
-        Err(_) => return,
-    };
-    post_js_to_ui(build_emit_js(channel, Some(&json)));
+    if let Some(js) = crate::app_state::js_emit_data(channel, data) {
+        post_js_to_ui(js);
+    }
 }
 
 /// Dropped before CEF's context is up: no page exists yet to hear it, and the Connect tasks that

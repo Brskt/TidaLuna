@@ -44,7 +44,7 @@ fn server_error(description: &str) -> WsClientEvent {
 fn media(custom_data: &str) -> WsClientEvent {
     WsClientEvent::message(json!({
         "command": "notifyMediaChanged",
-        "mediaInfo": { "itemId": "i", "mediaId": "1", "customData": custom_data },
+        "mediaInfo": { "itemId": "i", "mediaId": "1", "metadata": {}, "customData": custom_data },
     }))
 }
 
@@ -76,10 +76,7 @@ async fn a_frame_is_parsed_before_the_controller_and_the_page_read_it() {
         "HI_RES_LOSSLESS"
     );
     let snapshot = ctrl.lock().unwrap().last_media().cloned().expect("media");
-    assert_eq!(
-        snapshot.custom_data.expect("custom data")["audioQuality"],
-        "HI_RES_LOSSLESS"
-    );
+    assert_eq!(snapshot["customData"]["audioQuality"], "HI_RES_LOSSLESS");
 }
 
 /// A frame of a connection the controller moved past is dropped as it is, before anything reads it:
@@ -173,6 +170,29 @@ async fn each_text_field_is_reported_once_per_outage() {
             .is_none(),
         "relayed without the field"
     );
+}
+
+/// A media change without a `mediaInfo` object, or whose `mediaInfo` lacks `metadata`, never
+/// reaches the page, which would lose TIDAL's saga tree to it. Its outage is reported once, by kind
+/// and without the device's text.
+#[tokio::test]
+async fn a_withheld_media_change_is_reported_once_per_outage() {
+    let mut server = MockWsServer::new().await.unwrap();
+    let (ctrl, conn_gen, _conn) = live_controller(&mut server, &device()).await;
+    let page = Recorder::default();
+    let _ = take_lines();
+    let relay = |event| assert!(relay_event(&ctrl, conn_gen, event, &page));
+    let withheld = |media_info: serde_json::Value| {
+        WsClientEvent::message(json!({ "command": "notifyMediaChanged", "mediaInfo": media_info }))
+    };
+
+    relay(withheld(json!("peer text")));
+    relay(withheld(json!({ "itemId": "i", "mediaId": "1" })));
+    let lines = take_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("mediaInfo is a string"), "{lines:?}");
+    assert!(!lines[0].contains("peer text"), "{lines:?}");
+    assert!(page.frames.borrow().is_empty(), "the page heard none");
 }
 
 fn discovered(port: u16) -> BrowserEvent {

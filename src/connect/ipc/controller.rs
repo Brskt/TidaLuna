@@ -17,7 +17,8 @@ use crate::connect::controller::flight::{ConnectFlights, Unanswered, Verdict};
 use crate::connect::controller::session::{ControllerSessionEvent, ResumePlan};
 use crate::connect::failure_latch::FailureLatch;
 use crate::connect::types::{
-    DeviceText, MdnsDevice, ReceiverConfig, TextField, normalize_device_frame,
+    DeviceText, Hearing, MdnsDevice, Notice, ReceiverConfig, TextField, controller_notification,
+    normalize_device_frame,
 };
 use crate::connect::ws::client::{WsClient, WsClientEvent};
 use crate::ipc::plugin::{ipc_callback_err, ipc_callback_ok};
@@ -453,6 +454,26 @@ fn relay_event(
                     TextField::Parsed => latch.recovered(),
                     TextField::Untouched => {}
                 }
+            }
+            // A media change the page may not hear is an outage of its own; one it hears ends it.
+            // The controller keeps what the page heard, for a reloaded page to replay the live one.
+            {
+                let hearing = controller_notification(&frame);
+                let media_info = guard.frame_faults().media_info();
+                match &hearing {
+                    Hearing::Withheld { media_info: kind } => {
+                        media_info.failed(format_args!(
+                            "[connect::controller] notifyMediaChanged withheld: mediaInfo is {kind}"
+                        ));
+                        relay = false;
+                    }
+                    Hearing::Heard {
+                        notice: Notice::MediaChanged,
+                        ..
+                    } => media_info.recovered(),
+                    Hearing::Unforwarded | Hearing::Heard { .. } => {}
+                }
+                guard.hear(&hearing);
             }
             WsClientEvent::Message { frame, bytes, held }
         }

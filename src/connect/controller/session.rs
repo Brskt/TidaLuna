@@ -1,7 +1,18 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::connect::types::{MdnsDevice, SessionCommand, SessionNotification};
 use crate::connect::ws::client::WsClient;
+
+/// What the page last heard of the device's player, as it heard it. It lives in the session and
+/// ends with it: a `PLAYING` of a device the user left cannot survive to steer the next one.
+#[derive(Default)]
+pub(crate) struct DevicePlayback {
+    pub(super) media: Option<serde_json::Value>,
+    /// The fields of the last status, replaced whole by the next: one without `playerState` says
+    /// the device is not playing, as TIDAL's controller reads it.
+    pub(super) status: Option<BTreeMap<&'static str, serde_json::Value>>,
+}
 
 struct ActiveSession {
     session_id: String,
@@ -54,6 +65,7 @@ pub(crate) struct ControllerSession {
     pub(crate) ws: Arc<WsClient>,
     /// The controller's `connection_gen` when `ws` was installed.
     pub(super) connection: u64,
+    pub(super) playback: DevicePlayback,
 }
 
 impl ControllerSession {
@@ -80,6 +92,7 @@ impl ControllerSession {
             },
             ws,
             connection,
+            playback: DevicePlayback::default(),
         };
         (session, event)
     }
@@ -190,5 +203,11 @@ impl ControllerSession {
         let s = &self.current;
         self.is_live()
             .then_some((s.session_id.as_str(), &s.device, s.joined, self.connection))
+    }
+
+    /// What the device said of its player, for the live session only, as `session_info` is: a
+    /// session kept to resume reads empty until it is live again.
+    pub fn playback(&self) -> Option<&DevicePlayback> {
+        self.is_live().then_some(&self.playback)
     }
 }

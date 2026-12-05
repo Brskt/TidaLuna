@@ -3,15 +3,12 @@
 //! command and delegates to `send_device_cmd`.
 
 use crate::app_state::{IpcCallback, IpcMessage};
-use crate::connect::types::PlayerState;
 
-use super::helpers::{get_last_player_state, send_device_cmd, send_device_cmd_simple};
+use super::helpers::{device_is_playing, send_device_cmd, send_device_cmd_simple};
 
+/// TIDAL's controller pauses a device that last said `PLAYING` and plays any other (`playOrPause`).
 pub(super) fn play_or_pause(callback: IpcCallback) {
-    let cmd = match get_last_player_state() {
-        PlayerState::Playing => "pause",
-        _ => "play",
-    };
+    let cmd = if device_is_playing() { "pause" } else { "play" };
     send_device_cmd_simple(cmd, callback);
 }
 

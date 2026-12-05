@@ -14,9 +14,9 @@ import type {
     ConnectionLostPayload,
     ConnectStateSnapshot,
     DevicesReceivedPayload,
-    MediaChangedPayload,
+    MediaInfo,
     PlayerStatusChangedPayload,
-    QueueChangedPayload,
+    QueueInfo,
     ReceiverMediaChangedPayload,
     ReceiverModesPayload,
     ServerErrorPayload,
@@ -119,12 +119,7 @@ export async function setupConnectEventListeners(store: Store, published: () => 
         store.dispatch({ type: "remotePlayback/CONNECTION_LOST" });
     });
 
-    onIpcEvent("connect.media_changed", (data: MediaChangedPayload) => {
-        store.dispatch({
-            type: "remotePlayback/tidalConnect/MEDIA_CHANGED",
-            payload: data?.mediaInfo ?? data,
-        });
-    });
+    onIpcEvent("connect.media_changed", (data?: unknown) => dispatchMediaChanged(store, data));
 
     onIpcEvent("connect.player_status_changed", (data: PlayerStatusChangedPayload) => {
         store.dispatch({
@@ -136,17 +131,17 @@ export async function setupConnectEventListeners(store: Store, published: () => 
         });
     });
 
-    onIpcEvent("connect.queue_changed", (data: QueueChangedPayload) => {
+    onIpcEvent("connect.queue_changed", (data?: QueueInfo) => {
         store.dispatch({
             type: "remotePlayback/tidalConnect/QUEUE_CHANGED",
-            payload: data?.queueInfo ?? data,
+            payload: data,
         });
     });
 
-    onIpcEvent("connect.queue_items_changed", (data: QueueChangedPayload) => {
+    onIpcEvent("connect.queue_items_changed", (data?: QueueInfo) => {
         store.dispatch({
             type: "remotePlayback/tidalConnect/QUEUE_ITEMS_CHANGED",
-            payload: data?.queueInfo ?? data,
+            payload: data,
         });
     });
 
@@ -207,6 +202,18 @@ async function readStateSnapshot(): Promise<ConnectStateSnapshot | undefined> {
     }
 }
 
+// TIDAL's media-change sagas test `'customData' in payload`: a payload without the key throws in a
+// forked saga, and the throw ends TIDAL's whole saga tree. TIDAL's controller always sets it, if
+// only to undefined. A change without `metadata`, which they also throw on, never leaves Rust.
+function dispatchMediaChanged(store: Store, media: unknown): void {
+    if (typeof media !== "object" || media === null || Array.isArray(media)) return;
+    const info = media as MediaInfo;
+    store.dispatch({
+        type: "remotePlayback/tidalConnect/MEDIA_CHANGED",
+        payload: { ...info, customData: info.customData },
+    });
+}
+
 function applyStateSnapshot(
     store: Store,
     state: ConnectStateSnapshot,
@@ -219,12 +226,7 @@ function applyStateSnapshot(
         });
     }
     if (state.session) connected(state.session);
-    if (state.media) {
-        store.dispatch({
-            type: "remotePlayback/tidalConnect/MEDIA_CHANGED",
-            payload: state.media,
-        });
-    }
+    dispatchMediaChanged(store, state.media);
     if (state.playerStatus) {
         store.dispatch({
             type: "remotePlayback/tidalConnect/UPDATE_PLAYER_STATE",

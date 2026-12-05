@@ -177,16 +177,12 @@ impl ConnectManager {
                     "connection": connection,
                 });
             }
+            // What the page heard live, as it heard it: a reloaded page replays the same.
             if let Some(media) = guard.last_media() {
-                snapshot["media"] = serde_json::to_value(media).unwrap_or_default();
+                snapshot["media"] = media.clone();
             }
-            let player_state = guard.last_player_state();
-            let progress = guard.last_progress();
-            if player_state != crate::connect::types::PlayerState::Idle {
-                snapshot["playerStatus"] = serde_json::json!({
-                    "playerState": player_state,
-                    "progress": progress,
-                });
+            if let Some(status) = guard.last_status() {
+                snapshot["playerStatus"] = serde_json::to_value(status).unwrap_or_default();
             }
         }
 

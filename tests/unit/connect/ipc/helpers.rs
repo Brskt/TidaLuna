@@ -1,13 +1,79 @@
 //! Tests for `src/connect/ipc/helpers.rs`, attached to it by `#[path]`.
 
-use super::{Queued, ServerInfoClaim, TidalConnectController, await_delivery, build_emit_js};
+use super::{Queued, ServerInfoClaim, TidalConnectController, await_delivery, channel};
 use crate::connect::testing::{MockWsServer, live_controller};
-use crate::connect::types::MdnsDevice;
+use crate::connect::types::{Hearing, MdnsDevice, Payload, controller_notification};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 /// How long a test waits for an answer, which the mock never gives.
 const SHORT: Duration = Duration::from_millis(50);
+
+/// What a device sends reaches the page's listeners as the JSON value itself: a nested `__proto__`
+/// key stays an own key, where an object literal would set the prototype the page's `in` tests read.
+#[test]
+fn a_device_field_reaches_the_page_as_its_json_value() {
+    let media = serde_json::json!({
+        "itemId": "i", "metadata": {},
+        "__proto__": { "customData": {} },
+        "customData": { "__proto__": { "audioQuality": "PEER" } },
+    });
+    let frame = serde_json::json!({ "command": "notifyMediaChanged", "mediaInfo": media });
+    let Hearing::Heard {
+        notice,
+        payload: Payload::Field(Some(heard)),
+    } = controller_notification(&frame)
+    else {
+        panic!("a media change is relayed as its mediaInfo");
+    };
+    let js =
+        crate::app_state::js_emit_data(channel(notice), heard).expect("a JSON value serializes");
+
+    let literal = js
+        .strip_prefix(
+            "if(typeof window.__LUNAR_IPC_EMIT__==='function')\
+             window.__LUNAR_IPC_EMIT__(\"connect.media_changed\",JSON.parse(",
+        )
+        .and_then(|s| s.strip_suffix("));"))
+        .expect("the data is one JSON.parse of a string literal");
+    let text: String = serde_json::from_str(literal).expect("a JS string literal");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+        media
+    );
+}
+
+/// A media change the page's sagas would throw on is withheld: heard, it would end TIDAL's whole
+/// saga tree. That is one with no `mediaInfo` object, or whose `mediaInfo` lacks `metadata`.
+#[test]
+fn a_media_change_without_a_media_info_object_is_withheld() {
+    let absent = serde_json::json!({ "command": "notifyMediaChanged" });
+    assert_eq!(
+        controller_notification(&absent),
+        Hearing::Withheld {
+            media_info: "absent"
+        }
+    );
+    for (media, kind) in [
+        (serde_json::Value::Null, "null"),
+        ("x".into(), "a string"),
+        (
+            serde_json::json!({ "itemId": "i", "mediaId": "1" }),
+            "an object without metadata",
+        ),
+        (
+            serde_json::json!({ "itemId": "i", "mediaId": "1", "metadata": null }),
+            "an object without metadata",
+        ),
+    ] {
+        let frame = serde_json::json!({ "command": "notifyMediaChanged", "mediaInfo": media });
+        assert_eq!(
+            controller_notification(&frame),
+            Hearing::Withheld { media_info: kind },
+            "{media}"
+        );
+    }
+}
 
 fn device() -> MdnsDevice {
     crate::connect::testing::device("d")
@@ -107,11 +173,11 @@ async fn deliveries_reach_the_wire_in_the_order_they_were_recorded() {
 }
 
 #[test]
-fn build_emit_js_keeps_channel_in_one_string_literal() {
+fn js_emit_call_keeps_channel_in_one_string_literal() {
     // A backslash before a quote defeats a single-quote-only escape; the
     // channel must stay one inert JS string literal that round-trips.
     let evil = "x\\';alert(1)//";
-    let js = build_emit_js(evil, None);
+    let js = crate::app_state::js_emit_call(evil, &[]);
     let inner = js
         .strip_prefix("if(typeof window.__LUNAR_IPC_EMIT__==='function')window.__LUNAR_IPC_EMIT__(")
         .and_then(|s| s.strip_suffix(");"))
