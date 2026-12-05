@@ -1,12 +1,15 @@
 use futures_util::StreamExt;
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, mpsc};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -14,6 +17,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use crate::connect::runtime::TaskGroup;
 use crate::connect::ws::close::{CLOSE_DEADLINE, ReadEnd, answer_close, read_to_end};
+use crate::connect::ws::intake::{AcceptBackoff, Arrival, Roster};
 use crate::connect::ws::tls::build_tls_acceptor;
 use crate::connect::ws::writer;
 
@@ -44,8 +48,8 @@ struct ClientHandle {
     /// Cancelled with `closing` by `close_after_drain` alone: the read loop then reports the
     /// disconnect once it has read to the end, which a `shutdown` has no loop left to take.
     leaving: CancellationToken,
-    _read_task: tokio::task::JoinHandle<()>,
-    _heartbeat_task: AbortOnDropHandle<()>,
+    read_task: tokio::task::JoinHandle<()>,
+    heartbeat_task: AbortOnDropHandle<()>,
     /// Awaited, up to a deadline, for what was queued to be written: by `shutdown` and by each
     /// closer.
     write_task: AbortOnDropHandle<()>,
@@ -64,10 +68,88 @@ const SERVER_SHUTDOWN_DEADLINE: Duration = CLOSE_DEADLINE;
 /// Messages a client may leave untaken before it counts as no longer reading.
 const CLIENT_QUEUE: usize = 64;
 
-/// Cap on a single inbound WS message. Connect payloads are small (a queue
-/// window is clamped to a few hundred items); this bounds the per-message
-/// allocation far below tungstenite's 64 MiB default.
-const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Cap on a single inbound WS message. The largest a phone sends is a `loadCloudQueue` of a few
+/// KB, the queue's items coming by HTTP, never on this socket. Parsed, a message holds up to 105
+/// times its text: the cap keeps one tree under 7 MB.
+const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Sockets held at once, from their accept to their end, in a session or not.
+const MAX_SOCKETS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
+/// Longest a peer may take over the TLS and WebSocket handshakes together.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The bounds the server holds its sockets to: `serve` runs the constants above, a test shrinks
+/// them.
+#[derive(Clone, Copy)]
+struct Policy {
+    handshake_deadline: Duration,
+    sockets: NonZeroUsize,
+    frame_cap: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            handshake_deadline: HANDSHAKE_DEADLINE,
+            sockets: MAX_SOCKETS,
+            frame_cap: MAX_WS_MESSAGE_BYTES,
+        }
+    }
+}
+
+/// Every socket's seat and the token that ends it, from its accept on.
+struct Seats {
+    roster: Roster,
+    kills: HashMap<u32, CancellationToken>,
+}
+
+/// A socket's seat, given up when the socket ends, however it ends.
+struct Seat {
+    id: u32,
+    seats: Arc<Mutex<Seats>>,
+}
+
+impl Seat {
+    /// Seats socket `id`, ending the socket it displaces. The eviction and the new seat are one
+    /// step under the lock: the count never runs past the roster's bound.
+    fn take(seats: &Arc<Mutex<Seats>>, id: u32, addr: SocketAddr, kill: CancellationToken) -> Self {
+        let mut held = seats.lock().unwrap_or_else(|e| e.into_inner());
+        if let Arrival::Evict(victim) = held.roster.arrive(id, addr.ip()) {
+            if let Some(victim_kill) = held.kills.remove(&victim) {
+                victim_kill.cancel();
+            }
+            crate::vprintln!(
+                "[connect::ws::server] Server full: client {} gives its seat to {}",
+                victim,
+                addr
+            );
+        }
+        held.kills.insert(id, kill);
+        Self {
+            id,
+            seats: seats.clone(),
+        }
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut held = self.seats.lock().unwrap_or_else(|e| e.into_inner());
+        held.roster.leave(self.id);
+        held.kills.remove(&self.id);
+    }
+}
+
+/// What the accept loop hands each connection task.
+#[derive(Clone)]
+struct Shared {
+    tls_acceptor: TlsAcceptor,
+    clients: Arc<RwLock<HashMap<u32, ClientHandle>>>,
+    events_tx: mpsc::Sender<ClientEvent>,
+    seats: Arc<Mutex<Seats>>,
+    policy: Policy,
+}
 
 impl WsServer {
     /// Start listening on the given port.
@@ -85,28 +167,39 @@ impl WsServer {
     where
         L: Borrow<TcpListener> + Send + Sync + 'static,
     {
+        Self::serve_with(listener, events_tx, Policy::default())
+    }
+
+    /// `serve`, its sockets held to `policy`.
+    fn serve_with<L>(
+        listener: L,
+        events_tx: mpsc::Sender<ClientEvent>,
+        policy: Policy,
+    ) -> anyhow::Result<Self>
+    where
+        L: Borrow<TcpListener> + Send + Sync + 'static,
+    {
         let tls_acceptor = build_tls_acceptor()?;
         let clients: Arc<RwLock<HashMap<u32, ClientHandle>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let next_socket_id = Arc::new(AtomicU32::new(1));
+        let shared = Shared {
+            tls_acceptor,
+            clients: clients.clone(),
+            events_tx,
+            seats: Arc::new(Mutex::new(Seats {
+                roster: Roster::new(policy.sockets),
+                kills: HashMap::new(),
+            })),
+            policy,
+        };
 
         let tasks = Arc::new(TaskGroup::new());
         let cancel = tasks.cancel_token();
-        {
-            let clients = clients.clone();
-            let next_socket_id = next_socket_id.clone();
-            tasks.spawn(
-                "ws-server-listener",
-                accept_loop(
-                    listener,
-                    tls_acceptor,
-                    clients,
-                    next_socket_id,
-                    events_tx,
-                    cancel,
-                ),
-            )?;
-        }
+        tasks.spawn(
+            "ws-server-listener",
+            accept_loop(listener, shared, next_socket_id, cancel),
+        )?;
 
         Ok(Self {
             tasks,
@@ -173,8 +266,8 @@ impl WsServer {
             cancel,
             closing,
             leaving,
-            _read_task: read_task,
-            _heartbeat_task: heartbeat_task,
+            read_task,
+            heartbeat_task,
             write_task,
         } = client;
         // As in `shutdown`, the read loop stops serving: a command that follows the notice is
@@ -232,7 +325,7 @@ impl WsServer {
                     (
                         client.cancel,
                         client.write_task,
-                        AbortOnDropHandle::new(client._read_task),
+                        AbortOnDropHandle::new(client.read_task),
                     )
                 })
                 .collect()
@@ -266,7 +359,7 @@ impl WsServer {
 
         let mut clients = self.clients.write().await;
         for (_, client) in clients.drain() {
-            client._read_task.abort();
+            client.read_task.abort();
         }
 
         crate::vprintln!("[connect::ws::server] Shut down");
@@ -288,18 +381,38 @@ async fn accept_or_cancel(
 
 async fn accept_loop<L: Borrow<TcpListener>>(
     listener: L,
-    tls_acceptor: TlsAcceptor,
-    clients: Arc<RwLock<HashMap<u32, ClientHandle>>>,
+    shared: Shared,
     next_socket_id: Arc<AtomicU32>,
-    events_tx: mpsc::Sender<ClientEvent>,
     cancel: CancellationToken,
 ) {
+    // Each socket is served by a task of its own, aborted with the set when the loop ends: no
+    // peer holds the accept, and no handshake outlives the server.
+    let mut connections = JoinSet::new();
+    let mut backoff = AcceptBackoff::default();
     loop {
+        while let Some(ended) = connections.try_join_next() {
+            if let Err(e) = ended
+                && e.is_panic()
+            {
+                crate::verr!("[connect::ws::server] A connection task panicked: {}", e);
+            }
+        }
         let (stream, addr) = match accept_or_cancel(listener.borrow(), &cancel).await {
             None => break,
-            Some(Ok(s)) => s,
+            Some(Ok(s)) => {
+                backoff.accepted();
+                s
+            }
             Some(Err(e)) => {
                 crate::vprintln!("[connect::ws::server] Accept error: {}", e);
+                let pause = backoff.failed();
+                if cancel
+                    .run_until_cancelled(tokio::time::sleep(pause))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
                 continue;
             }
         };
@@ -307,6 +420,43 @@ async fn accept_loop<L: Borrow<TcpListener>>(
         // below leave the same silence.
         crate::vprintln!("[connect::ws::server] TCP connection from {}", addr);
 
+        // Numbered at the accept, ids follow arrival order, which the roster reads as age.
+        let socket_id = next_socket_id.fetch_add(1, Ordering::Relaxed);
+        // Per-client cancellation from the accept on: a child of the server token (shutdown
+        // cancels it), also cancelled on its own when the socket loses its seat or disconnects,
+        // mid-handshake included.
+        let client_cancel = cancel.child_token();
+        let seat = Seat::take(&shared.seats, socket_id, addr, client_cancel.clone());
+        connections.spawn(serve_socket(
+            socket_id,
+            stream,
+            addr,
+            seat,
+            client_cancel,
+            shared.clone(),
+        ));
+    }
+}
+
+/// One socket from its accept: the handshakes under their deadline, then the tasks that serve it.
+async fn serve_socket(
+    socket_id: u32,
+    stream: TcpStream,
+    addr: SocketAddr,
+    seat: Seat,
+    client_cancel: CancellationToken,
+    shared: Shared,
+) {
+    let Shared {
+        tls_acceptor,
+        clients,
+        events_tx,
+        budget,
+        policy,
+        ..
+    } = shared;
+
+    let handshakes = async {
         let tls_stream = match tls_acceptor.accept(stream).await {
             Ok(s) => s,
             Err(e) => {
@@ -315,169 +465,218 @@ async fn accept_loop<L: Borrow<TcpListener>>(
                     addr,
                     e
                 );
-                continue;
+                return None;
             }
         };
         crate::vprintln2!("[connect::ws::server] TLS handshake done with {}", addr);
 
-        let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-            .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
-        let ws_stream =
-            match tokio_tungstenite::accept_async_with_config(tls_stream, Some(ws_config)).await {
-                Ok(s) => s,
-                Err(e) => {
-                    crate::vprintln!(
-                        "[connect::ws::server] WS handshake failed from {}: {}",
-                        addr,
-                        e
-                    );
-                    continue;
-                }
-            };
-
-        let socket_id = next_socket_id.fetch_add(1, Ordering::Relaxed);
-        crate::vprintln!(
-            "[connect::ws::server] Client {} connected from {}",
-            socket_id,
-            addr
-        );
-
-        // Queued before the read loop exists, so it reaches the routing loop ahead of everything
-        // that loop sends for this socket. The token is raced: the routing loop, in its epilogue,
-        // takes nothing more, and a full channel would hold this loop past the shutdown deadline.
-        let connected = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            sent = events_tx.send(ClientEvent::Connected(socket_id)) => sent,
-        };
-        if connected.is_err() {
-            crate::vprintln!(
-                "[connect::ws::server] Dropped client {} (routing loop gone)",
-                socket_id
-            );
-            continue;
+        let ws_config = super::capped(policy.frame_cap);
+        match tokio_tungstenite::accept_async_with_config(tls_stream, Some(ws_config)).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                crate::vprintln!(
+                    "[connect::ws::server] WS handshake failed from {}: {}",
+                    addr,
+                    e
+                );
+                None
+            }
         }
+    };
+    // The token ends a socket that lost its seat or a server shutting down, the deadline a peer
+    // that never finishes: either way, only this task waited.
+    let ws_stream = tokio::select! {
+        biased;
+        _ = client_cancel.cancelled() => return,
+        done = tokio::time::timeout(policy.handshake_deadline, handshakes) => match done {
+            Ok(Some(s)) => s,
+            Ok(None) => return,
+            Err(_) => {
+                crate::vprintln!(
+                    "[connect::ws::server] Handshakes with {} past their deadline: dropped",
+                    addr
+                );
+                return;
+            }
+        },
+    };
 
-        let (write, read) = ws_stream.split();
+    crate::vprintln!(
+        "[connect::ws::server] Client {} connected from {}",
+        socket_id,
+        addr
+    );
 
-        // Per-client cooperative cancellation: a child of the server token, so
-        // server shutdown cancels it, and it can be cancelled directly on this
-        // client's disconnect to stop its read/write loops gracefully.
-        let client_cancel = cancel.child_token();
-        let closing = CancellationToken::new();
-        let leaving = CancellationToken::new();
-
-        // Write task: forward mpsc -> WS sink, exit on cancel or when the queue closes.
-        let (write_tx, write_rx) = mpsc::channel::<WsMessage>(CLIENT_QUEUE);
-        let write_task = AbortOnDropHandle::new(tokio::spawn(writer::run(
-            write,
-            write_rx,
-            client_cancel.clone(),
-        )));
-
-        // Pong tracker
-        let pong_received = Arc::new(AtomicBool::new(true));
-        let client_alive = Arc::new(AtomicBool::new(true));
-
-        // Held from before the read task exists until its entry is in. The read loop's cleanup
-        // takes the same lock and always finds the entry it removes: a peer gone at once leaves
-        // no entry behind, its writer and socket held by nobody's read loop.
-        let mut registry = clients.write().await;
-
-        // Read task: WS stream -> dispatch, exit on cancel or once `closing` has it read to the end.
-        let _read_task = {
-            let clients = clients.clone();
-            let events_tx = events_tx.clone();
-            let pong_received = pong_received.clone();
-            let client_alive = client_alive.clone();
-            let cancel = client_cancel.clone();
-            let closing = closing.clone();
-            let leaving = leaving.clone();
-            tokio::spawn(async move {
-                let mut read = read;
-                // `closing` preempts every await of the loop and of its report, sends included:
-                // the routing loop, in its epilogue by then, takes no event.
-                let reported = tokio::select! {
-                    biased;
-                    _ = closing.cancelled() => false,
-                    () = async {
-                        let end = client_read_loop(
-                            socket_id,
-                            &mut read,
-                            &events_tx,
-                            &pong_received,
-                            &cancel,
-                        )
-                        .await;
-                        // Answered ahead of the report, whose drop of the entry aborts the
-                        // writer. A server's reply ends its stream at once.
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {}
-                            _ = answer_close(end, &mut read) => {}
-                        }
-                        report_disconnect(socket_id, &events_tx, &clients, &client_alive).await;
-                    } => true,
-                };
-                if reported {
-                    return;
-                }
-                // Our close, bounded by the token: the closer cancels it at its deadline.
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {}
-                    _ = read_to_end(&mut read) => {}
-                }
-                // A `shutdown` has its routing loop gone; a client closed on its own is still
-                // reported, or the loop would hold the socket for good.
-                if leaving.is_cancelled() {
-                    report_disconnect(socket_id, &events_tx, &clients, &client_alive).await;
-                }
-            })
-        };
-
-        // Per-client heartbeat
-        let _heartbeat_task = {
-            let write_tx = write_tx.clone();
-            let pong_received = pong_received.clone();
-            let client_alive = client_alive.clone();
-            let timeout_cancel = client_cancel.clone();
-            AbortOnDropHandle::new(tokio::spawn(async move {
-                super::heartbeat::run(write_tx, pong_received, client_alive, move || async move {
-                    crate::vprintln!(
-                        "[connect::ws::server] Client {} ping timeout - disconnecting",
-                        socket_id
-                    );
-                    // The read loop leaves on the token and removes the entry, whose drop
-                    // ends the writer and this heartbeat.
-                    timeout_cancel.cancel();
-                })
-                .await;
-            }))
-        };
-
-        registry.insert(
-            socket_id,
-            ClientHandle {
-                write_tx,
-                cancel: client_cancel.drop_guard(),
-                closing,
-                leaving,
-                _read_task,
-                _heartbeat_task,
-                write_task,
-            },
+    // Queued before the read loop exists, it reaches the routing loop ahead of everything
+    // that loop sends for this socket. The token is raced: the routing loop, in its epilogue,
+    // takes nothing more, and a full channel would hold this task past the shutdown deadline.
+    let connected = tokio::select! {
+        biased;
+        _ = client_cancel.cancelled() => return,
+        sent = events_tx.send(ClientEvent::Connected(socket_id)) => sent,
+    };
+    if connected.is_err() {
+        crate::vprintln!(
+            "[connect::ws::server] Dropped client {} (routing loop gone)",
+            socket_id
         );
-        drop(registry);
+        return;
+    }
+
+    let (write, read) = ws_stream.split();
+
+    let closing = CancellationToken::new();
+    let leaving = CancellationToken::new();
+
+    // Write task: forward mpsc -> WS sink, exit on cancel or when the queue closes.
+    let (write_tx, write_rx) = mpsc::channel::<WsMessage>(CLIENT_QUEUE);
+    let write_task = AbortOnDropHandle::new(tokio::spawn(writer::run(
+        write,
+        write_rx,
+        client_cancel.clone(),
+    )));
+
+    // Pong tracker
+    let pong_received = Arc::new(AtomicBool::new(true));
+    let client_alive = Arc::new(AtomicBool::new(true));
+
+    // Held from before the read task exists until its entry is in. The read loop's cleanup
+    // takes the same lock and always finds the entry it removes: a peer gone at once leaves
+    // no entry behind, its writer and socket held by nobody's read loop.
+    let mut registry = clients.write().await;
+
+    // Read task: WS stream -> dispatch, exit on cancel or once `closing` has it read to the end.
+    let read_task = {
+        let clients = clients.clone();
+        let events_tx = events_tx.clone();
+        let pong_received = pong_received.clone();
+        let client_alive = client_alive.clone();
+        let cancel = client_cancel.clone();
+        let closing = closing.clone();
+        let leaving = leaving.clone();
+        tokio::spawn(async move {
+            read_until_gone(
+                socket_id,
+                read,
+                &events_tx,
+                &pong_received,
+                &cancel,
+                &closing,
+            )
+            .await;
+            // Its seat goes with the stream, not once the routing loop takes the report.
+            drop(seat);
+            report_disconnect(
+                socket_id,
+                &events_tx,
+                &clients,
+                &client_alive,
+                &closing,
+                &leaving,
+            )
+            .await;
+        })
+    };
+
+    // Per-client heartbeat
+    let heartbeat_task = {
+        let write_tx = write_tx.clone();
+        let pong_received = pong_received.clone();
+        let client_alive = client_alive.clone();
+        let timeout_cancel = client_cancel.clone();
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            super::heartbeat::run(write_tx, pong_received, client_alive, move || async move {
+                crate::vprintln!(
+                    "[connect::ws::server] Client {} ping timeout, disconnecting",
+                    socket_id
+                );
+                // The read loop leaves on the token and removes the entry, whose drop
+                // ends the writer and this heartbeat.
+                timeout_cancel.cancel();
+            })
+            .await;
+        }))
+    };
+
+    registry.insert(
+        socket_id,
+        ClientHandle {
+            write_tx,
+            cancel: client_cancel.drop_guard(),
+            closing,
+            leaving,
+            read_task,
+            heartbeat_task,
+            write_task,
+        },
+    );
+    drop(registry);
+}
+
+type WsRead = futures_util::stream::SplitStream<
+    tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+>;
+
+/// Serves the socket's reads until it ends, then lets its read half go. The writer holds the
+/// other half until the report drops the entry: the socket is closed then, before the report
+/// waits on a routing loop that may be busy for minutes.
+async fn read_until_gone(
+    socket_id: u32,
+    mut read: WsRead,
+    events_tx: &mpsc::Sender<ClientEvent>,
+    pong_received: &AtomicBool,
+    cancel: &CancellationToken,
+    closing: &CancellationToken,
+) {
+    // `closing` preempts every await of the loop: the socket is being closed by the server.
+    let served = tokio::select! {
+        biased;
+        _ = closing.cancelled() => false,
+        () = async {
+            let end =
+                client_read_loop(socket_id, &mut read, events_tx, budget, pong_received, cancel)
+                    .await;
+            // A server's reply ends its stream at once.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = answer_close(end, &mut read) => {}
+            }
+        } => true,
+    };
+    if !served {
+        // Our close, bounded by the token: the closer cancels it at its deadline.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = read_to_end(&mut read) => {}
+        }
+    }
+}
+
+/// Whether a socket that is done is reported to the routing loop.
+#[derive(Debug, PartialEq, Eq)]
+enum Departure {
+    Report,
+    /// A `shutdown` took the socket: its routing loop, in its epilogue, takes no event.
+    Silent,
+}
+
+impl Departure {
+    /// A `shutdown` cancels `closing` alone; `close_after_drain` cancels `leaving` first, and its
+    /// client is still reported, or the loop would hold the socket for good.
+    fn of(closing: &CancellationToken, leaving: &CancellationToken) -> Self {
+        if closing.is_cancelled() && !leaving.is_cancelled() {
+            Self::Silent
+        } else {
+            Self::Report
+        }
     }
 }
 
 async fn client_read_loop(
     socket_id: u32,
-    read: &mut futures_util::stream::SplitStream<
-        tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
-    >,
+    read: &mut WsRead,
     events_tx: &mpsc::Sender<ClientEvent>,
     pong_received: &AtomicBool,
     cancel: &CancellationToken,
@@ -494,12 +693,15 @@ async fn client_read_loop(
         match result {
             Ok(WsMessage::Text(text)) => {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let dispatched = events_tx
-                        .send(ClientEvent::Message {
-                            socket_id,
-                            message: json,
-                        })
-                        .await;
+                    let message = ClientEvent::Message {
+                        socket_id,
+                        message: json,
+                    };
+                    let dispatched = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return ReadEnd::Stopped,
+                        sent = events_tx.send(message) => sent,
+                    };
                     if dispatched.is_err() {
                         crate::vprintln!(
                             "[connect::ws::server] Dropped inbound message from {} (routing loop gone)",
@@ -518,18 +720,26 @@ async fn client_read_loop(
     }
 }
 
-/// Client disconnected: removes its entry and tells the routing loop.
+/// Client disconnected: removes its entry, and tells the routing loop unless `shutdown` took it.
 async fn report_disconnect(
     socket_id: u32,
     events_tx: &mpsc::Sender<ClientEvent>,
     clients: &RwLock<HashMap<u32, ClientHandle>>,
     client_alive: &AtomicBool,
+    closing: &CancellationToken,
+    leaving: &CancellationToken,
 ) {
     client_alive.store(false, Ordering::Relaxed);
     let mut clients_guard = clients.write().await;
     // Dropping the removed entry ends the heartbeat and the writer.
     clients_guard.remove(&socket_id);
+    // Read under the lock, which `shutdown` holds to cancel `closing`: once the entry is out,
+    // nothing cancels it any more, and the send below cannot be told to stop.
+    let departure = Departure::of(closing, leaving);
     drop(clients_guard);
+    if departure == Departure::Silent {
+        return;
+    }
 
     crate::vprintln!("[connect::ws::server] Client {} disconnected", socket_id);
     // Every end of the socket but `shutdown`'s passes here: the peer's, and the server's
@@ -614,7 +824,7 @@ fn test_client(
     ));
     let heartbeat_tx = write_tx.clone();
     let filler = write_tx.clone();
-    let _heartbeat_task = tokio::spawn(async move {
+    let heartbeat_task = tokio::spawn(async move {
         let _held = heartbeat_tx;
         std::future::pending::<()>().await;
     });
@@ -624,8 +834,8 @@ fn test_client(
         cancel: client_cancel.drop_guard(),
         closing: closing.clone(),
         leaving: CancellationToken::new(),
-        _read_task: tokio::spawn(async move { closing.cancelled().await }),
-        _heartbeat_task: AbortOnDropHandle::new(_heartbeat_task),
+        read_task: tokio::spawn(async move { closing.cancelled().await }),
+        heartbeat_task: AbortOnDropHandle::new(heartbeat_task),
         write_task: AbortOnDropHandle::new(write_task),
     };
     (client, wire_rx, filler)

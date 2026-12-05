@@ -52,7 +52,7 @@ async fn stalled_client(
         }
     }
     let heartbeat_tx = write_tx.clone();
-    let _heartbeat_task = tokio::spawn(async move {
+    let heartbeat_task = tokio::spawn(async move {
         let _held = heartbeat_tx;
         std::future::pending::<()>().await;
     });
@@ -62,8 +62,8 @@ async fn stalled_client(
             cancel: cancel.drop_guard(),
             closing: CancellationToken::new(),
             leaving: CancellationToken::new(),
-            _read_task: tokio::spawn(std::future::pending()),
-            _heartbeat_task: AbortOnDropHandle::new(_heartbeat_task),
+            read_task: tokio::spawn(std::future::pending()),
+            heartbeat_task: AbortOnDropHandle::new(heartbeat_task),
             write_task: AbortOnDropHandle::new(write_task),
         },
         wire_rx,
@@ -821,3 +821,121 @@ async fn a_client_that_never_answers_the_close_is_released_at_the_deadline() {
     );
     server.shutdown().await;
 }
+
+/// The server under `policy`, on the port the kernel gave its listener.
+#[cfg(has_connect_server_key)]
+async fn start_with(events_tx: mpsc::Sender<ClientEvent>, policy: Policy) -> (WsServer, u16) {
+    let (listener, _) = ProbedListener::bind().await;
+    let port = listener.port();
+    match WsServer::serve_with(listener, events_tx, policy) {
+        Ok(server) => (server, port),
+        Err(e) => panic!("the server did not start: {e:#}"),
+    }
+}
+
+/// A socket that never says a word holds neither the next client nor its own seat for long: the
+/// handshakes run apart from the accept, under their deadline.
+#[cfg(has_connect_server_key)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_socket_does_not_stop_the_next_client_and_is_released_at_the_deadline() {
+    use tokio::io::AsyncReadExt;
+    let (events_tx, mut events) = mpsc::channel(64);
+    // Longer than the next client's wait: a handshake run inside the accept would hold it past.
+    let deadline = Duration::from_secs(3);
+    let policy = Policy {
+        handshake_deadline: deadline,
+        ..Policy::default()
+    };
+    let (mut server, port) = start_with(events_tx, policy).await;
+    let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+
+    let next = tokio::time::timeout(Duration::from_secs(2), connect_peer(port, 1 << 16)).await;
+    assert!(next.is_ok(), "the next client waited on the silent one");
+    assert!(
+        matches!(next_event(&mut events).await, ClientEvent::Connected(_)),
+        "the next client was not heard"
+    );
+    let mut byte = [0u8; 1];
+    let ended =
+        tokio::time::timeout(deadline + Duration::from_secs(2), silent.read(&mut byte)).await;
+    assert!(
+        matches!(ended, Ok(Ok(0) | Err(_))),
+        "the silent socket outlived its deadline"
+    );
+    server.shutdown().await;
+}
+
+/// A socket that loses its seat while its read loop waits on a busy routing loop ends at once,
+/// not once the loop takes an event again: a socket left open past its seat is one the bound
+/// does not count.
+#[cfg(has_connect_server_key)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_evicted_reader_parked_on_the_routing_loop_is_ended() {
+    let (events_tx, mut unread) = mpsc::channel(1);
+    let policy = Policy {
+        sockets: NonZeroUsize::MIN,
+        ..Policy::default()
+    };
+    let (mut server, port) = start_with(events_tx, policy).await;
+    let mut first = connect_peer(port, 1 << 16).await;
+    let Some(ClientEvent::Connected(_)) = unread.recv().await else {
+        panic!("no Connected")
+    };
+    for i in 0..2 {
+        let command = serde_json::json!({ "command": "getQueue", "i": i });
+        first
+            .send(WsMessage::Text(command.to_string().into()))
+            .await
+            .unwrap();
+    }
+    // The first command fills the channel, the next one parks the read task in its send.
+    let t0 = std::time::Instant::now();
+    while unread.is_empty() && t0.elapsed() < Duration::from_secs(5) {
+        tokio::task::yield_now().await;
+    }
+    assert!(!unread.is_empty(), "no command reached the channel");
+
+    let _second = connect_peer(port, 1 << 16).await;
+    let (_write, read) = first.split();
+    let heard = tokio::time::timeout(Duration::from_secs(3), hear_to_the_end(read)).await;
+    assert!(heard.is_ok(), "the socket that lost its seat stayed open");
+    drop(unread);
+    server.shutdown().await;
+}
+
+/// A message over the frame cap ends its socket before anything is parsed or handed on: the
+/// routing loop hears the socket gone, never the message.
+#[cfg(has_connect_server_key)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_over_the_frame_cap_ends_its_socket_unheard() {
+    let (events_tx, mut events) = mpsc::channel(64);
+    let cap = 1024;
+    let policy = Policy {
+        frame_cap: cap,
+        ..Policy::default()
+    };
+    let (mut server, port) = start_with(events_tx, policy).await;
+    let mut peer = connect_peer(port, 1 << 16).await;
+    let ClientEvent::Connected(id) = next_event(&mut events).await else {
+        panic!("no Connected")
+    };
+    let fits = serde_json::json!({ "command": "getQueue" });
+    peer.send(WsMessage::Text(fits.to_string().into()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next_event(&mut events).await, ClientEvent::Message { socket_id, .. } if socket_id == id),
+        "a message under the cap was not heard"
+    );
+
+    let over = serde_json::json!({ "command": "getQueue", "pad": "x".repeat(cap) });
+    let _ = peer.send(WsMessage::Text(over.to_string().into())).await;
+    assert!(
+        matches!(next_event(&mut events).await, ClientEvent::Disconnected(gone) if gone == id),
+        "the socket outlived a message over the cap"
+    );
+    server.shutdown().await;
+}
+
