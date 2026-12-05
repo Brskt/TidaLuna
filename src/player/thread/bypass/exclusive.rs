@@ -11,19 +11,19 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
-    /// Spawn the exclusive decoder for `buffer`, seeking the source to `seek_to`.
-    /// A fresh `stream_id` makes the render drop the prior decoder's stale
-    /// PushPcm. No `Stop` (it emits `Stopped`, which clears the host-side track);
-    /// the new `StartStream` is the reset.
+    /// A fresh `stream_id` makes the render drop the prior decoder's stale PushPcm. No `Stop`
+    /// (it emits `Stopped`, which clears the host-side track); the new `StartStream` is the
+    /// reset. `false`: the track is already ended (no handle, or the OS refused the thread).
     #[cfg(target_os = "windows")]
     pub(in crate::player::thread) fn spawn_exclusive_decoder(
         &mut self,
         buffer: crate::player::buffer::RamBuffer,
         seek_to: Option<f64>,
         start_paused: bool,
-    ) {
+    ) -> bool {
         let Some(cmd_tx) = self.exclusive_handle.as_ref().map(|h| h.command_sender()) else {
-            return;
+            self.end_track_on_refused_decoder(seek_to);
+            return false;
         };
         // Wake the retired reader to see the cancel and quiesce instead
         // of parking up to the read timeout while the new stream contends for
@@ -32,51 +32,60 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             &mut self.exclusive_stream_cancel,
             self.current_buffer.as_ref(),
         );
+        // Fresh stream: don't inherit a stale reverse-to-shared position from a prior
+        // exclusive session (the buffer-reuse mode switch bypasses handle_load's clear).
+        self.last_exclusive_pos = None;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.exclusive_stream_cancel = Some(cancel.clone());
-
-        let (seek_tx, seek_rx) = mpsc::channel::<(f64, u32)>();
-        self.exclusive_seek_tx = Some(seek_tx);
+        let (seek_tx, seek_rx) = mpsc::channel::<crate::player::seek_request::SeekRequest>();
         // Minted here, beside the stream_id, rather than at any call site: one caller
         // already forgot the sibling `seeking` reset, and the callee cannot be skipped.
         let seek_gen_id = self.next_seek_gen();
         // Per-stream consumed counter for the decoder's sent-minus-consumed throttle.
         let consumed = Arc::new(AtomicU64::new(0));
-        // Fresh stream: don't inherit a stale reverse-to-shared position from a prior
-        // exclusive session (the buffer-reuse mode switch bypasses handle_load's clear).
-        self.last_exclusive_pos = None;
 
         let reader = buffer.clone().with_reader_cancel(cancel.clone());
         let total_len = buffer.total_len();
         let stream_id = EXCLUSIVE_STREAM_SEQ.fetch_add(1, Relaxed) + 1;
-        // Record the live stream_id to keep Play/Pause stream-scoped: a premature
-        // or stale command must not act on a superseded render context (mirrors
-        // current_asio_stream_id).
-        self.current_exclusive_stream_id = Some(stream_id);
         let opened_under = self.load_seq;
         // The committed track's, read here: every exclusive spawn, re-spawn included, funnels
         // through this one place.
         let gains = self.current_gains;
-        thread::spawn(move || {
-            if let Err(e) = wasapi::stream_flac_reader_to_wasapi(
-                reader,
-                total_len,
-                stream_id,
-                opened_under,
-                cmd_tx,
-                cancel.clone(),
-                seek_to,
-                seek_gen_id,
-                start_paused,
-                seek_rx,
-                consumed,
-                gains,
-            ) && !cancel.load(Relaxed)
-            {
-                crate::vprintln!("[WASAPI] Stream decode failed: {e}");
-            }
-        });
+        let decoder_cancel = cancel.clone();
+        // Not `thread::spawn`: a refused thread would panic here and unwind the player thread.
+        let spawned = thread::Builder::new()
+            .name("exclusive-decoder".into())
+            .spawn(move || {
+                if let Err(e) = wasapi::stream_flac_reader_to_wasapi(
+                    reader,
+                    total_len,
+                    stream_id,
+                    opened_under,
+                    cmd_tx,
+                    decoder_cancel.clone(),
+                    seek_to,
+                    seek_gen_id,
+                    start_paused,
+                    seek_rx,
+                    consumed,
+                    gains,
+                ) && !decoder_cancel.load(Relaxed)
+                {
+                    crate::vprintln!("[WASAPI] Stream decode failed: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            crate::verr!("[WASAPI] cannot spawn the decoder thread: {e}");
+            self.end_track_on_refused_decoder(seek_to);
+            return false;
+        }
 
+        // Installed once the stream exists; its events are only read by the poll, on this thread.
+        self.exclusive_stream_cancel = Some(cancel);
+        self.exclusive_seek_tx = Some(seek_tx);
+        // Record the live stream_id to keep Play/Pause stream-scoped: a premature
+        // or stale command must not act on a superseded render context (mirrors
+        // current_asio_stream_id).
+        self.current_exclusive_stream_id = Some(stream_id);
         self.current_buffer = Some(buffer);
         self.has_track = true;
         self.is_playing = !start_paused;
@@ -84,6 +93,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // emptied it already. This retires the device-switch spawn path, where a seek left
         // armed would surface at the next pause and drag playback back to a stale position.
         self.user_seek_override = None;
+        true
     }
 
     #[cfg(target_os = "windows")]
@@ -91,16 +101,19 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         &mut self,
         buffer: crate::player::buffer::RamBuffer,
         start_paused: bool,
-    ) -> bool {
+    ) -> super::BypassStart {
         if !self.is_exclusive_mode {
-            return false;
+            return super::BypassStart::NotEngaged;
         }
         // The new StartStream re-bases the render in place (no teardown that would
         // null the just-loaded track on a playlist-advance). A queued user seek wins
         // over the load-time resume position.
         let seek_to = self.take_start_position();
-        self.spawn_exclusive_decoder(buffer, seek_to, start_paused);
-        true
+        if self.spawn_exclusive_decoder(buffer, seek_to, start_paused) {
+            super::BypassStart::Started
+        } else {
+            super::BypassStart::Refused
+        }
     }
 
     #[cfg(target_os = "windows")]

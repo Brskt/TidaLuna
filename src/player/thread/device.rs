@@ -239,6 +239,36 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
+    /// A switch whose backend thread the OS refused: the track comes back in shared output with
+    /// both bypass flags down (one left up with no handle would route Play and the poll nowhere).
+    /// Not via `rearm_shared_after_asio_failure`, whose `last_asio_pos` is stale once ASIO was left.
+    #[cfg(target_os = "windows")]
+    fn rearm_shared_after_refused_backend(
+        &mut self,
+        backend: &str,
+        position: Option<f64>,
+        was_playing: bool,
+        was_seeking: bool,
+    ) {
+        self.is_asio_mode = false;
+        self.is_exclusive_mode = false;
+        match self.switch_rearm(super::retained_track()) {
+            SwitchRearm::Reuse(_) => {
+                crate::vprintln!(
+                    "{backend} spawn failed; rebuilding shared on the retained buffer"
+                );
+                self.reuse_in_shared(position, was_seeking);
+            }
+            // Still streaming: a window swap or a from-0 restart can pull bytes from under the
+            // decoder probe. The track is re-loaded instead, as the siblings do.
+            SwitchRearm::Replay(retained) => {
+                crate::vprintln!("{backend} spawn failed; re-arming shared");
+                self.replay_switched_track(retained, position, was_playing);
+            }
+            SwitchRearm::AwaitLoad => self.await_load_after_switch(),
+        }
+    }
+
     pub(super) fn handle_set_audio_device(&mut self, id: String, mode: OutputMode) {
         // An ASIO teardown is still draining driver-side: two driver instances
         // must never coexist and the old one still holds its KS claim: park
@@ -417,25 +447,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::AsioInitFailed));
             // The decoder and the cpal stream are already gone here: returning bare would
             // leave `has_track`/`is_playing` naming a track with no backend, and nothing
-            // polls for that. Fall back like exclusive_to_shared and asio_to_shared, but not
-            // through `rearm_shared_after_asio_failure`: it re-derives its position from
-            // `last_asio_pos`, stale once a session has left ASIO before.
-            match self.switch_rearm(super::retained_track()) {
-                SwitchRearm::Reuse(_) => {
-                    crate::vprintln!(
-                        "[ASIO] spawn failed; rebuilding shared on the retained buffer"
-                    );
-                    self.reuse_in_shared(position, was_seeking);
-                }
-                // Still streaming: a window swap or a from-0 restart can pull bytes from under
-                // the decoder probe. The track is re-loaded instead, as the siblings do.
-                SwitchRearm::Replay(retained) => {
-                    crate::vprintln!("[ASIO] spawn failed; re-arming shared");
-                    self.replay_switched_track(retained, position, was_playing);
-                }
-                SwitchRearm::AwaitLoad => self.await_load_after_switch(),
-            }
-            return;
+            // polls for that. Fall back like exclusive_to_shared and asio_to_shared.
+            return self.rearm_shared_after_refused_backend(
+                "[ASIO]",
+                position,
+                was_playing,
+                was_seeking,
+            );
         };
         self.is_asio_mode = true;
         // Drop any stale release timer from a prior ASIO session; a fresh
@@ -455,6 +473,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // The seek queued while the old device was released is still pending,
                 // and this spawn is its last reader: nothing downstream looks at it.
                 let seek_to = self.take_user_seek_override().or(position);
+                // A refused decoder ends the track itself: nothing is left to rebuild here.
                 self.spawn_asio_decoder(buffer, seek_to, !was_playing);
             }
             // Still-streaming buffer: a fresh load re-probes cleanly (handle_load takes
@@ -479,6 +498,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // offset. resume_store is the cold fallback. Carried on the ReplayRequest
         // below (or the retained-buffer reuse), applied at the exclusive spawn.
         let was_playing = self.is_playing;
+        // Before stop_decode() clears it: a spawn refused below falls back to shared, which
+        // re-arms the seek this teardown cut.
+        let was_seeking = self.seeking;
         let position = self.live_position_secs().or_else(|| {
             self.current_track_id
                 .as_deref()
@@ -516,11 +538,21 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if let Some(old) = self.exclusive_handle.take() {
             old.shutdown();
         }
-        let handle = ExclusiveHandle::spawn(
+        let Some(handle) = ExclusiveHandle::spawn(
             id.clone(),
             self.exclusive_gain.clone(),
             self.normalization.clone(),
-        );
+        ) else {
+            // Not `ExclusiveModeNotAllowed`: the device was never asked, and that kind rewrites
+            // the page's mode. With the pipeline gone, the track comes back shared.
+            (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::Unknown));
+            return self.rearm_shared_after_refused_backend(
+                "[WASAPI]",
+                position,
+                was_playing,
+                was_seeking,
+            );
+        };
         self.is_exclusive_mode = true;
         // Drop any stale release timer from a prior exclusive session; a fresh
         // engagement can't fire it and release the device we just acquired.
@@ -543,6 +575,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // Same as in switch_to_asio: this spawn is the last reader of a seek
                 // queued while the old device was released.
                 let seek_to = self.take_user_seek_override().or(position);
+                // A refused decoder ends the track itself: nothing is left to rebuild here.
                 self.spawn_exclusive_decoder(buffer, seek_to, !was_playing);
             }
             // Still-streaming buffer: symphonia's probe would race the mid-stream churn

@@ -179,25 +179,31 @@ pub(super) struct ExclusiveHandle {
 }
 
 impl ExclusiveHandle {
-    /// Spawn the WASAPI render thread for the given device.
-    /// `device_id` - wasapi device id string, or "default".
+    /// `device_id`: wasapi device id string, or "default".
+    /// `None` when the OS refuses the thread. `thread::spawn` would panic there, on the
+    /// player thread that called it, and nothing respawns that one.
     pub fn spawn(
         device_id: String,
         gain: Arc<AtomicU32>,
         normalization: crate::player::normalization::Normalization,
-    ) -> Self {
+    ) -> Option<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ExclusiveCommand>();
         let (event_tx, event_rx) = mpsc::channel::<ExclusiveEvent>();
-
-        let handle = thread::spawn(move || {
-            render_thread(device_id, cmd_rx, event_tx, gain, normalization);
-        });
-
-        Self {
+        let thread = match thread::Builder::new()
+            .name("wasapi-render".into())
+            .spawn(move || render_thread(device_id, cmd_rx, event_tx, gain, normalization))
+        {
+            Ok(t) => t,
+            Err(e) => {
+                crate::verr!("[WASAPI] cannot spawn the render thread: {e}");
+                return None;
+            }
+        };
+        Some(Self {
             cmd_tx,
             event_rx,
-            thread: Some(handle),
-        }
+            thread: Some(thread),
+        })
     }
 
     /// A handle wired to channels the caller owns, with no render thread behind it: a test can

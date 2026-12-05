@@ -285,22 +285,27 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // contract; start_asio_playback consumes the resume position. Skipped for a track the
         // device can't clock in ASIO (RateUnsupported), leaving it shared without re-engaging.
         #[cfg(target_os = "windows")]
-        if self.asio_skip_track.as_deref() != Some(track_id.as_str())
-            && self.start_asio_playback(buffer.clone(), !(auto_play || deferred_play))
-        {
-            if deferred_play {
-                self.pending_play = None;
-                self.governor.buffer_progress().set_playback_active(true);
-                crate::vprintln!(
-                    "[PLAY]   deferred play folded into ASIO start (load #{load_gen})"
-                );
+        if self.asio_skip_track.as_deref() != Some(track_id.as_str()) {
+            match self.start_asio_playback(buffer.clone(), !(auto_play || deferred_play)) {
+                super::bypass::BypassStart::Started => {
+                    if deferred_play {
+                        self.pending_play = None;
+                        self.governor.buffer_progress().set_playback_active(true);
+                        crate::vprintln!(
+                            "[PLAY]   deferred play folded into ASIO start (load #{load_gen})"
+                        );
+                    }
+                    crate::vprintln!(
+                        "[ASIO] Progressive decode started ({:.0}ms setup)",
+                        decode_start.elapsed().as_secs_f64() * 1000.0
+                    );
+                    self.announce_loaded();
+                    return true;
+                }
+                // Already ended, like every failed load below.
+                super::bypass::BypassStart::Refused => return false,
+                super::bypass::BypassStart::NotEngaged => {}
             }
-            crate::vprintln!(
-                "[ASIO] Progressive decode started ({:.0}ms setup)",
-                decode_start.elapsed().as_secs_f64() * 1000.0
-            );
-            self.announce_loaded();
-            return true;
         }
 
         // Exclusive path. start_paused mirrors ASIO (a paused restore enters paused,
@@ -308,22 +313,27 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // resume position. Skipped for a track whose format the device can't do in
         // exclusive (FormatUnsupported), leaving it shared without re-engaging exclusive.
         #[cfg(target_os = "windows")]
-        if self.exclusive_skip_track.as_deref() != Some(track_id.as_str())
-            && self.start_exclusive_playback(buffer.clone(), !(auto_play || deferred_play))
-        {
-            if deferred_play {
-                self.pending_play = None;
-                self.governor.buffer_progress().set_playback_active(true);
-                crate::vprintln!(
-                    "[PLAY]   deferred play folded into exclusive start (load #{load_gen})"
-                );
+        if self.exclusive_skip_track.as_deref() != Some(track_id.as_str()) {
+            match self.start_exclusive_playback(buffer.clone(), !(auto_play || deferred_play)) {
+                super::bypass::BypassStart::Started => {
+                    if deferred_play {
+                        self.pending_play = None;
+                        self.governor.buffer_progress().set_playback_active(true);
+                        crate::vprintln!(
+                            "[PLAY]   deferred play folded into exclusive start (load #{load_gen})"
+                        );
+                    }
+                    crate::vprintln!(
+                        "[WASAPI] Progressive decode started ({:.0}ms setup)",
+                        decode_start.elapsed().as_secs_f64() * 1000.0
+                    );
+                    self.announce_loaded();
+                    return true;
+                }
+                // Already ended, like every failed load below.
+                super::bypass::BypassStart::Refused => return false,
+                super::bypass::BypassStart::NotEngaged => {}
             }
-            crate::vprintln!(
-                "[WASAPI] Progressive decode started ({:.0}ms setup)",
-                decode_start.elapsed().as_secs_f64() * 1000.0
-            );
-            self.announce_loaded();
-            return true;
         }
 
         // Shared mode: symphonia + cpal

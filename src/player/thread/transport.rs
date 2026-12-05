@@ -229,10 +229,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     {
                         // A respawn carries the position, making the announced target reachable.
                         self.last_asio_pos = Some(target);
-                        self.spawn_asio_decoder(buffer, Some(seek_time), false);
+                        if !self.spawn_asio_decoder(buffer, Some(seek_time), false) {
+                            // Refused: the track is ended, and this Play with it.
+                            return;
+                        }
                         (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
                     } else {
-                        // Nothing took it, and spawn_asio_decoder no-ops without a handle.
+                        // Nothing took it: no handle to respawn a decoder on, or no buffer.
                         let live = self.last_asio_pos.unwrap_or(0.0);
                         (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
                         crate::vprintln!(
@@ -288,10 +291,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     {
                         // A respawn carries the position, making the announced target reachable.
                         self.last_exclusive_pos = Some(target);
-                        self.spawn_exclusive_decoder(buffer, Some(seek_time), false);
+                        if !self.spawn_exclusive_decoder(buffer, Some(seek_time), false) {
+                            // Refused: the track is ended, and this Play with it.
+                            return;
+                        }
                         (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
                     } else {
-                        // Nothing took it, and spawn_exclusive_decoder no-ops without a handle.
+                        // Nothing took it: no handle to respawn a decoder on, or no buffer.
                         let live = self.last_exclusive_pos.unwrap_or(0.0);
                         (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
                         crate::vprintln!(

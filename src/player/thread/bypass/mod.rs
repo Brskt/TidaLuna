@@ -3,10 +3,22 @@ use super::load::resolve_start_position;
 use crate::player::asio::host::AsioCommand;
 use crate::player::packet_failure::PacketFailure;
 use crate::player::wasapi::ExclusiveCommand;
-use crate::player::{MediaErrorCode, PlaybackState, PlayerEvent, ResumePolicy};
+use crate::player::{DeviceErrorKind, MediaErrorCode, PlaybackState, PlayerEvent, ResumePolicy};
 
 mod asio;
 mod exclusive;
+
+/// What a load's try at a bypass backend came to.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BypassStart {
+    /// Not the backend in use: the load goes on down the other paths.
+    NotEngaged,
+    /// A decoder streams the track.
+    Started,
+    /// The OS refused the decoder thread, and the track is already ended: the load stops here.
+    Refused,
+}
 
 /// Does a seek queued while no bypass decoder was live still apply to the track a load is
 /// about to open? Its tag is the only thing that can answer. A restart answers no whatever
@@ -98,22 +110,40 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         (self.callback)(PlayerEvent::TimeUpdate(position, self.current_seq));
     }
 
-    /// A bypass decoder died mid-stream: the SDK is told why and left on a terminal state.
-    /// The resume point is deliberately kept, since the listener never reached the end.
-    ///
-    /// `cause` decides only two answers: a dead connection holds the queue and keeps the cached
-    /// bytes, an unusable source reports a media error and lets it advance. The rest (silencing
-    /// the backend, arming its release, clearing the seek pin) is owed either way.
+    /// The OS would not start a bypass decoder. Ended as `handle_load` ends a refused decode
+    /// thread, the stream it replaced silenced first; mode and handle stay, and the next Play
+    /// replays from `seek_to`, where this stream was to open.
     #[cfg(target_os = "windows")]
-    pub(super) fn settle_bypass_decode_failure(&mut self, error: String, cause: PacketFailure) {
-        // Silence the backend and arm its release. Clearing bookkeeping is half of what
-        // `stop_decode()` does for the shared path; it also drops the cpal stream. Here the
-        // ring still holds DECODE_AHEAD_SECS of audio, and no EndStream means no completion.
+    pub(super) fn end_track_on_refused_decoder(&mut self, seek_to: Option<f64>) {
+        self.silence_bypass_and_arm_release("refused decoder");
+        // After the silencing, which names the old stream: no late event of it may pass for a
+        // live one now.
+        if self.is_exclusive_mode {
+            self.current_exclusive_stream_id = None;
+            self.last_exclusive_pos = seek_to;
+        }
+        if self.is_asio_mode {
+            self.current_asio_stream_id = None;
+            self.last_asio_pos = seek_to;
+        }
+        let kind = DeviceErrorKind::Unknown;
+        (self.callback)(PlayerEvent::DeviceError(kind));
+        self.end_failed_track(
+            "the decoder thread could not start".to_string(),
+            MediaErrorCode::UnreadableFile,
+            Some(kind),
+        );
+    }
+
+    /// Silence the live bypass stream and arm its backend's release: the ring still holds
+    /// DECODE_AHEAD_SECS of audio, and no EndStream means no completion.
+    #[cfg(target_os = "windows")]
+    fn silence_bypass_and_arm_release(&mut self, why: &str) {
         if self.is_exclusive_mode {
             if let Some(ref handle) = self.exclusive_handle {
                 match self.current_exclusive_stream_id {
                     Some(stream_id) => handle.send(ExclusiveCommand::Pause { stream_id }),
-                    None => crate::vprintln!("[WASAPI] decode failure: no live stream to silence"),
+                    None => crate::vprintln!("[WASAPI] {why}: no live stream to silence"),
                 }
             }
             // The debounced block checks for a handle itself: a timer set without one no-ops.
@@ -124,11 +154,22 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             if let Some(ref handle) = self.asio_handle {
                 match self.current_asio_stream_id {
                     Some(stream_id) => handle.send(AsioCommand::Pause { stream_id }),
-                    None => crate::vprintln!("[ASIO]   decode failure: no live stream to silence"),
+                    None => crate::vprintln!("[ASIO]   {why}: no live stream to silence"),
                 }
             }
             self.asio_release_at = Some(std::time::Instant::now() + super::ASIO_IDLE_RELEASE);
         }
+    }
+
+    /// A bypass decoder died mid-stream: the SDK is told why and left on a terminal state.
+    /// The resume point is deliberately kept, since the listener never reached the end.
+    ///
+    /// `cause` decides only two answers: a dead connection holds the queue and keeps the cached
+    /// bytes, an unusable source reports a media error and lets it advance. The rest (silencing
+    /// the backend, arming its release, clearing the seek pin) is owed either way.
+    #[cfg(target_os = "windows")]
+    pub(super) fn settle_bypass_decode_failure(&mut self, error: String, cause: PacketFailure) {
+        self.silence_bypass_and_arm_release("decode failure");
         // Cached bytes that will not decode must not stay indexed: every later play would fail
         // the same way, and the load path just refreshed their LRU position. Handed over rather
         // than done here, this being the control thread where a cache wipe holds the lock for

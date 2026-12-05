@@ -4,6 +4,8 @@
 //! `playback` module.
 
 #[cfg(target_os = "windows")]
+use super::BypassStart;
+#[cfg(target_os = "windows")]
 use super::queued_seek_survives;
 #[cfg(target_os = "windows")]
 use super::seek_ack_is_current;
@@ -469,7 +471,11 @@ fn a_queued_seek_survives_a_parked_switch_through_the_reap() {
         crate::player::buffer::RamBuffer::from_complete(vec![1, 2, 3]),
         true,
     );
-    assert!(!started, "a parked switch owns the next handle");
+    assert_eq!(
+        started,
+        BypassStart::NotEngaged,
+        "a parked switch owns the next handle"
+    );
     assert!(!h.player.is_asio_mode, "so this load plays shared");
 
     // Standing in for the shared fallback, which needs a real device to reach.
@@ -776,9 +782,10 @@ async fn a_bypass_load_announces_that_nothing_plays_yet() {
     let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
     let mut h = harness();
     h.player.is_exclusive_mode = true;
-    // No handle: the branch is taken and spawns nothing. That is the window under test: the
-    // device is not open, and nothing downstream can speak for it until it is.
-    h.player.exclusive_handle = None;
+    // A handle with no render thread behind it: nothing answers for the device. That is the
+    // window under test: the device is not open, and nothing downstream can speak for it.
+    let (handle, _events, _commands) = crate::player::wasapi::ExclusiveHandle::for_test();
+    h.player.exclusive_handle = Some(handle);
 
     let delivered = h.player.handle_load(load_req(1, "track-1"), false);
 
