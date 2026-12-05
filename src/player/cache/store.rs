@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,6 +8,15 @@ use super::{
     AudioCache, CacheError, DropOutcome, Generation, StoreOutcome, locked, next_access_stamp,
     now_epoch,
 };
+
+/// Why [`AudioCache::reserve`] gave no reservation.
+#[derive(Debug)]
+pub enum Refusal {
+    /// The store's answer, passed on as it is.
+    Settled(StoreOutcome),
+    /// The index could not say whether the id has a row: nothing may land on its path.
+    Index(rusqlite::Error),
+}
 
 /// The right to move one download onto its cache path, held from [`AudioCache::reserve`] to
 /// [`AudioCache::commit_row`]. While it stands nothing else stores that id.
@@ -109,20 +118,21 @@ impl AudioCache {
 
     /// First half of a store, under the lock: until the reservation ends no other store, drop or
     /// eviction of the id can touch its path (no row for eviction to see, no second reservation).
-    /// A refusal returns the outcome and the caller drops its staging file.
-    pub fn reserve(&mut self, track_id: &str) -> Result<Reservation, StoreOutcome> {
-        if self.conn.is_none() || !self.enabled {
-            return Err(StoreOutcome::Disabled);
+    /// On a refusal the caller drops its staging file.
+    pub fn reserve(&mut self, track_id: &str) -> Result<Reservation, Refusal> {
+        if !self.is_on() {
+            return Err(Refusal::Settled(StoreOutcome::Disabled));
         }
         // Re-checks the rule `open_cipher_sink` applies when the download starts: a row may have
         // appeared since, and renaming over its file would swap what it describes for bytes it
         // never measured. A doomed id has no row, but its old file about to be unlinked would
         // take the new bytes with it.
-        if self.lookup_path(track_id).is_some()
-            || self.doomed.contains(track_id)
-            || !self.pending.insert(track_id.to_owned())
-        {
-            return Err(StoreOutcome::AlreadyCached);
+        let has_row = self
+            .read_generation(track_id)
+            .map_err(Refusal::Index)?
+            .is_some();
+        if has_row || self.doomed.contains(track_id) || !self.pending.insert(track_id.to_owned()) {
+            return Err(Refusal::Settled(StoreOutcome::AlreadyCached));
         }
         Ok(Reservation {
             track_id: track_id.to_owned(),
@@ -178,7 +188,8 @@ impl AudioCache {
         };
         let reservation = match lock()?.reserve(track_id) {
             Ok(reservation) => reservation,
-            Err(refused) => return Ok(refused),
+            Err(Refusal::Settled(outcome)) => return Ok(outcome),
+            Err(Refusal::Index(e)) => return Err(CacheError::Index(e).into()),
         };
         // From here every way out, a panic included, gives the id back unless `commit_row` took it.
         let held = Held::new(cache, &reservation);
@@ -190,9 +201,7 @@ impl AudioCache {
         };
         // The pass the row owes unlinks with the lock free: lookups and stores go on meanwhile.
         if let Some(owed) = owed {
-            Self::evict(cache, Some(&owed.keep), owed.unreclaimable, &|p| {
-                fs::remove_file(p)
-            })?;
+            owed.run(cache, &|p| fs::remove_file(p));
         }
         Ok(outcome)
     }
@@ -206,7 +215,10 @@ impl AudioCache {
         staged: tempfile::NamedTempFile,
         len: u64,
     ) {
-        std::thread::spawn(move || {
+        let named = track_id.clone();
+        // A refused thread drops the closure right here, its staging file with it: one unlink on
+        // the calling thread, and the download is lost (the track is fetched again).
+        let spawned = spawn_detached("cache-store", move || {
             match Self::store_into(&crate::state::AUDIO_CACHE, &track_id, &format, staged, len) {
                 Ok(StoreOutcome::Kept) => crate::vprintln!(
                     "[CACHE]  Stored: {} ({}, encrypted)",
@@ -234,6 +246,9 @@ impl AudioCache {
                 Err(e) => crate::vprintln!("[CACHE]  Store failed: {e}"),
             }
         });
+        if let Err(e) = spawned {
+            crate::verr!("[CACHE]  No thread to store {named}, the download is dropped: {e}");
+        }
     }
 
     /// Retire an entry from a thread that must not wait for the cache lock.
@@ -249,9 +264,15 @@ impl AudioCache {
     /// entry, room for a Clear and a store of the same id: `seen` is the generation the load read,
     /// and a row of any other generation is left alone.
     pub(crate) fn drop_entry_detached(track_id: String, seen: Generation) {
-        std::thread::spawn(move || {
+        let named = track_id.clone();
+        // Late, not lost: a later play of the entry fails the same way and asks again, and an
+        // entry never played again ages out of the LRU.
+        let spawned = spawn_detached("cache-drop", move || {
             let _ = Self::drop_after_decode_failure(&crate::state::AUDIO_CACHE, &track_id, seen);
         });
+        if let Err(e) = spawned {
+            crate::verr!("[CACHE]  No thread to retire {named}, entry left indexed: {e}");
+        }
     }
 
     /// The detached thread's body, split out to run against a cache of its own in tests.
@@ -303,7 +324,7 @@ impl AudioCache {
             match self.drop_entry_with(track_id, remove) {
                 // Ungated (a track that will never cache has no other channel), and the one
                 // site holding both sizes.
-                DropOutcome::Dropped | DropOutcome::NoRow => {
+                DropOutcome::Dropped | DropOutcome::NoRow | DropOutcome::RowKept => {
                     crate::verr!(
                         "[CACHE]  Not cached, {} exceeds the {} cache: {}",
                         crate::player::format_bytes(file_size),
@@ -327,19 +348,11 @@ impl AudioCache {
         let stamp = next_access_stamp(conn, now);
         // INSERT OR REPLACE overwrites an existing row; the running total moves
         // by the size delta, not the full new size.
-        let prev_size: i64 = conn
-            .query_row(
-                "SELECT file_size FROM audio_cache WHERE track_id = ?1",
-                params![track_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        conn.execute(
-            "INSERT OR REPLACE INTO audio_cache (track_id, format, file_size, created_at, last_access, access_count, gen)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
-            params![track_id, format, file_size as i64, now, stamp, generation],
-        )?;
-        self.current_size = (self.current_size + file_size).saturating_sub(prev_size as u64);
+        let prev_size = match put_row(conn, track_id, format, file_size, now, stamp, generation) {
+            Ok(prev_size) => prev_size,
+            Err(e) => return Err(self.refuse_row(track_id, file_size, remove, e).into()),
+        };
+        self.current_size = (self.current_size + file_size).saturating_sub(prev_size);
         self.changed();
 
         // An undeletable oversized row is the one thing eviction can never free. Every other
@@ -357,6 +370,62 @@ impl AudioCache {
             Some(owed),
         ))
     }
+
+    /// The index refused the row of a file already on its path. Still under the lock that ended
+    /// the reservation, no other store can have written that path: the file goes, or its bytes
+    /// are stranded. `e` stays the answer.
+    fn refuse_row(
+        &mut self,
+        track_id: &str,
+        file_size: u64,
+        remove: &dyn Fn(&Path) -> std::io::Result<()>,
+        e: rusqlite::Error,
+    ) -> CacheError {
+        match remove(&self.file_path(track_id)) {
+            Ok(()) => {}
+            Err(u) if u.kind() == std::io::ErrorKind::NotFound => {}
+            Err(u) => {
+                crate::vprintln!("[CACHE]  Keeping the file of {track_id}: {u}");
+                self.strand(1, file_size, &e);
+            }
+        }
+        CacheError::Index(e)
+    }
+}
+
+/// A named thread for work the caller may lose: `Err` instead of the panic `thread::spawn` raises
+/// when the OS refuses one, which on the player control thread would end the player.
+fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(work)
+        .map(drop)
+}
+
+/// Write a store's row over any the id has; the size of the row it replaced, zero if none.
+fn put_row(
+    conn: &Connection,
+    track_id: &str,
+    format: &str,
+    file_size: u64,
+    now: i64,
+    stamp: i64,
+    generation: i64,
+) -> rusqlite::Result<u64> {
+    let prev_size: i64 = conn
+        .query_row(
+            "SELECT file_size FROM audio_cache WHERE track_id = ?1",
+            params![track_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT OR REPLACE INTO audio_cache (track_id, format, file_size, created_at, last_access, access_count, gen)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+        params![track_id, format, file_size as i64, now, stamp, generation],
+    )?;
+    Ok(prev_size as u64)
 }
 
 #[cfg(test)]

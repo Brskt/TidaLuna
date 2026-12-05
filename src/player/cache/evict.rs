@@ -15,6 +15,21 @@ pub(super) struct Owed {
     pub(super) unreclaimable: u64,
 }
 
+impl Owed {
+    /// Run the pass the row owes. The store's answer is already its own (the row is in): a pass
+    /// that fails says so here, ungated like every other runner of a pass, and to the page through
+    /// `finish_pass`.
+    pub(super) fn run(
+        self,
+        cache: &Mutex<AudioCache>,
+        remove: &dyn Fn(&Path) -> std::io::Result<()>,
+    ) {
+        if let Err(e) = AudioCache::evict(cache, Some(&self.keep), self.unreclaimable, remove) {
+            crate::verr!("[CACHE]  Eviction owed by a store failed: {e}");
+        }
+    }
+}
+
 /// A row an eviction took out of the index, with everything needed to put it back should its file
 /// refuse to go.
 pub(super) struct Doomed {
@@ -67,6 +82,9 @@ impl AudioCache {
     /// A file that will not delete puts its row back (counted, fail closed) and the Clear ends in
     /// its first refusal after freeing the rest; a second Clear retries only what is left. Staging
     /// files at the root of `audio/` stay: a download in flight moves in after the Clear, at the gate.
+    ///
+    /// Without the names of what is owned nothing is swept. A sweep that completes has taken the
+    /// stranded bytes counted before it, and only those.
     pub(super) fn wipe(
         cache: &Mutex<AudioCache>,
         _: &MovesHeldOff,
@@ -91,18 +109,30 @@ impl AudioCache {
         // The rows left (the refused, and any a concurrent pass put back) and the ids a pass has
         // out for unlinking, read in one section: their files are not the sweep's to take. No row
         // can be added from here, a download landing now being refused its row (`wiping`).
-        let (audio_dir, owned) = {
+        let (audio_dir, owned, seen) = {
             let cache = locked(cache);
-            (cache.audio_dir.clone(), cache.owned_names()?)
+            (
+                cache.audio_dir.clone(),
+                cache.owned_names()?,
+                cache.stranded,
+            )
         };
-        let swept = Self::sweep_unowned(&audio_dir, owned.as_ref());
+        let swept = owned
+            .as_ref()
+            .map(|owned| Self::sweep_unowned(&audio_dir, owned));
         crate::vprintln!(
             "[CACHE]  Cleared {cleared} entries ({:.1} MB)",
             freed as f64 / (1024.0 * 1024.0)
         );
         match (refused, swept) {
-            (Some(e), _) | (None, Err(e)) => Err(CacheError::Disk(e)),
-            (None, Ok(())) => Ok(()),
+            (Some(e), _) | (None, Some(Err(e))) => Err(CacheError::Disk(e)),
+            (None, Some(Ok(()))) => {
+                let mut cache = locked(cache);
+                cache.stranded.release(seen);
+                cache.changed();
+                Ok(())
+            }
+            (None, None) => Ok(()),
         }
     }
 
@@ -126,20 +156,19 @@ impl AudioCache {
         Ok(Some(owned))
     }
 
-    /// Delete what `owned` does not name from the shard directories of `audio_dir`, then the
-    /// shards left empty; staging files at the root stay, and without `owned` nothing is swept.
-    /// No lock is held and files go by name: one that will not delete costs the Clear only itself,
-    /// and a file left in a shard is an error (bytes on disk, outside the cap).
+    /// Delete what `owned` does not name from the shards of `audio_dir`, then the shards left
+    /// empty; staging files at the root stay. Lock-free, by name: a file that will not delete, or
+    /// a name that cannot be read, is the Clear's error (bytes left outside the cap).
     fn sweep_unowned(
         audio_dir: &Path,
-        owned: Option<&std::collections::HashSet<String>>,
+        owned: &std::collections::HashSet<String>,
     ) -> std::io::Result<()> {
         let entries = match fs::read_dir(audio_dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        let mut first = None;
+        let mut fault = FirstFault::default();
         let remove = |path: &Path, is_dir: bool| match if is_dir {
             fs::remove_dir_all(path)
         } else {
@@ -148,8 +177,11 @@ impl AudioCache {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(e),
             _ => None,
         };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
+        for entry in entries {
+            let Some(entry) = fault.ok(entry) else {
+                continue;
+            };
+            let Some(kind) = fault.ok(entry.file_type()) else {
                 continue;
             };
             // The files at the root are downloads' staging files, live in this session: not the
@@ -157,31 +189,29 @@ impl AudioCache {
             if !kind.is_dir() {
                 continue;
             }
-            let Some(owned) = owned else {
-                continue;
-            };
             let shard = entry.path();
             match fs::read_dir(&shard) {
                 Ok(files) => {
-                    for file in files.flatten() {
+                    for file in files {
+                        let Some(file) = fault.ok(file) else {
+                            continue;
+                        };
                         let named = file.file_name();
                         if named.to_str().is_some_and(|name| owned.contains(name)) {
                             continue;
                         }
                         let is_dir = file.file_type().is_ok_and(|t| t.is_dir());
                         if let Some(e) = remove(&file.path(), is_dir) {
-                            first.get_or_insert(e);
+                            fault.note(e);
                         }
                     }
                 }
-                Err(e) => {
-                    first.get_or_insert(e);
-                }
+                Err(e) => fault.note(e),
             }
             // Not recursive: a shard that still holds an owned file stays.
             let _ = fs::remove_dir(&shard);
         }
-        first.map_or(Ok(()), Err)
+        fault.into_result()
     }
 
     /// The running total of cached bytes (maintained incrementally, not re-summed).
@@ -333,8 +363,7 @@ impl AudioCache {
                     })
                 },
             )?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         let mut doomed = Vec::new();
         for candidate in candidates {
             if let Some(left) = &mut left {
@@ -392,13 +421,8 @@ impl AudioCache {
         }
         if !put_back.is_empty() {
             if let Err(e) = self.put_back(&put_back) {
-                // On disk with no row, these bytes sit outside the cap and the size; `untrimmed`
-                // tells the page until a Clear or the next start frees them.
-                self.stranded += put_back.iter().map(|row| row.size as u64).sum::<u64>();
-                crate::verr!(
-                    "[CACHE]  {} undeleted file(s) left without a row: {e}",
-                    put_back.len()
-                );
+                let bytes = put_back.iter().map(|row| row.size as u64).sum();
+                self.strand(put_back.len(), bytes, &e);
             }
             self.changed();
         }
@@ -432,6 +456,27 @@ impl AudioCache {
             self.current_size += row.size as u64;
         }
         Ok(())
+    }
+}
+
+/// What a sweep keeps of what went wrong: the first fault, which the Clear answers with. A name that
+/// vanished meanwhile is no fault, the rule the unlinks and `read_dir` already follow.
+#[derive(Default)]
+struct FirstFault(Option<std::io::Error>);
+
+impl FirstFault {
+    fn note(&mut self, e: std::io::Error) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            self.0.get_or_insert(e);
+        }
+    }
+
+    fn ok<T>(&mut self, r: std::io::Result<T>) -> Option<T> {
+        r.map_err(|e| self.note(e)).ok()
+    }
+
+    fn into_result(self) -> std::io::Result<()> {
+        self.0.map_or(Ok(()), Err)
     }
 }
 

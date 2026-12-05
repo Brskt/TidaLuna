@@ -3,7 +3,7 @@
 use super::*;
 use crate::player::cache::StoreOutcome;
 use crate::player::cache::fixture::staged;
-use crate::player::cache::store::hold_moves_off;
+use crate::player::cache::store::{Refusal, hold_moves_off};
 
 /// `n` entries of 100 bytes, each with its file, stored the way a download is.
 fn filled(cache: &Mutex<AudioCache>, n: usize) {
@@ -41,7 +41,7 @@ fn a_store_of_an_id_being_evicted_is_refused_until_its_file_is_gone() {
     let id = batch[0].id.clone();
     assert!(matches!(
         locked.reserve(&id),
-        Err(StoreOutcome::AlreadyCached)
+        Err(Refusal::Settled(StoreOutcome::AlreadyCached))
     ));
     let done = batch.iter().map(|_| Ok(())).collect();
     locked.settle_unlinks(batch, done);

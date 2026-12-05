@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -9,8 +9,10 @@ mod evict;
 mod open;
 mod queue;
 mod store;
+mod stranded;
 use checkpoint::Checkpointer;
 pub(crate) use queue::{Completion, queue_change, queue_clear, queue_resize};
+use stranded::Stranded;
 
 /// The cap the user picks in the settings, in whole gigabytes.
 pub(crate) const MIN_CAPACITY_GB: u8 = 1;
@@ -85,6 +87,9 @@ pub enum DropOutcome {
     NoRow,
     /// The file would not delete; its row stays and keeps those bytes accounted for.
     FileKept,
+    /// The file is gone but the index refused to delete the row: it keeps its own bytes counted
+    /// until a read of the id finds it orphaned, or a pass or a Clear takes it.
+    RowKept,
 }
 
 /// What became of a store request. A bare `Ok` could not separate "in the cache" from
@@ -197,9 +202,9 @@ pub struct AudioCache {
     /// A Clear is running: a download that lands now is not indexed (its file is the Clear's to
     /// take), or the row would describe a file the Clear is about to remove.
     wiping: bool,
-    /// Bytes of files whose row an eviction took out and could not put back (the index refused
-    /// the INSERT): on disk, outside the cap, until a Clear or the next start finds them.
-    stranded: u64,
+    /// Bytes of files whose row the index refused (an eviction's put back, a store's insert): on
+    /// disk, outside the cap, until a Clear or the next start finds them.
+    stranded: Stranded,
     /// The [`Generation`] the next row takes: above every one in the index at open, never reused.
     next_generation: i64,
     /// The thread that checkpoints the index's log, off the lock; `None` where SQLite's own
@@ -371,7 +376,7 @@ impl AudioCache {
     /// (a store, a lowered cap, the open) runs a pass right after, which restates the reason.
     fn untrimmed(&self) -> Option<&'static str> {
         // Bytes no row accounts for (no size comparison can show them) are said whatever the size.
-        if self.stranded > 0 {
+        if self.stranded.any() {
             return Some(INDEX);
         }
         self.trim_blocked
@@ -426,48 +431,61 @@ impl AudioCache {
         })
     }
 
-    /// Reads the index only, no disk.
+    /// Reads the index only, no disk. An index that cannot answer is a miss: the safe side for a
+    /// reader, and only for one.
     fn row_generation(&self, track_id: &str) -> Option<Generation> {
-        let conn = self.conn.as_ref()?;
+        self.read_generation(track_id).ok().flatten()
+    }
+
+    /// `Ok(None)`: the index answers that the id has no row. `Err`: it could not answer, which no
+    /// caller about to write on that path may take for "no row".
+    fn read_generation(&self, track_id: &str) -> rusqlite::Result<Option<Generation>> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(None);
+        };
         conn.query_row(
             "SELECT gen FROM audio_cache WHERE track_id = ?1",
             params![track_id],
             |r| r.get(0),
         )
-        .ok()
-        .map(Generation)
+        .optional()
+        .map(|generation| generation.map(Generation))
     }
 
     /// Remove an orphaned index entry (file missing from disk), only while the id's row is still
     /// the `seen` one: a store since then is another entry, with its own file. Reports whether a
     /// row went away; a caller cannot mistake a silent no-op for a deletion.
     pub(crate) fn remove_orphan(&mut self, track_id: &str, seen: Generation) -> bool {
-        self.remove_row(track_id, Some(seen))
+        self.remove_row(track_id, Some(seen)) == DropOutcome::Dropped
     }
 
     /// Delete the id's row (only if it is of generation `only`, when given) and take its bytes out
-    /// of the running size.
-    fn remove_row(&mut self, track_id: &str, only: Option<Generation>) -> bool {
-        let Some(conn) = &self.conn else { return false };
+    /// of the running size. Never `FileKept`: the file is not this step's.
+    fn remove_row(&mut self, track_id: &str, only: Option<Generation>) -> DropOutcome {
+        let Some(conn) = &self.conn else {
+            return DropOutcome::NoRow;
+        };
         let want = only.map(|g| g.0);
-        let prev_size: i64 = conn
-            .query_row(
-                "SELECT file_size FROM audio_cache WHERE track_id = ?1 AND (?2 IS NULL OR gen = ?2)",
-                params![track_id, want],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
         let deleted = conn
-            .execute(
-                "DELETE FROM audio_cache WHERE track_id = ?1 AND (?2 IS NULL OR gen = ?2)",
+            .query_row(
+                "DELETE FROM audio_cache WHERE track_id = ?1 AND (?2 IS NULL OR gen = ?2)
+                 RETURNING file_size",
                 params![track_id, want],
+                |r| r.get::<_, i64>(0),
             )
-            .unwrap_or(0);
-        if deleted > 0 {
-            self.current_size = self.current_size.saturating_sub(prev_size as u64);
-            self.changed();
+            .optional();
+        match deleted {
+            Ok(Some(size)) => {
+                self.current_size = self.current_size.saturating_sub(size as u64);
+                self.changed();
+                DropOutcome::Dropped
+            }
+            Ok(None) => DropOutcome::NoRow,
+            Err(e) => {
+                crate::vprintln!("[CACHE]  The index kept the row for {track_id}: {e}");
+                DropOutcome::RowKept
+            }
         }
-        deleted > 0
     }
 
     /// Drop an entry the caller judged, while the id's row is still the `seen` one: file first,
@@ -497,11 +515,7 @@ impl AudioCache {
                 return DropOutcome::FileKept;
             }
         }
-        if self.remove_row(track_id, None) {
-            DropOutcome::Dropped
-        } else {
-            DropOutcome::NoRow
-        }
+        self.remove_row(track_id, None)
     }
 
     /// Update access metadata after a successful cache read.

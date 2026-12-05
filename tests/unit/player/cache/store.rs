@@ -105,19 +105,19 @@ fn a_second_store_of_an_id_mid_move_is_refused_and_the_first_still_lands() {
     let mut cache = AudioCache::open_with_capacity(tmp.path(), 1000).unwrap();
     let (first, _) = staged(&cache.audio_dir, b"ciphertext");
     let reservation = cache.reserve("track").unwrap();
-    assert_eq!(
-        cache.reserve("track").unwrap_err(),
-        StoreOutcome::AlreadyCached
-    );
+    assert!(matches!(
+        cache.reserve("track"),
+        Err(Refusal::Settled(StoreOutcome::AlreadyCached))
+    ));
     let moved = reservation.move_in(first);
     assert_eq!(
         cache.commit(reservation, "flac", 10, moved).unwrap(),
         StoreOutcome::Kept
     );
-    assert_eq!(
-        cache.reserve("track").unwrap_err(),
-        StoreOutcome::AlreadyCached
-    );
+    assert!(matches!(
+        cache.reserve("track"),
+        Err(Refusal::Settled(StoreOutcome::AlreadyCached))
+    ));
 }
 
 #[test]

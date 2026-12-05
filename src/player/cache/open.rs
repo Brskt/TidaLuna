@@ -1,18 +1,53 @@
 use rusqlite::Connection;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::checkpoint::Checkpointer;
 use super::{AudioCache, CACHE_FORMAT_VERSION, is_entry_name, locked, row_names};
 
+fn index_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("cache").join("index.db")
+}
+
+/// Remove an index and the files SQLite keeps beside it; one already gone is no fault.
+fn discard_index(db_path: &Path) -> std::io::Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = db_path.as_os_str().to_owned();
+        path.push(suffix);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl AudioCache {
     /// Open (or create) the audio cache in the given data directory. A cache already over
-    /// `max_bytes` is left for [`settle_after_open`](Self::settle_after_open) to evict.
+    /// `max_bytes` is left for [`settle_after_open`](Self::settle_after_open) to evict. An index
+    /// SQLite finds damaged is removed and the cache starts empty, its old files swept by the open.
     pub fn open_with_capacity(data_dir: &Path, max_bytes: u64) -> rusqlite::Result<Self> {
+        match Self::open_index(data_dir, max_bytes) {
+            Err(e) if crate::settings::corruption(&e) => {
+                if let Err(gone) = discard_index(&index_path(data_dir)) {
+                    crate::verr!(
+                        "[CACHE]  index.db is damaged ({e}) and cannot be removed: {gone}"
+                    );
+                    return Err(e);
+                }
+                crate::verr!("[CACHE]  index.db was damaged ({e}); the cache starts empty");
+                Self::open_index(data_dir, max_bytes)
+            }
+            opened => opened,
+        }
+    }
+
+    /// The open itself: any failure, damage included, is returned as it is.
+    fn open_index(data_dir: &Path, max_bytes: u64) -> rusqlite::Result<Self> {
         let cache_dir = data_dir.join("cache");
         let audio_dir = cache_dir.join("audio");
-        let db_path = cache_dir.join("index.db");
+        let db_path = index_path(data_dir);
 
         fs::create_dir_all(&audio_dir).ok();
 
@@ -21,6 +56,14 @@ impl AudioCache {
         // WAL mode for concurrent reads
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Before any write: a damaged index page passes every statement below and then fails each
+        // lookup it holds, a miss forever. Damage is answered as corruption, for the repair above.
+        if !crate::settings::is_clean(&conn)? {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some("index.db failed PRAGMA integrity_check".into()),
+            ));
+        }
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS audio_cache (
@@ -71,7 +114,7 @@ impl AudioCache {
             pending: Default::default(),
             doomed: Default::default(),
             wiping: false,
-            stranded: 0,
+            stranded: Default::default(),
             next_generation,
             closed: false,
         })
@@ -208,7 +251,7 @@ impl AudioCache {
             pending: Default::default(),
             doomed: Default::default(),
             wiping: false,
-            stranded: 0,
+            stranded: Default::default(),
             next_generation: 1,
             checkpointer: None,
             closed: false,

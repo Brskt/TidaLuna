@@ -118,6 +118,11 @@ pub(super) async fn try_cache_hit(ctx: &LoadContext, track_id: &str, key: &str) 
                         "[CACHE]  Unusable entry {} will keep failing, its file would not go: {reason}",
                         short_id(track_id, 40)
                     ),
+                    // No more bad bytes to read; the refusal itself is logged by the cache.
+                    cache::DropOutcome::RowKept => crate::vprintln!(
+                        "[CACHE]  Unusable entry {}: file removed, its row stays: {reason}",
+                        short_id(track_id, 40)
+                    ),
                 }
             }
             return LoadStep::Miss;

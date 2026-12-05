@@ -35,7 +35,7 @@ impl AudioCache {
         remove: &dyn Fn(&Path) -> std::io::Result<()>,
     ) -> anyhow::Result<StoreOutcome> {
         let (outcome, owed) = self.insert_row(track_id, format, file_size, remove)?;
-        self.run_owed(owed, remove)?;
+        self.run_owed(owed, remove);
         Ok(outcome)
     }
 
@@ -48,19 +48,14 @@ impl AudioCache {
         moved: anyhow::Result<()>,
     ) -> anyhow::Result<StoreOutcome> {
         let (outcome, owed) = self.commit_row(reservation, format, file_size, moved)?;
-        self.run_owed(owed, &|p| fs::remove_file(p))?;
+        self.run_owed(owed, &|p| fs::remove_file(p));
         Ok(outcome)
     }
 
-    fn run_owed(
-        &mut self,
-        owed: Option<Owed>,
-        remove: &dyn Fn(&Path) -> std::io::Result<()>,
-    ) -> Result<(), CacheError> {
-        let Some(owed) = owed else {
-            return Ok(());
-        };
-        self.lent(|cache| AudioCache::evict(cache, Some(&owed.keep), owed.unreclaimable, remove))
+    fn run_owed(&mut self, owed: Option<Owed>, remove: &dyn Fn(&Path) -> std::io::Result<()>) {
+        if let Some(owed) = owed {
+            self.lent(|cache| owed.run(cache, remove));
+        }
     }
 }
 

@@ -14,7 +14,9 @@ pub(crate) use catalog::{
 pub(crate) use catalog::{load_volume_sync, save_asio, save_volume_sync};
 #[cfg(test)]
 pub(crate) use store::init_schema;
-pub(crate) use store::{RepairNotice, acknowledge_repair_notice, corruption, open, pending_notice};
+pub(crate) use store::{
+    RepairNotice, acknowledge_repair_notice, corruption, is_clean, open, pending_notice,
+};
 pub(crate) use swap::{aside_name, replace_naming};
 
 #[cfg(test)]

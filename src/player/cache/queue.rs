@@ -63,14 +63,7 @@ fn apply_changes(rx: mpsc::Receiver<Queued>, slot: &Mutex<AudioCache>) {
                     continue;
                 }
                 let outcome = AudioCache::wipe(slot, &moves_off, &|p| fs::remove_file(p));
-                apply_one(slot, request, completion, move |cache| {
-                    // What the sweep freed no row accounted for: a Clear that completed has
-                    // taken the stranded bytes.
-                    if outcome.is_ok() {
-                        cache.stranded = 0;
-                    }
-                    outcome
-                });
+                apply_one(slot, request, completion, move |_| outcome);
                 drop(moves_off);
             }
             Change::Resize(max_bytes) => {

@@ -379,7 +379,7 @@ pub(crate) fn corruption(e: &rusqlite::Error) -> bool {
 
 /// Whether `PRAGMA integrity_check` found nothing. A check that cannot get through a damaged
 /// page answers with the corruption code instead of rows, which is "not clean" as well.
-pub(super) fn is_clean(conn: &Connection) -> rusqlite::Result<bool> {
+pub(crate) fn is_clean(conn: &Connection) -> rusqlite::Result<bool> {
     let rows = conn.prepare("PRAGMA integrity_check").and_then(|mut stmt| {
         stmt.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()
