@@ -602,7 +602,6 @@ const init = async () => {
         ...LibNative,
         clipboardWriteText: (text: string) => invokeIpc("__Luna.clipboardWriteText", text),
         openExternal: (url: string) => invokeIpc("__Luna.openExternal", url),
-        sendToRender: (channel: string, ...args: any[]) => invokeIpc("__Luna.sendToRender", channel, ...args),
         showMessageBox: (options: any) => invokeIpc("__Luna.showMessageBox", options),
         showErrorBox: (title: string, content: string) => invokeIpc("__Luna.showErrorBox", title, content),
         showOpenDialog: (options: any) => invokeIpc("__Luna.showOpenDialog", options),

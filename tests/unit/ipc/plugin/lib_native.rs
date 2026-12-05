@@ -1,21 +1,8 @@
 //! Tests for `src/ipc/plugin/lib_native.rs`, attached to it by `#[path]`.
 
 use super::{
-    Refusal, asked_for_a_directory, build_send_to_render_js, record_save_answer, vet_folder_answer,
-    vet_save_answer,
+    Refusal, asked_for_a_directory, record_save_answer, vet_folder_answer, vet_save_answer,
 };
-use serde_json::json;
-
-#[test]
-fn send_to_render_escapes_separators_and_encodes_channel() {
-    // A string arg containing U+2028 (a JS line terminator) must be escaped so
-    // it can't terminate the emit statement and inject the following code.
-    let js = build_send_to_render_js("ch", &[json!("a\u{2028}b")]);
-    assert!(js.contains("\\u2028"), "U+2028 must be escaped: {js}");
-    assert!(!js.contains('\u{2028}'), "raw U+2028 must not remain: {js}");
-    // The channel is a JSON string literal that can't break out.
-    assert!(js.contains("__LUNAR_IPC_EMIT__(\"ch\","));
-}
 
 /// The write grant follows the request for a directory, not the dialog in general: a plugin opening
 /// a file dialog to read something must not gain write access to the folder it browsed.

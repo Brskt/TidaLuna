@@ -145,9 +145,6 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
         "__Luna.openExternal" => {
             lib_native::handle_open_external(&msg, callback);
         }
-        "__Luna.sendToRender" => {
-            lib_native::handle_send_to_render(&msg, callback);
-        }
         "__Luna.showMessageBox" => {
             lib_native::handle_show_message_box(&msg, callback);
         }

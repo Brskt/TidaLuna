@@ -4,7 +4,7 @@
 
 use super::path_probe::DIALOG_PATHS;
 use super::{ipc_callback_err, ipc_callback_ok};
-use crate::app_state::{IpcCallback, IpcMessage, eval_js, is_safe_open_url, open_in_os};
+use crate::app_state::{IpcCallback, IpcMessage, is_safe_open_url, open_in_os};
 use crate::ui::destination_dialog::{Native, Refusal, Request, choose_destination, classify};
 use crate::ui::file_dialog::{show_file_dialog, vet_folder};
 use crate::ui::message_dialog::show_message_dialog;
@@ -30,39 +30,6 @@ pub(super) fn handle_open_external(msg: &IpcMessage, callback: IpcCallback) {
             "openExternal blocked: only https URLs are allowed",
         );
     }
-}
-
-/// `sendToRender(channel, ...args) -> Promise<void>` - emits an IPC event to
-/// the render frame, consumed by `onIpcEvent` listeners.
-pub(super) fn handle_send_to_render(msg: &IpcMessage, callback: IpcCallback) {
-    let channel = msg.arg(0);
-    if channel.is_empty() {
-        ipc_callback_err(&callback, 400, "sendToRender requires a channel name");
-        return;
-    }
-    let js = build_send_to_render_js(channel, msg.args.get(1..).unwrap_or(&[]));
-    eval_js(&js);
-    ipc_callback_ok(&callback, "null");
-}
-
-/// Build the `__LUNAR_IPC_EMIT__(channel, ...args)` call. Channel and args are
-/// JSON-encoded with U+2028/U+2029 escaped: a value can't break out of its literal.
-fn build_send_to_render_js(channel: &str, args: &[Value]) -> String {
-    let args_js = args
-        .iter()
-        .map(js_value_literal)
-        .collect::<Vec<_>>()
-        .join(",");
-    let channel_js = crate::app_state::js_string_literal(channel);
-    let sep = if args_js.is_empty() { "" } else { "," };
-    format!(
-        "if(typeof window.__LUNAR_IPC_EMIT__==='function')window.__LUNAR_IPC_EMIT__({channel_js}{sep}{args_js});"
-    )
-}
-
-/// Serialize a JSON value as a JS expression, escaping U+2028/U+2029.
-fn js_value_literal(v: &Value) -> String {
-    crate::app_state::escape_js_line_terminators(v.to_string())
 }
 
 /// `showMessageBox(options) -> Promise<{ response, checkboxChecked }>`
