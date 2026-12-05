@@ -3,12 +3,15 @@
 //! module.
 
 use super::{PlayAction, decide_play};
-use crate::player::thread::DecodeEvent;
-use crate::player::thread::harness::{fault_flag, harness, last_state, local_stop};
+use crate::player::thread::harness::{
+    Callback, driven, fault_flag, harness, last_state, local_stop,
+};
+use crate::player::thread::{DecodeCommand, DecodeEvent};
 use crate::player::{DeviceErrorKind, PlaybackState, PlayerCommand, PlayerEvent};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 /// A device lost under playback, named or the last default, pauses, reports it once and hands the
 /// page the new list; reopening it would answer a `devicenotfound` the official app never shows.
@@ -792,4 +795,49 @@ fn a_reassert_lifts_the_orphaning_only_for_the_committed_track() {
         assert_eq!(h.player.orphaned, orphaned, "re-assert of {track_id:?}");
         assert!(!h.player.is_playing, "re-assert of {track_id:?} resumed");
     }
+}
+
+/// A seek posted while a batch is being handled arrived after every command of that batch: it is
+/// applied after them, never folded into a seek of the batch across the commands between them.
+#[test]
+fn a_seek_posted_mid_batch_lands_after_the_commands_queued_before_it() {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    // The pause announces itself once `run()` has drained the whole batch below.
+    let late = Mutex::new(Some(cmd_tx.clone()));
+    let callback: Callback = Box::new(move |ev| {
+        if matches!(ev, PlayerEvent::StateChange(PlaybackState::Paused, _))
+            && let Some(tx) = late.lock().unwrap().take()
+        {
+            tx.send(PlayerCommand::Seek(20.0)).unwrap();
+        }
+    });
+    for cmd in [
+        PlayerCommand::Pause,
+        PlayerCommand::Seek(10.0),
+        PlayerCommand::Stop(1, local_stop()),
+    ] {
+        cmd_tx.send(cmd).unwrap();
+    }
+    drop(cmd_tx);
+
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut driven = driven(cmd_rx, callback);
+        driven.player.run();
+        done_tx
+            .send(driven.decode_cmds.try_iter().collect::<Vec<_>>())
+            .unwrap();
+    });
+    let sent = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("run() returns once every command sender is gone");
+
+    let order: Vec<String> = sent
+        .iter()
+        .map(|cmd| match cmd {
+            DecodeCommand::Seek(time, _) => format!("seek {time}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(order, ["Pause", "seek 10", "Pause", "seek 20"]);
 }

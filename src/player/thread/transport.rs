@@ -1,6 +1,8 @@
 use super::{DecodeCommand, PlayerThread};
 use crate::player::{PlaybackState, PlayerCommand, PlayerEvent};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc;
 
 use cpal::traits::StreamTrait;
 
@@ -55,6 +57,31 @@ pub(super) fn decide_failed_load(has_track: bool, is_playing: bool) -> FailedLoa
         (true, false) => FailedLoad::Retire,
         (true, true) | (false, _) => FailedLoad::Leave,
     }
+}
+
+/// The target of `time` and of the seeks queued directly behind it, in `pending` and then in the
+/// channel. The first other command ends the fold: a seek that arrived after it belongs after it,
+/// and folding across it lands that seek on the track before the one the command loads.
+fn fold_queued_seeks(
+    time: f64,
+    rx: &mpsc::Receiver<PlayerCommand>,
+    pending: &mut VecDeque<PlayerCommand>,
+) -> f64 {
+    let mut latest = time;
+    while let Some(&PlayerCommand::Seek(t)) = pending.front() {
+        latest = t;
+        pending.pop_front();
+    }
+    // Everything still in the channel arrived after every command in `pending`.
+    while pending.is_empty()
+        && let Ok(next) = rx.try_recv()
+    {
+        match next {
+            PlayerCommand::Seek(t) => latest = t,
+            other => pending.push_back(other),
+        }
+    }
+    latest
 }
 
 impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
@@ -542,16 +569,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // A seek during a fade is ambiguous by construction: it would have to name
         // one of two live tracks. Cancel and snap to the outgoing one.
         self.cancel_crossfade();
-        // Latest-seek-wins
-        let mut latest_time = time;
-        while let Ok(next_cmd) = self.cmd_rx.try_recv() {
-            match next_cmd {
-                PlayerCommand::Seek(t) => {
-                    latest_time = t;
-                }
-                other => self.pending_cmds.push(other),
-            }
-        }
+        // Latest-seek-wins, up to the first other command.
+        let latest_time = fold_queued_seeks(time, &self.cmd_rx, &mut self.pending_cmds);
 
         // Every backend turns this into a `symphonia` Time, which rejects anything past i64
         // seconds and returns nothing at all on four of its five call sites. Bound it once

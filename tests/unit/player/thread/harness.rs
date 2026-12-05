@@ -27,14 +27,42 @@ pub(super) struct Harness {
     _dir: tempfile::TempDir,
 }
 
+/// The player `harness()` returns, on a command channel and callback the caller owns: a test of
+/// `run()` drops every sender of `cmd_rx`, and `run()` returns on that hang-up.
+pub(super) struct Driven {
+    pub(super) player: PlayerThread<Callback>,
+    /// Stands in for the decode thread's event sender.
+    pub(super) decode_events: mpsc::Sender<DecodeEvent>,
+    /// What the player sent its decoder, in order.
+    pub(super) decode_cmds: mpsc::Receiver<DecodeCommand>,
+    /// Holds the resume file; declared last, it outlives the player that writes there.
+    _dir: tempfile::TempDir,
+}
+
 /// A player holding one loaded, playing shared-path track. Its own directory holds the resume
 /// file: no ordering or timing of the calls below can reach the one the running app writes.
 pub(super) fn harness() -> Harness {
-    let dir = tempfile::tempdir().unwrap();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let events: Spy = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let callback: Callback = Box::new(move |ev| sink.lock().unwrap().push(ev));
+    let Driven {
+        player,
+        decode_events,
+        decode_cmds,
+        _dir,
+    } = driven(cmd_rx, Box::new(move |ev| sink.lock().unwrap().push(ev)));
+    Harness {
+        player,
+        events,
+        decode_events,
+        _cmd_tx: cmd_tx,
+        _decode_cmds: decode_cmds,
+        _dir,
+    }
+}
+
+pub(super) fn driven(cmd_rx: mpsc::Receiver<PlayerCommand>, callback: Callback) -> Driven {
+    let dir = tempfile::tempdir().unwrap();
     let mut player = PlayerThread::new(
         cmd_rx,
         callback,
@@ -56,12 +84,10 @@ pub(super) fn harness() -> Harness {
     player.is_playing = true;
     player.current_track_id = Some("track-1".to_string());
 
-    Harness {
+    Driven {
         player,
-        events,
         decode_events: decode_event_tx,
-        _cmd_tx: cmd_tx,
-        _decode_cmds: decode_cmds,
+        decode_cmds,
         _dir: dir,
     }
 }

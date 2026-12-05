@@ -14,6 +14,7 @@ use super::buffer::RamBuffer;
 use super::resume::ResumeStore;
 use super::{MediaFormatSnapshot, PlayerCommand, PlayerEvent};
 use output::CrossfadeLink;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
 use std::sync::mpsc;
@@ -378,9 +379,9 @@ pub(super) struct PlayerThread<F> {
     committed_track: Arc<std::sync::Mutex<Option<(String, String)>>>,
     last_played_snapshot: u64,
     version_emitted: bool,
-    // Command coalescing
-    pending_cmds: Vec<PlayerCommand>,
-    coalesced_cmds: Vec<PlayerCommand>,
+    // Received commands not yet handled, in arrival order. Only the seek fold pushes during a
+    // pass, and only a non-seek: that keeps a pass bounded.
+    pending_cmds: VecDeque<PlayerCommand>,
     /// The player's governor. This thread only ever writes its progress.
     governor: crate::audio::bandwidth::GovernorHandle,
     /// The live "Normalize volume" mode, shared with every output path it hands it to.
@@ -549,8 +550,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             committed_track,
             last_played_snapshot: 0,
             version_emitted: false,
-            pending_cmds: Vec::new(),
-            coalesced_cmds: Vec::new(),
+            pending_cmds: VecDeque::new(),
             governor,
             normalization,
             current_gains: crate::player::normalization::TrackGains::UNITY,
@@ -639,31 +639,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     pub fn run(&mut self) {
         loop {
             while let Ok(cmd) = self.cmd_rx.try_recv() {
-                self.pending_cmds.push(cmd);
+                self.pending_cmds.push_back(cmd);
             }
 
-            // Coalesce seek bursts
-            self.coalesced_cmds.clear();
-            let mut pending_seek: Option<f64> = None;
-            for cmd in self.pending_cmds.drain(..) {
-                match cmd {
-                    PlayerCommand::Seek(time) => {
-                        pending_seek = Some(time);
-                    }
-                    other => {
-                        if let Some(time) = pending_seek.take() {
-                            self.coalesced_cmds.push(PlayerCommand::Seek(time));
-                        }
-                        self.coalesced_cmds.push(other);
-                    }
-                }
-            }
-            if let Some(time) = pending_seek.take() {
-                self.coalesced_cmds.push(PlayerCommand::Seek(time));
-            }
-
-            let cmds = std::mem::take(&mut self.coalesced_cmds);
-            for cmd in cmds {
+            // `handle_seek` folds the seeks queued behind its own; the rest of the batch
+            // stays in this queue, where the fold can see it.
+            while let Some(cmd) = self.pending_cmds.pop_front() {
                 self.handle_command(cmd);
             }
 
@@ -709,9 +690,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             };
             match self.cmd_rx.recv_timeout(timeout) {
                 Ok(cmd) => {
-                    self.pending_cmds.push(cmd);
+                    self.pending_cmds.push_back(cmd);
                     while let Ok(cmd) = self.cmd_rx.try_recv() {
-                        self.pending_cmds.push(cmd);
+                        self.pending_cmds.push_back(cmd);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
