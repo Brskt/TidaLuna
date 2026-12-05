@@ -217,20 +217,12 @@ async fn pull(url: &str) -> Pulled {
         return refused_as(hash, why);
     }
     let filename = crate::plugins::transpiled::source_name(url);
-    let source = code.clone();
-    let checked = blocking(
-        move || -> Result<(), crate::plugins::transpile_helper::Failure> {
-            let js = crate::plugins::transpile_helper::transpile(&source, &filename)?;
-            // Kept before the store takes the version; the restart after it then skips the helper.
-            let cache = &crate::plugins::transpiled::TRANSPILE_CACHE;
-            if let Err(e) = cache.put(&filename, &source, &js) {
-                crate::vprintln!("[PLUGIN] Transpile of {filename} not kept: {e}");
-            }
-            Ok(())
-        },
-    );
-    match checked.await {
-        Ok(Ok(())) => {}
+    let checked = {
+        let (source, filename) = (code.clone(), filename.clone());
+        blocking(move || crate::plugins::transpile_helper::transpile(&source, &filename))
+    };
+    let js = match checked.await {
+        Ok(Ok(js)) => js,
         Ok(Err(crate::plugins::transpile_helper::Failure::Source(e))) => {
             return refused_as(hash, format!("The new version does not compile: {e}"));
         }
@@ -238,7 +230,7 @@ async fn pull(url: &str) -> Pulled {
             return unavailable(format!("Cannot prepare plugins: {e}"));
         }
         Err(why) => return unavailable(why),
-    }
+    };
     let outcome = {
         let (url, name, manifest, hash) = (
             url.to_string(),
@@ -247,9 +239,14 @@ async fn pull(url: &str) -> Pulled {
             hash.clone(),
         );
         blocking(move || {
-            crate::state::db().call_plugins(move |pc| {
-                crate::plugins::store::update(pc, &url, &name, &manifest, &code, &hash)
-            })
+            let source = code.clone();
+            let store = move || {
+                crate::state::db().call_plugins(move |pc| {
+                    crate::plugins::store::update(pc, &url, &name, &manifest, &source, &hash)
+                })
+            };
+            let cache = &crate::plugins::transpiled::TRANSPILE_CACHE;
+            store_then_keep(store, cache, &filename, &code, &js)
         })
         .await
     };
@@ -271,6 +268,25 @@ async fn pull(url: &str) -> Pulled {
         Ok(Err(e)) => unavailable(format!("DB error: {e}")),
         Err(why) => unavailable(why),
     }
+}
+
+/// Stores a version through `store`, then keeps its transpile only if it was stored: the url has
+/// one kept file, and a refused version's js would take it from the version still running. Kept
+/// before the restart, which then skips the helper.
+fn store_then_keep(
+    store: impl FnOnce() -> rusqlite::Result<UpdateOutcome>,
+    cache: &crate::plugins::transpiled::TranspileCache,
+    filename: &str,
+    code: &str,
+    js: &str,
+) -> rusqlite::Result<UpdateOutcome> {
+    let outcome = store()?;
+    if outcome == UpdateOutcome::Updated
+        && let Err(e) = cache.put(filename, code, js)
+    {
+        crate::vprintln!("[PLUGIN] Transpile of {filename} not kept: {e}");
+    }
+    Ok(outcome)
 }
 
 fn unavailable(reason: String) -> Pulled {

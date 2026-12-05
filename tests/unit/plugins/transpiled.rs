@@ -9,12 +9,12 @@ fn cache() -> (TranspileCache, tempfile::TempDir) {
     (TranspileCache::new(dir.path().join("plugin_js")), dir)
 }
 
-fn file_of(cache: &TranspileCache, name: &str, code: &str) -> PathBuf {
-    cache.dir.join(Key::of(name, code).file_name())
+fn file_of(cache: &TranspileCache, name: &str) -> PathBuf {
+    cache.dir.join(file_name(name))
 }
 
-/// A kept transpile runs in place of the helper's output. Served for another source, or under a
-/// name that makes the source a declaration file, it would run code the plugin never shipped.
+/// A kept transpile runs in place of the helper's output. Served for another source, it would run
+/// code the plugin never shipped.
 #[test]
 fn a_kept_transpile_serves_only_its_own_source() {
     let (cache, _dir) = cache();
@@ -26,11 +26,18 @@ fn a_kept_transpile_serves_only_its_own_source() {
         None,
         "served for another source"
     );
-    assert_eq!(
-        cache.get("https://x/p.d.mts", "source v1"),
-        None,
-        "served to a declaration file"
-    );
+}
+
+/// A new version takes its url's file from the last one: a plugin that calls for updates of its
+/// own source over and over keeps one file, which serves only the source its header names.
+#[test]
+fn a_url_keeps_one_file_whatever_its_versions() {
+    let (cache, _dir) = cache();
+    cache.put(NAME, "source v0", "js of v0").unwrap();
+    cache.put(NAME, "source v1", "js of v1").unwrap();
+
+    assert_eq!(std::fs::read_dir(&cache.dir).unwrap().count(), 1);
+    assert_eq!(cache.get(NAME, "source v1").as_deref(), Some("js of v1"));
 }
 
 /// A file a power cut tore is a miss, never code.
@@ -40,40 +47,21 @@ fn a_file_not_read_back_whole_is_a_miss() {
     cache.put(NAME, "source v1", "js of v1").unwrap();
     assert_eq!(cache.get(NAME, "source v1").as_deref(), Some("js of v1"));
 
-    let path = file_of(&cache, NAME, "source v1");
+    let path = file_of(&cache, NAME);
     let mut bytes = std::fs::read(&path).unwrap();
     bytes.pop();
     std::fs::write(&path, bytes).unwrap();
     assert_eq!(cache.get(NAME, "source v1"), None);
 }
 
-/// A plugin with a folder grant can create a directory at a file's name. The put fails at once:
-/// on Windows the rename would retry it for its whole budget, at every load of that plugin.
+/// A directory can sit at a file's name, whoever put it there. The put fails at once: on Windows
+/// the rename would retry it for its whole budget, at every load of that plugin.
 #[test]
 fn a_put_over_a_planted_directory_fails_at_once() {
     let (cache, _dir) = cache();
-    std::fs::create_dir_all(file_of(&cache, NAME, "source v1")).unwrap();
+    std::fs::create_dir_all(file_of(&cache, NAME)).unwrap();
 
     let refused = cache.put(NAME, "source v1", "js of v1").unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(cache.get(NAME, "source v1"), None);
-}
-
-/// Plugins sharing a source share its file, whatever their urls. That holds only while nothing of
-/// the name but a declaration suffix reaches oxc's output.
-#[test]
-fn only_a_declaration_name_changes_the_transpile() {
-    let source = "class C { m(): void; }";
-    let out = |name: &str| crate::plugins::transpile::transpile_ts(source, name).ok();
-    let plain = out("https://a/p.mts");
-    assert!(plain.as_deref().is_some_and(|js| !js.is_empty()));
-    for name in [
-        "https://b/q.mts",
-        "https://c/p.tsx.mts",
-        "https://d/p?x#y.mts",
-        "https://e/p.D.mts",
-    ] {
-        assert_eq!(out(name), plain, "{name}");
-    }
-    assert_ne!(out("https://f/p.d.mts"), plain);
 }
