@@ -75,12 +75,9 @@ pub struct PreloadState {
     /// load's clear and `take_next` spend the name, and the load's miss must still know whose
     /// staging it leaves without a reader.
     staging_id: Option<String>,
-    /// Which staging attempt owns `task`, `download_cancel` and `data`.
-    ///
-    /// `start_preload` cannot hold this lock across its awaits, so the decision to stage and the
-    /// handles it produces land in separate critical sections. Unnamed in between, two concurrent
-    /// callers overwrite each other's handles and the survivor can name a different track than
-    /// `next`, defeating cancel-on-skip.
+    /// Which staging attempt owns `task`, `download_cancel` and `data`. The lock is not held across
+    /// the fetch's spawn; unnamed, two callers overwrite each other's handles and the survivor can
+    /// name a track other than `next`, defeating cancel-on-skip.
     attempt: u64,
     /// The fade armed over `next`. The record is the page's declaration of what follows and a
     /// fade only carries it out: retiring the record has to retract the fade.
@@ -691,7 +688,9 @@ async fn stage_streaming(
     Ok(StageOutcome::Staged)
 }
 
-pub async fn start_preload(track: TrackInfo, governor: GovernorHandle) {
+/// Claim the slot for `track` and start staging it. Synchronous: the claim lands in the order the
+/// page sent it, and only the fetch runs, on `rt` (the IPC thread has no runtime of its own).
+pub fn start_preload(rt: &tokio::runtime::Handle, track: TrackInfo, governor: GovernorHandle) {
     // Asking twice for the same track is a no-op, not a restart. The one producer re-enters
     // itself: the SDK's `next()` clears its re-entrancy flag through a call that never
     // suspends, awaits it anyway, and resumes without revalidating. A second call landing in
@@ -710,7 +709,7 @@ pub async fn start_preload(track: TrackInfo, governor: GovernorHandle) {
         return;
     };
 
-    let handle = tokio::spawn(async move {
+    let handle = rt.spawn(async move {
         if track.url.is_empty() {
             return;
         }
@@ -736,8 +735,8 @@ pub async fn start_preload(track: TrackInfo, governor: GovernorHandle) {
     preload_state().install_task(attempt, handle);
 }
 
-/// Drop the staged record and stop everything feeding it.
-pub async fn cancel_preload() {
+/// Drop the staged record and stop everything feeding it. Synchronous, for the same order.
+pub fn cancel_preload() {
     preload_state().reset();
 }
 

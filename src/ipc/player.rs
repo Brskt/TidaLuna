@@ -203,15 +203,17 @@ fn handle_player_ipc(msg: &IpcMessage) {
                         gains,
                     };
                     let governor = state.player.governor().clone();
-                    crate::state::rt_handle().spawn(async move {
-                        crate::audio::preload::start_preload(track, governor).await;
-                    });
+                    // Claimed here, in arrival order: spawned, a cancel the page sent first
+                    // could land after it and retire it. Only the fetch is spawned.
+                    crate::audio::preload::start_preload(
+                        crate::state::rt_handle(),
+                        track,
+                        governor,
+                    );
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::PreloadCancel => {
-                    crate::state::rt_handle().spawn(async {
-                        crate::audio::preload::cancel_preload().await;
-                    });
+                    crate::audio::preload::cancel_preload();
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::Normalization { mode } => {

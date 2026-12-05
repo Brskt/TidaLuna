@@ -131,6 +131,35 @@ async fn a_claim_over_a_dead_download_restages_instead_of_restamping() {
     preload_state().reset();
 }
 
+/// The page's handler runs on the UI thread: no runtime there, and the claim has to be in the
+/// record before the call returns. The runtime thread is parked on `join`: nothing the call
+/// spawned can have run, and only a transition the caller made itself can name the track.
+#[tokio::test]
+async fn a_preload_claims_on_the_calling_thread_without_a_runtime() {
+    let _serialised = PRELOAD_TESTS.lock().await;
+    crate::player::begin_load(crate::player::LoadOrigin::Local);
+    let track = staged("https://cdn.invalid/media/track-b.flac?token=ONE");
+    let rt = tokio::runtime::Handle::current();
+    let named = std::thread::spawn({
+        let track = track.clone();
+        move || {
+            cancel_preload();
+            start_preload(&rt, track.clone(), GovernorHandle::ungoverned());
+            preload_state()
+                .staged_next()
+                .is_some_and(|next| *next == track)
+        }
+    })
+    .join()
+    .expect("start_preload needed a runtime the UI thread does not have");
+    // Retired before the runtime is polled again: no staging task ever starts.
+    preload_state().reset();
+    assert!(
+        named,
+        "the claim was deferred past the call, or a cancel retired it"
+    );
+}
+
 /// `data` carries the bytes: committing one track must not spend the record another
 /// transition owns: a staged copy reaches the disk cache only after its own track has
 /// been current, and dropping it here would take the ciphertext with it.
@@ -534,7 +563,7 @@ async fn a_preload_never_reached_is_cached_where_a_refused_one_is_not() {
         });
     }
 
-    cancel_preload().await;
+    cancel_preload();
 
     assert!(
         unplayed_buffer.take_ciphertext().is_none(),
@@ -907,8 +936,8 @@ async fn a_release_spares_a_repeat_one_restage() {
 
 /// Only the attempt that currently owns the slot may write into it.
 ///
-/// `start_preload` cannot hold the lock across its awaits. The handles it produces arrive
-/// after its decision. Named by their attempt, a superseded one's handles are refused; unnamed,
+/// `start_preload` cannot hold the lock across the spawn of its fetch. The handles it produces
+/// arrive after its decision. Named by their attempt, a superseded one's handles are refused; unnamed,
 /// they overwrote whatever the winner had installed, leaving the surviving token and task
 /// naming a different track than the record did, which is how cancel-on-skip stops reaching
 /// the download it means to stop.
