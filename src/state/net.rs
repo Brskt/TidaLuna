@@ -76,15 +76,45 @@ fn build_core_client() -> reqwest::Client {
 /// waits. 15 s clears the 8 s connect budget with room for a cold CDN edge's first byte.
 const MEDIA_SILENCE: Duration = Duration::from_secs(15);
 
+/// Where a media request may go, its first url and every redirect hop alike: TIDAL's media hosts
+/// over https, never a sign-in host among them. A media url comes from a plugin or a peer as well
+/// as from TIDAL's answer, and this is what keeps either from naming any other server.
+pub(crate) fn media_reachable(url: &url::Url) -> bool {
+    media_class(url) && plugin_class(url)
+}
+
+/// The rule the media clients judge by.
+#[cfg(not(test))]
+const MEDIA_RULE: fn(&url::Url) -> bool = media_reachable;
+/// Under test, loopback too, where the fixtures serve. A refusal is tested on a client built
+/// with [`media_reachable`] itself.
+#[cfg(test)]
+const MEDIA_RULE: fn(&url::Url) -> bool = media_reachable_or_loopback;
+
+#[cfg(test)]
+fn media_reachable_or_loopback(url: &url::Url) -> bool {
+    media_reachable(url)
+        || match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        }
+}
+
+const MEDIA_REDIRECT_REFUSED: &str = "redirect left TIDAL's media hosts";
+
 /// No `read_timeout` here: reqwest 0.13.5 counts the time between two reads against it, and the
 /// download loops pause there on purpose for the governor. [`MediaBody::next`] bounds each read.
-/// Its redirects stay in the plugin class: a media URL comes from TIDAL's answer or from a plugin.
-fn build_media_client(silence: Duration) -> MediaClient {
-    let inner = host_checked_builder(plugin_class, PLUGIN_REDIRECT_REFUSED, HopCap::Error)
+fn build_media_client(silence: Duration, rule: fn(&url::Url) -> bool) -> MediaClient {
+    let inner = host_checked_builder(rule, MEDIA_REDIRECT_REFUSED, HopCap::Error)
         .cookie_store(true)
         .build()
         .expect("failed to build media HTTP client");
-    MediaClient { inner, silence }
+    MediaClient {
+        inner,
+        silence,
+        rule,
+    }
 }
 
 /// A client for encrypted media bodies, the one traffic here a silent server could hold open
@@ -92,6 +122,8 @@ fn build_media_client(silence: Duration) -> MediaClient {
 pub struct MediaClient {
     inner: reqwest::Client,
     silence: Duration,
+    /// Judges the first url; the client's redirect policy judges every hop by the same rule.
+    rule: fn(&url::Url) -> bool,
 }
 
 impl MediaClient {
@@ -103,12 +135,18 @@ impl MediaClient {
             inner: self.inner.get(url),
             silence: self.silence,
             budget: budget.clone(),
+            rule: self.rule,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_silence(silence: Duration) -> Self {
-        build_media_client(silence)
+        build_media_client(silence, MEDIA_RULE)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rule(silence: Duration, rule: fn(&url::Url) -> bool) -> Self {
+        build_media_client(silence, rule)
     }
 }
 
@@ -118,6 +156,7 @@ pub struct MediaRequest {
     inner: reqwest::RequestBuilder,
     silence: Duration,
     budget: ByteBudget,
+    rule: fn(&url::Url) -> bool,
 }
 
 impl MediaRequest {
@@ -132,14 +171,25 @@ impl MediaRequest {
     }
 
     /// Times out on a server that accepts the connection and never answers, redirects included.
-    /// A media URL, from TIDAL's answer or a plugin, is never sent when it names a sign-in host.
+    /// A media URL, from TIDAL's answer, a plugin or a peer, is sent only to a host the client's
+    /// rule admits.
     pub async fn send(self) -> Result<MediaResponse, AudioFetchError> {
         let request = self.inner.build().map_err(AudioFetchError::transport)?;
         if let Some(refusal) = HostVerdict::of(request.url()).refusal() {
             return Err(AudioFetchError::Refused(refusal));
         }
+        if !(self.rule)(request.url()) {
+            // Ungated, the host alone: a CDN TIDAL moves to would otherwise fail every track
+            // with nothing to name it.
+            crate::verr!(
+                "[NET] media url refused for host {}",
+                crate::util::refused_host(request.url().as_str())
+            );
+            return Err(AudioFetchError::Refused(EgressRefusal::NotMediaHost));
+        }
         let inner = match tokio::time::timeout(self.silence, self.client.execute(request)).await {
             Ok(Ok(inner)) => inner,
+            Ok(Err(e)) => return Err(AudioFetchError::of_send(e)),
             Err(_) => return Err(AudioFetchError::NoAnswer),
         };
         // Only a success has its body read: a large error page nobody reads is no overrun.
@@ -245,6 +295,20 @@ impl AudioFetchError {
     fn transport(e: reqwest::Error) -> Self {
         Self::Transport(crate::util::network_error_text(e))
     }
+
+    /// A send's failure. A redirect the rule refused is told by the error's chain, never by its
+    /// text, and stays a refusal: retried as transport, it would cost a reconnect loop.
+    fn of_send(e: reqwest::Error) -> Self {
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+        while let Some(cause) = source {
+            if cause.is::<crate::util::Refused>() {
+                return Self::Refused(EgressRefusal::RedirectedToRefused);
+            }
+            source = cause.source();
+        }
+        Self::transport(e)
+    }
+
     /// The same request would fail the same way: a reconnect loop stops here rather than
     /// retrying it as a network blip.
     pub fn is_final(&self) -> bool {
@@ -387,6 +451,13 @@ pub(crate) fn is_service_host(name: Name<'_>) -> bool {
         .any(|host| name.is(host))
 }
 
+/// Hosts TIDAL serves audio from, shared by the plugin downloader and Connect's media admission. A
+/// label-boundary suffix, never a substring: `evil-audio.tidal.com` is a host anyone can register
+/// and it contains the string.
+pub(crate) fn is_media_host(name: Name<'_>) -> bool {
+    name.within("audio.tidal.com")
+}
+
 fn https_on(url: &url::Url, host: fn(Name<'_>) -> bool) -> bool {
     url.scheme() == "https" && matches!(HostShape::of(url), HostShape::Name(name) if host(name))
 }
@@ -399,6 +470,11 @@ pub(crate) fn token_class(url: &url::Url) -> bool {
 /// HTTPS on one of TIDAL's service hosts.
 pub(crate) fn service_class(url: &url::Url) -> bool {
     https_on(url, is_service_host)
+}
+
+/// HTTPS on one of TIDAL's media hosts.
+pub(crate) fn media_class(url: &url::Url) -> bool {
+    https_on(url, is_media_host)
 }
 
 /// The client every plugin request goes through: the plugin class at every hop, one shared jar.
@@ -463,11 +539,11 @@ pub(crate) static HTTP_CLIENT_SOURCE: LazyLock<reqwest::Client> =
 /// Separate from the other clients; playback gets its own TCP connection,
 /// avoiding HTTP/2 bandwidth contention with preload downloads.
 pub static HTTP_CLIENT_PLAYBACK: LazyLock<MediaClient> =
-    LazyLock::new(|| build_media_client(MEDIA_SILENCE));
+    LazyLock::new(|| build_media_client(MEDIA_SILENCE, MEDIA_RULE));
 
 /// Preload's own pool, so a listener's stream never queues behind staged traffic.
 pub static HTTP_CLIENT_PRELOAD: LazyLock<MediaClient> =
-    LazyLock::new(|| build_media_client(MEDIA_SILENCE));
+    LazyLock::new(|| build_media_client(MEDIA_SILENCE, MEDIA_RULE));
 
 #[cfg(test)]
 #[path = "../../tests/unit/state/net.rs"]

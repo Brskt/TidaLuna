@@ -155,6 +155,7 @@ pub(crate) enum EgressRefusal {
     ForgedHostHeader,
     /// A redirect hop left the hosts the request may reach.
     RedirectedToRefused,
+    NotMediaHost,
 }
 
 impl std::fmt::Display for EgressRefusal {
@@ -166,6 +167,7 @@ impl std::fmt::Display for EgressRefusal {
             Self::NotHttp => "the url is not http(s)",
             Self::ForgedHostHeader => "a Host header is not the plugin's to set",
             Self::RedirectedToRefused => "a redirect reached a host plugins may not reach",
+            Self::NotMediaHost => "the destination is not a TIDAL media host",
         })
     }
 }

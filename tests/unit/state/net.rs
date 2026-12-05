@@ -171,6 +171,64 @@ async fn a_media_url_on_a_sign_in_or_malformed_tidal_host_is_never_sent() {
     }
 }
 
+// A plugin or a peer names a media url, and the media clients reach TIDAL's media hosts alone:
+// https, a label-boundary suffix, never a sign-in host inside them.
+#[test]
+fn a_media_url_is_reachable_on_tidals_media_hosts_alone() {
+    for (url, reachable) in [
+        ("https://lgf.audio.tidal.com/track.flac", true),
+        ("https://auth.audio.tidal.com/track.flac", false),
+        ("https://127.0.0.1/track.flac", false),
+    ] {
+        let parsed = url::Url::parse(url).expect("a valid url");
+        assert_eq!(media_reachable(&parsed), reachable, "{url}");
+    }
+}
+
+// A first url off the media hosts is refused before any connection.
+#[tokio::test]
+async fn a_media_url_off_the_media_hosts_is_refused_before_any_connection() {
+    let (base, seen) = scripted_server(|_| {
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+    })
+    .await;
+    let outcome = MediaClient::with_rule(SILENCE, media_reachable)
+        .get(format!("{base}/track.flac"), &load_budget())
+        .send()
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(AudioFetchError::Refused(EgressRefusal::NotMediaHost))
+        ),
+        "{:?}",
+        outcome.err()
+    );
+    assert!(seen.lock().unwrap().is_empty(), "a refused url was sent");
+}
+
+// An open redirect on an admitted host must not carry a media request to any other server. The
+// hop is refused before it is sent, and it stays a refusal: a reconnect loop retries transport
+// failures and stops on a refusal.
+#[tokio::test]
+async fn a_media_redirect_off_the_media_hosts_is_refused() {
+    let (base, seen) =
+        scripted_server(|_| redirect_to("302 Found", "https://evil.example/track.flac")).await;
+    let outcome = MediaClient::with_silence(SILENCE)
+        .get(format!("{base}/track.flac"), &load_budget())
+        .send()
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(AudioFetchError::Refused(EgressRefusal::RedirectedToRefused))
+        ),
+        "{:?}",
+        outcome.err()
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
 // A body with no declared length, from a host a plugin or a peer named, reaches the read loop
 // with nothing to refuse at the send. It ends at the load's budget, and not a byte past it is
 // handed over.

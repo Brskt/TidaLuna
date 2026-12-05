@@ -10,7 +10,7 @@ fn lookalike_hosts_are_refused() {
         "https://audio.tidal.com.evil.com/track.flac",
         "https://evil.com/track.flac",
     ] {
-        assert!(!allowed_url(url, is_tidal_media_host), "{url}");
+        assert!(!allowed_url(url, is_media_host), "{url}");
     }
 }
 
@@ -41,7 +41,7 @@ fn only_an_https_url_whose_parsed_host_is_allowed_passes() {
         ("not a url", false),
         ("", false),
     ] {
-        assert_eq!(allowed_url(url, is_tidal_media_host), expected, "{url:?}");
+        assert_eq!(allowed_url(url, is_media_host), expected, "{url:?}");
     }
 }
 

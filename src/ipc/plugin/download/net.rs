@@ -1,4 +1,5 @@
 use crate::audio::flac_tags::Picture;
+use crate::state::is_media_host;
 use crate::ui::hosts::{HostShape, Name};
 use crate::util::Refused;
 use futures_util::StreamExt;
@@ -17,12 +18,6 @@ const TRACK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// otherwise hold the single download permit for months.
 const WHOLE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const COVER_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Hosts TIDAL serves audio from. A label-boundary suffix, never a substring: `evil-audio.tidal.com`
-/// is a host anyone can register and it contains the string.
-fn is_tidal_media_host(name: Name<'_>) -> bool {
-    name.within("audio.tidal.com")
-}
 
 /// Cover art comes from its own host and does not belong on the media list.
 fn is_tidal_artwork_host(name: Name<'_>) -> bool {
@@ -46,7 +41,7 @@ fn allowed_url(url: &str, allow: fn(Name<'_>) -> bool) -> bool {
 /// open redirect on an allowed host, and the shared client follows redirects with no policy at all.
 /// Media and artwork share one client; either host is acceptable mid-chain.
 fn redirect_allowed(url: &url::Url) -> bool {
-    allowed_parsed(url, is_tidal_media_host) || allowed_parsed(url, is_tidal_artwork_host)
+    allowed_parsed(url, is_media_host) || allowed_parsed(url, is_tidal_artwork_host)
 }
 
 /// Downloads use their own client, its redirect policy narrower than the plugin class.
@@ -74,7 +69,7 @@ pub(super) async fn fetch_track(urls: &[String]) -> anyhow::Result<Vec<u8>> {
     let deadline = tokio::time::Instant::now() + WHOLE_DOWNLOAD_TIMEOUT;
     let mut out = Vec::new();
     for url in urls {
-        if !allowed_url(url, is_tidal_media_host) {
+        if !allowed_url(url, is_media_host) {
             // Gated, like the ingress refusal in `super::mod`: the caller learns of it from its own
             // 403 (the log is not the only channel), and an ungated write would let a refused-call
             // loop drive the disk from the renderer.
