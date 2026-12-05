@@ -41,7 +41,7 @@ fn parses_recover_object_and_positional_shapes() {
         ),
     ] {
         assert_eq!(
-            parse_player_ipc("player.recover", &args, None).unwrap(),
+            parse_player_ipc("player.recover", &args).unwrap(),
             expected,
             "{args:?}"
         );
@@ -61,7 +61,7 @@ fn a_preload_carries_the_track_it_is_for() {
     ] {
         let args: Vec<_> = head.iter().cloned().chain(id).collect();
         assert_eq!(
-            parse_player_ipc("player.preload", &args, None).unwrap(),
+            parse_player_ipc("player.preload", &args).unwrap(),
             PlayerIpc::Preload {
                 source: source("https://a", "flac", "k"),
                 product_id: expected.map(ToString::to_string),
@@ -96,12 +96,12 @@ fn a_track_carries_its_loudness_factors_on_the_command_that_names_it() {
     ]
     .concat();
     assert_eq!(
-        gains(parse_player_ipc("player.load", &load, None).unwrap()),
+        gains(parse_player_ipc("player.load", &load).unwrap()),
         TrackGains::new(0.5, 0.25)
     );
     let preload = [&head[..], &[json!("1"), json!(0.5), json!(0.25)]].concat();
     assert_eq!(
-        gains(parse_player_ipc("player.preload", &preload, None).unwrap()),
+        gains(parse_player_ipc("player.preload", &preload).unwrap()),
         TrackGains::new(0.5, 0.25)
     );
     let dash = [
@@ -113,11 +113,11 @@ fn a_track_carries_its_loudness_factors_on_the_command_that_names_it() {
         json!(0.25),
     ];
     assert_eq!(
-        gains(parse_player_ipc("player.load_dash", &dash, None).unwrap()),
+        gains(parse_player_ipc("player.load_dash", &dash).unwrap()),
         TrackGains::new(0.5, 0.25)
     );
     assert_eq!(
-        gains(parse_player_ipc("player.load", &head, None).unwrap()),
+        gains(parse_player_ipc("player.load", &head).unwrap()),
         TrackGains::UNITY
     );
 }
@@ -125,12 +125,7 @@ fn a_track_carries_its_loudness_factors_on_the_command_that_names_it() {
 #[test]
 fn parses_devices_set_shape() {
     assert_eq!(
-        parse_player_ipc(
-            "player.devices.set",
-            &[json!("id-1"), json!("exclusive")],
-            None
-        )
-        .unwrap(),
+        parse_player_ipc("player.devices.set", &[json!("id-1"), json!("exclusive")]).unwrap(),
         PlayerIpc::DevicesSet {
             id: "id-1".to_string(),
             mode: OutputMode::Exclusive,
@@ -174,7 +169,7 @@ fn a_dash_load_carries_its_track_and_is_refused_without_a_segment_or_an_init_url
         ),
     ] {
         assert_eq!(
-            parse_player_ipc("player.load_dash", &args, None),
+            parse_player_ipc("player.load_dash", &args),
             expected,
             "{args:?}"
         );
@@ -216,7 +211,6 @@ fn a_track_id_reads_as_the_same_track_whatever_its_spelling() {
                 json!(false),
                 id.clone(),
             ],
-            None,
         )
         .unwrap();
         let product_id = match parsed {
@@ -250,7 +244,6 @@ fn a_delegate_load_carries_its_number_and_names_the_listeners_act_it_answers() {
                 json!(9),
                 wire.clone(),
             ],
-            None,
         )
         .unwrap();
         let (load_id, act) = match parsed {
@@ -331,7 +324,7 @@ fn passthroughs() -> Vec<PlayerIpc> {
             volume: 40.0,
             seen: Some(1),
         },
-        PlayerIpc::DevicesGet { request_id: None },
+        PlayerIpc::DevicesGet,
         PlayerIpc::DevicesSet {
             id: "auto".to_string(),
             mode: OutputMode::Shared,

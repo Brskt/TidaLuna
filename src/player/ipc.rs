@@ -63,9 +63,7 @@ pub(crate) enum PlayerIpc {
         /// from a sender that keeps no count (a plugin).
         seen: Option<u64>,
     },
-    DevicesGet {
-        request_id: Option<String>,
-    },
+    DevicesGet,
     DevicesSet {
         id: String,
         mode: OutputMode,
@@ -172,7 +170,7 @@ impl PlayerIpc {
             | PlayerIpc::Preload { .. }
             | PlayerIpc::PreloadCancel
             | PlayerIpc::Normalization { .. }
-            | PlayerIpc::DevicesGet { .. }
+            | PlayerIpc::DevicesGet
             | PlayerIpc::DevicesSet { .. } => CastGate::Pass,
         }
     }
@@ -273,7 +271,6 @@ fn parse_player_recover_args(args: &[Value]) -> Option<(StreamSource, Option<f64
 pub(crate) fn parse_player_ipc(
     channel: &str,
     args: &[Value],
-    request_id: Option<&str>,
 ) -> Result<PlayerIpc, PlayerIpcParseError> {
     match channel {
         "player.load" => match (
@@ -384,9 +381,7 @@ pub(crate) fn parse_player_ipc(
                 seen: args.get(1).and_then(|v| v.as_u64()),
             })
             .ok_or(PlayerIpcParseError::InvalidArgs("player.volume")),
-        "player.devices.get" => Ok(PlayerIpc::DevicesGet {
-            request_id: request_id.map(ToOwned::to_owned),
-        }),
+        "player.devices.get" => Ok(PlayerIpc::DevicesGet),
         "player.devices.set" => args
             .first()
             .and_then(|v| v.as_str())

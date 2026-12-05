@@ -767,7 +767,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.handle_pause();
         }
         (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::Disconnected));
-        self.handle_get_audio_devices(None);
+        self.handle_get_audio_devices();
         self.cpal_stream = None;
         // After the drop, which joins cpal's thread: a late fault would report twice.
         self.cpal_stream_error = None;
@@ -968,9 +968,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
-    pub(super) fn handle_get_audio_devices(&self, req_id: Option<String>) {
+    pub(super) fn handle_get_audio_devices(&self) {
         let devices = super::output::enumerate_audio_devices();
-        (self.callback)(PlayerEvent::AudioDevices(devices, req_id));
+        (self.callback)(PlayerEvent::AudioDevices(devices));
     }
 }
 

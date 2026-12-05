@@ -119,7 +119,7 @@ fn handle_player_ipc(msg: &IpcMessage) {
         // Read under the `AppState` lock, which the receiver also holds for every load and stop
         // it issues: no cast can begin between this read and the command it lets through.
         let owner = crate::player::current_load().1;
-        match parse_player_ipc(&msg.channel, &msg.args, msg.id.as_deref())
+        match parse_player_ipc(&msg.channel, &msg.args)
             .map(|player_ipc| (player_ipc.cast_gate(owner), player_ipc))
         {
             Ok((CastGate::Route(load), _)) => route_to_cast(state, &msg.channel, load),
@@ -264,8 +264,8 @@ fn handle_player_ipc(msg: &IpcMessage) {
                     report_undelivered("volume", state.player.set_volume(volume, seen));
                     PlayerIpcEffects::default()
                 }
-                PlayerIpc::DevicesGet { request_id } => {
-                    report_undelivered("devices.get", state.player.get_audio_devices(request_id));
+                PlayerIpc::DevicesGet => {
+                    report_undelivered("devices.get", state.player.get_audio_devices());
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::DevicesSet { id, mode } => {

@@ -313,8 +313,8 @@ impl Player {
         self.send_cmd(PlayerCommand::SetCrossfadeSecs(secs))
     }
 
-    pub fn get_audio_devices(&self, req_id: Option<String>) -> anyhow::Result<()> {
-        self.send_cmd(PlayerCommand::GetAudioDevices(req_id))
+    pub fn get_audio_devices(&self) -> anyhow::Result<()> {
+        self.send_cmd(PlayerCommand::GetAudioDevices)
     }
 
     pub fn set_audio_device(&self, device_id: String, mode: OutputMode) -> anyhow::Result<()> {

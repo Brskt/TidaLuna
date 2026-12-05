@@ -5,7 +5,6 @@ declare global {
         nativeInterface: any;
         NativePlayerComponent: any;
         __TIDAL_CALLBACKS__: any;
-        __TIDAL_IPC_RESPONSE__: any;
         __TIDALUNAR_PLATFORM__: string;
         __TIDALUNAR_HOST_VERSION__?: string;
         __TIDALUNAR_WINDOW_STATE__?: { isMaximized: boolean; isFullscreen: boolean };

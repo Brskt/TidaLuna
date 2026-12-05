@@ -1,4 +1,4 @@
-use crate::app_state::{AppState, exec_js_on_frame, js_ipc_response, with_state};
+use crate::app_state::{AppState, exec_js_on_frame, with_state};
 use crate::bridge::PlayerBridgeEvent;
 use crate::player::{DeviceErrorKind, PlaybackState, PlayerEvent};
 use cef::*;
@@ -258,18 +258,10 @@ pub(crate) fn handle_player_event(event: PlayerEvent, owner: crate::player::Load
                     .pending_player_events
                     .push(PlayerBridgeEvent::duration(duration, seq, product));
             }
-            PlayerEvent::AudioDevices(devices, req_id) => {
-                if let Ok(json_devices) = serde_json::to_string(&devices) {
-                    if let Some(id) = req_id {
-                        state
-                            .pending_misc_js
-                            .push(js_ipc_response(&id, &json_devices));
-                    } else {
-                        state
-                            .pending_player_events
-                            .push(PlayerBridgeEvent::devices(serde_json::json!(devices)));
-                    }
-                }
+            PlayerEvent::AudioDevices(devices) => {
+                state
+                    .pending_player_events
+                    .push(PlayerBridgeEvent::devices(serde_json::json!(devices)));
             }
             PlayerEvent::MediaFormat {
                 codec,
@@ -289,20 +281,6 @@ pub(crate) fn handle_player_event(event: PlayerEvent, owner: crate::player::Load
                         channels,
                         bytes,
                     ));
-                {
-                    let format_json = serde_json::json!({
-                        "codec": codec,
-                        "sampleRate": sample_rate,
-                        "outputSampleRate": output_sample_rate,
-                        "bitDepth": bit_depth,
-                        "channels": channels,
-                        "bytes": bytes,
-                    });
-                    state.pending_misc_js.push(format!(
-                        "(function(){{var f={};globalThis.__LUNAR_MEDIA_FORMAT__=f;var r=globalThis.__LUNAR_MEDIA_FORMAT_RESOLVERS__||[];globalThis.__LUNAR_MEDIA_FORMAT_RESOLVERS__=[];for(var i=0;i<r.length;i++)r[i](f)}})()",
-                        format_json
-                    ));
-                }
             }
             PlayerEvent::Version(v) => {
                 state

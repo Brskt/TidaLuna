@@ -894,15 +894,6 @@ pub(crate) fn js_string_literal(s: &str) -> String {
     escape_js_line_terminators(serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()))
 }
 
-/// Build a `__TIDAL_IPC_RESPONSE__(id, null, result)` reply with the
-/// renderer-controlled `id` JSON-encoded; it can't break out and inject.
-/// `result_json` is already-serialized JSON in value position.
-pub(crate) fn js_ipc_response(id: &str, result_json: &str) -> String {
-    format!(
-        "window.__TIDAL_IPC_RESPONSE__({}, null, {})",
-        js_string_literal(id),
-        result_json
-    )
 }
 
 pub(crate) fn emit_ipc_event(channel: &str) {

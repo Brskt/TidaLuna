@@ -168,7 +168,7 @@ fn events_of_a_track() -> Vec<PlayerEvent> {
         PlayerEvent::TimeUpdate(12.0, 1),
         PlayerEvent::Duration(180.0, 1, Some("120002099".to_string())),
         PlayerEvent::CrossfadePromoted(1, Some("120002099".to_string())),
-        PlayerEvent::AudioDevices(Vec::new(), None),
+        PlayerEvent::AudioDevices(Vec::new()),
         PlayerEvent::DeviceError(DeviceErrorKind::Unknown),
         PlayerEvent::MediaFormat {
             codec: "flac",

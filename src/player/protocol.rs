@@ -177,7 +177,7 @@ pub enum PlayerEvent {
     /// infers WHAT from its own bookkeeping, leaving the length measured in the same breath
     /// nothing to be judged against. `None` when the load carried no id.
     CrossfadePromoted(u32, Option<String>),
-    AudioDevices(Vec<AudioDevice>, Option<String>),
+    AudioDevices(Vec<AudioDevice>),
     DeviceError(DeviceErrorKind),
     MediaFormat {
         codec: &'static str,
@@ -274,7 +274,7 @@ pub(super) enum PlayerCommand {
     Orphan,
     Seek(f64),
     SetVolume(Volume),
-    GetAudioDevices(Option<String>),
+    GetAudioDevices,
     /// The OS added, removed or activated an output: the page gets the fresh list unasked.
     DevicesChanged,
     /// The output default moved: a lost default's reopen retries and the volume sync follows the

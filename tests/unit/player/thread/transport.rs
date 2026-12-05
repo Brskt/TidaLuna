@@ -50,7 +50,7 @@ fn a_lost_device_pauses_reports_once_and_lists_the_devices_again() {
             .position(|e| matches!(e, PlayerEvent::DeviceError(_)));
         let listed = events
             .iter()
-            .position(|e| matches!(e, PlayerEvent::AudioDevices(_, None)));
+            .position(|e| matches!(e, PlayerEvent::AudioDevices(_)));
         assert!(
             listed > disconnected,
             "default {is_default}: the page was not handed the list without the device"

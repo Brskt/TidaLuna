@@ -744,9 +744,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             PlayerCommand::Orphan => self.handle_orphan(),
             PlayerCommand::Seek(time) => self.handle_seek(time),
             PlayerCommand::SetVolume(vol) => self.handle_set_volume(vol),
-            PlayerCommand::GetAudioDevices(req_id) => self.handle_get_audio_devices(req_id),
+            PlayerCommand::GetAudioDevices => self.handle_get_audio_devices(),
             PlayerCommand::DevicesChanged => {
-                self.handle_get_audio_devices(None);
+                self.handle_get_audio_devices();
                 self.reopen_lost_default_output();
             }
             #[cfg(target_os = "windows")]
