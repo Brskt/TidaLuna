@@ -16,7 +16,7 @@ fn install() -> tempfile::TempDir {
 }
 
 fn guard(root: &Path) -> Protected {
-    Protected::new(root, &root.join("native"))
+    Protected::new(&[root], &root.join("native"))
 }
 
 /// Windows looks for a DLL in the exe's folder before any other; whatever lands there runs with
@@ -62,18 +62,20 @@ fn the_users_folders_are_not_covered() {
     }
 }
 
-/// Windows lays the data dir beside the install folder, which therefore stays whole.
+/// Windows lays the data dir beside the install folder; both are covered, but for the native
+/// plugins' data dirs. A directory planted at a database journal's name would stop the next start.
 #[test]
-fn data_dirs_outside_leave_the_whole_folder_covered() {
+fn the_data_dir_beside_the_install_is_covered_but_for_the_native_data_dirs() {
     let parent = tempfile::tempdir().expect("tempdir");
     let root = parent.path().join("install");
-    let data = parent.path().join("data/native");
+    let data = parent.path().join("data");
     std::fs::create_dir_all(&root).expect("install");
-    std::fs::create_dir_all(data.join("plugin")).expect("data dir");
-    let guard = Protected::new(&root, &data);
+    std::fs::create_dir_all(data.join("native/plugin")).expect("data dir");
+    let guard = Protected::new(&[&root, &data], &data.join("native"));
     assert!(guard.covers(&root.join("x.dll")));
-    assert!(!guard.covers(&data.join("plugin/x")));
-    assert!(!guard.covers(&parent.path().join("data/x")));
+    assert!(guard.covers(&data.join("settings.db-journal/a.flac")));
+    assert!(!guard.covers(&data.join("native/plugin/x")));
+    assert!(!guard.covers(&parent.path().join("x")));
 }
 
 #[cfg(unix)]
@@ -131,7 +133,7 @@ fn without_file_ids_the_canonical_path_still_covers() {
         path: Some(path.canonicalize().expect("canonical")),
     };
     let guard = Protected {
-        root: by_path(root.path().to_path_buf()),
+        roots: vec![by_path(root.path().to_path_buf())],
         except: by_path(root.path().join("native")),
     };
     assert!(guard.covers(&root.path().join("frontend/x")));

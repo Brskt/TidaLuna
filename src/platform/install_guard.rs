@@ -4,8 +4,9 @@
 //! `.update-journal.json` drives boot renames. The whole install folder is refused, not a list
 //! (Windows loads exe-folder DLLs first), judged by file identity, not path spelling.
 //!
-//! Only the folder holding the native plugins' data dirs is left out: on Linux the deb unpacks the
-//! app into the data dir, and native plugins write their own dataDir there.
+//! So is the data dir: a directory planted at the name of a database's journal keeps the app from
+//! starting. Only the folder holding the native plugins' data dirs is left out: native plugins
+//! write their own dataDir there.
 
 use std::path::{Component, Path};
 use std::sync::OnceLock;
@@ -67,9 +68,9 @@ impl FileId {
     }
 }
 
-/// One install folder, less the folder that holds the native plugins' data dirs.
+/// The app's own folders, less the folder that holds the native plugins' data dirs.
 pub(crate) struct Protected {
-    root: Place,
+    roots: Vec<Place>,
     except: Place,
 }
 
@@ -97,23 +98,29 @@ impl Place {
 
 impl Protected {
     /// `except` may not exist yet: the first native plugin to register creates it.
-    pub(crate) fn new(install_root: &Path, except: &Path) -> Protected {
-        let root = Place::new(install_root);
-        if root.id.is_none() {
-            crate::verr!(
-                "[GUARD]  No file id for {}; protecting it by its canonical path only",
-                install_root.display()
-            );
-        }
+    pub(crate) fn new(roots: &[&Path], except: &Path) -> Protected {
+        let roots = roots
+            .iter()
+            .map(|root| {
+                let place = Place::new(root);
+                if place.id.is_none() {
+                    crate::verr!(
+                        "[GUARD]  No file id for {}; protecting it by its canonical path only",
+                        root.display()
+                    );
+                }
+                place
+            })
+            .collect();
         Protected {
-            root,
+            roots,
             except: Place::new(except),
         }
     }
 
-    /// Whether writing `path` would touch the install folder. Fails closed on a path it cannot
-    /// judge: one with `..` (resolved after symlinks on POSIX, lexically on Windows), or one with no
-    /// existing ancestor.
+    /// Whether writing `path` would touch one of the app's own folders. Fails closed on a path it
+    /// cannot judge: one with `..` (resolved after symlinks on POSIX, lexically on Windows), or
+    /// one with no existing ancestor.
     pub(crate) fn covers(&self, path: &Path) -> bool {
         if path
             .components()
@@ -124,14 +131,15 @@ impl Protected {
         let Some(resolved) = resolved(path) else {
             return true;
         };
-        // The nearer of the two decides, since the data dirs sit inside the install folder on Linux.
+        // The nearest ancestor that is `except` or a root decides, `except` first: the native data
+        // dirs sit inside a protected folder.
         resolved
             .ancestors()
             .find_map(|ancestor| {
                 let id = FileId::of(ancestor).ok();
                 if self.except.is(ancestor, id) {
                     Some(false)
-                } else if self.root.is(ancestor, id) {
+                } else if self.roots.iter().any(|root| root.is(ancestor, id)) {
                     Some(true)
                 } else {
                     None
@@ -216,10 +224,10 @@ fn app_bundle(exe: &Path) -> Option<&Path> {
 
 static PROTECTED: OnceLock<Protected> = OnceLock::new();
 
-/// After the update recovery, which may roll the protected folder's own files back.
+/// After the update recovery, which may roll the protected folders' own files back.
 pub(crate) fn install(protected: Protected, _: &crate::updater::Recovered) {
     if PROTECTED.set(protected).is_err() {
-        crate::verr!("[GUARD]  The protected folder was set twice; keeping the first one");
+        crate::verr!("[GUARD]  The protected folders were set twice; keeping the first ones");
     }
 }
 

@@ -329,8 +329,10 @@ fn guarded_install() -> (
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("install");
     std::fs::create_dir_all(root.join("frontend")).unwrap();
-    let guard =
-        crate::platform::install_guard::Protected::new(&root, &parent.path().join("data/native"));
+    let guard = crate::platform::install_guard::Protected::new(
+        &[&root],
+        &parent.path().join("data/native"),
+    );
     (parent, root, guard)
 }
 

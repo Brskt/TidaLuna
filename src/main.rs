@@ -153,27 +153,29 @@ fn register_app_user_model_id() {
     }
 }
 
-/// Guards the install folder against plugin writes, except the native plugins' data dirs.
-fn install_protected_root(root: &std::path::Path, recovered: &updater::Recovered) {
+/// Guards the app's own folders against plugin writes, except the native plugins' data dirs: the
+/// install folder when it is known, and the data dir always.
+fn install_protected(install_root: Option<&std::path::Path>, recovered: &updater::Recovered) {
+    let data = state::cache_data_dir();
+    let roots: Vec<&std::path::Path> = install_root.into_iter().chain([data.as_path()]).collect();
     platform::install_guard::install(
-        platform::install_guard::Protected::new(root, &ipc::plugin::native_data_dirs()),
+        platform::install_guard::Protected::new(&roots, &ipc::plugin::native_data_dirs()),
         recovered,
     );
 }
 
 /// The whole `.app`, or the exe's folder for a build run from outside one.
 #[cfg(target_os = "macos")]
-fn install_protected_bundle(recovered: &updater::Recovered) {
-    let Some(root) = std::env::current_exe()
+fn protected_bundle() -> Option<std::path::PathBuf> {
+    let root = std::env::current_exe()
         .ok()
-        .and_then(|exe| platform::install_guard::bundle_root(&exe))
-    else {
+        .and_then(|exe| platform::install_guard::bundle_root(&exe));
+    if root.is_none() {
         crate::verr!(
             "[GUARD]  Cannot locate the .app bundle; plugin writes into it are not refused"
         );
-        return;
-    };
-    install_protected_root(&root, recovered);
+    }
+    root
 }
 
 fn main() {
@@ -360,11 +362,9 @@ fn main() {
         .unwrap_or_else(|e| refuse_to_start(&e.refusal(&front_dir)));
     frontend::load::install(front);
     #[cfg(not(target_os = "macos"))]
-    if let Some(dir) = exe_dir.as_deref() {
-        install_protected_root(dir, &recovered);
-    }
+    install_protected(exe_dir.as_deref(), &recovered);
     #[cfg(target_os = "macos")]
-    install_protected_bundle(&recovered);
+    install_protected(protected_bundle().as_deref(), &recovered);
 
     // Validated and held; the startup navigation drains it in place of the home page.
     if let Some(raw) = &launch_url {

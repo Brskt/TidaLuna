@@ -251,7 +251,7 @@ fn guarded_install() -> (
     std::fs::create_dir_all(root.join("frontend")).unwrap();
     std::fs::write(root.join("frontend/native-host.cjs"), b"host").unwrap();
     let guard = Box::leak(Box::new(crate::platform::install_guard::Protected::new(
-        &root,
+        &[&root],
         &parent.path().join("data/native"),
     )));
     (parent, root, guard)

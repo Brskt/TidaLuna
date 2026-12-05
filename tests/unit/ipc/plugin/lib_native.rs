@@ -59,7 +59,7 @@ fn a_save_answer_is_judged_under_its_sanitised_name() {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("install");
     std::fs::create_dir(&root).unwrap();
-    let guard = Protected::new(&root, &parent.path().join("data/native"));
+    let guard = Protected::new(&[&root], &parent.path().join("data/native"));
 
     assert_eq!(
         vet_save_answer(Some(&guard), &parent.path().join("install.")),
@@ -80,7 +80,7 @@ fn a_protected_folder_answer_is_still_refused() {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("install");
     std::fs::create_dir(&root).unwrap();
-    let guard = Protected::new(&root, &parent.path().join("data/native"));
+    let guard = Protected::new(&[&root], &parent.path().join("data/native"));
 
     assert_eq!(
         vet_folder_answer(Some(&guard), &root),
