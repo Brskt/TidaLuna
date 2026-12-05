@@ -157,6 +157,13 @@ fn row_names(conn: &Connection, limit: i64) -> rusqlite::Result<std::collections
     rows.map(|id| id.map(|id| track_hash(&id))).collect()
 }
 
+/// The cache for a step of work already under way (a step of a pass, a `Drop`): a poisoned lock is
+/// taken as it is, since stopping there would leave ids doomed or pending. An entry point that can
+/// give up calls `lock()` and gives up on a poisoned lock instead.
+fn locked(cache: &std::sync::Mutex<AudioCache>) -> std::sync::MutexGuard<'_, AudioCache> {
+    cache.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct AudioCache {
     /// `None`: disabled mode (no openable index location), or closed (see `closed`); lookups miss
     /// and stores are dropped.
@@ -297,14 +304,8 @@ impl std::fmt::Display for CacheError {
     }
 }
 
-impl std::error::Error for CacheError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Disk(e) => Some(e),
-            Self::Index(e) => Some(e),
-        }
-    }
-}
+/// No `source()`: `Display` already carries the cause, and `{:#}` would print it twice.
+impl std::error::Error for CacheError {}
 
 impl From<rusqlite::Error> for CacheError {
     fn from(e: rusqlite::Error) -> Self {
@@ -408,22 +409,7 @@ impl AudioCache {
     /// Check if a track exists in the index and return its file path; never while the cache is
     /// turned off. It reads the index only (no disk), which suits a short lock.
     pub fn lookup_path(&self, track_id: &str) -> Option<PathBuf> {
-        if !self.enabled {
-            return None;
-        }
-        let conn = self.conn.as_ref()?;
-        let exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM audio_cache WHERE track_id = ?1",
-                params![track_id],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
-        if exists {
-            Some(self.file_path(track_id))
-        } else {
-            None
-        }
+        self.lookup_seen(track_id).map(|seen| seen.path)
     }
 
     /// [`lookup_path`](Self::lookup_path) for a caller that may act on what it finds: the entry's
@@ -534,7 +520,12 @@ impl AudioCache {
     ///
     /// [`Reservation::move_in`]: store::Reservation::move_in
     pub fn staging_dir(&self) -> Option<PathBuf> {
-        (self.conn.is_some() && self.enabled).then(|| self.audio_dir.clone())
+        self.is_on().then(|| self.audio_dir.clone())
+    }
+
+    /// Whether the cache serves and stores: an index is open and the switch is on.
+    fn is_on(&self) -> bool {
+        self.conn.is_some() && self.enabled
     }
 }
 

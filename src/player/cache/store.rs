@@ -3,9 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::evict::{Owed, locked};
+use super::evict::Owed;
 use super::{
-    AudioCache, DropOutcome, EVICTION_FACTOR, Generation, StoreOutcome, next_access_stamp,
+    AudioCache, CacheError, DropOutcome, Generation, StoreOutcome, locked, next_access_stamp,
     now_epoch,
 };
 
@@ -17,22 +17,36 @@ pub struct Reservation {
     pub(super) path: PathBuf,
 }
 
-/// A reservation that gives its id back if dropped still held (a panic, a lock failed at the
-/// commit). `commit_row` takes it out and removes the id under the lock: the id leaves `pending`
-/// once, and a later reservation of it (refused while this one stands) is never the one removed.
+/// A guard over a reservation, giving its id back if dropped armed (a panic, a lock failed at the
+/// commit). `release` disarms it under the lock right before `commit_row` takes the id out: the id
+/// leaves `pending` once, and a later reservation of it is never the one removed.
 struct Held<'a> {
     cache: &'a Mutex<AudioCache>,
-    reservation: Option<Reservation>,
+    reservation: &'a Reservation,
+    armed: bool,
+}
+
+impl<'a> Held<'a> {
+    fn new(cache: &'a Mutex<AudioCache>, reservation: &'a Reservation) -> Self {
+        Self {
+            cache,
+            reservation,
+            armed: true,
+        }
+    }
+
+    /// Called under the lock, right before `commit_row` removes the id itself.
+    fn release(mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        if let Some(reservation) = self.reservation.take() {
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+        if self.armed {
+            locked(self.cache)
                 .pending
-                .remove(&reservation.track_id);
+                .remove(&self.reservation.track_id);
         }
     }
 }
@@ -129,7 +143,7 @@ impl AudioCache {
         let Reservation { track_id, path } = reservation;
         self.pending.remove(&track_id);
         moved?;
-        if self.conn.is_none() || !self.enabled {
+        if !self.is_on() {
             // No row, and no other writer of this path while it was reserved: the file is the
             // download's own, never a live entry's.
             let _ = fs::remove_file(&path);
@@ -167,20 +181,12 @@ impl AudioCache {
             Err(refused) => return Ok(refused),
         };
         // From here every way out, a panic included, gives the id back unless `commit_row` took it.
-        let mut held = Held {
-            cache,
-            reservation: Some(reservation),
-        };
-        let moved = held.reservation.as_ref().map_or_else(
-            || Err(anyhow::anyhow!("reservation already released")),
-            |reservation| reservation.move_in(staged),
-        );
+        let held = Held::new(cache, &reservation);
+        let moved = reservation.move_in(staged);
         let (outcome, owed) = {
             let mut locked = lock()?;
-            match held.reservation.take() {
-                Some(reservation) => locked.commit_row(reservation, format, file_size, moved)?,
-                None => return Err(anyhow::anyhow!("reservation already released")),
-            }
+            held.release();
+            locked.commit_row(reservation, format, file_size, moved)?
         };
         // The pass the row owes unlinks with the lock free: lookups and stores go on meanwhile.
         if let Some(owed) = owed {
@@ -265,10 +271,10 @@ impl AudioCache {
         outcome
     }
 
-    /// How far an overflow eviction drains, never a per-entry size limit. Eviction starts
-    /// only once `current_size` passes `max_bytes`; this is just the hysteresis floor.
-    pub(super) fn eviction_target(&self) -> u64 {
-        (self.max_bytes as f64 * EVICTION_FACTOR) as u64
+    fn take_generation(&mut self) -> i64 {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        generation
     }
 
     /// Record an already-written track in the index: index insert only, no large I/O. The

@@ -4,8 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use super::checkpoint::Checkpointer;
-use super::evict::locked;
-use super::{AudioCache, CACHE_FORMAT_VERSION, row_names};
+use super::{AudioCache, CACHE_FORMAT_VERSION, is_entry_name, locked, row_names};
 
 impl AudioCache {
     /// Open (or create) the audio cache in the given data directory. A cache already over
@@ -100,20 +99,13 @@ impl AudioCache {
         )
     }
 
-    pub(super) fn take_generation(&mut self) -> i64 {
-        let generation = self.next_generation;
-        self.next_generation += 1;
-        generation
-    }
-
     /// The eviction `open_with_capacity` owes a cache left over its cap: run once the global cache
     /// exists, unlinking with the lock free between steps.
     pub(crate) fn settle_after_open(cache: &Mutex<AudioCache>) {
         let outcome = Self::drain(cache, None, 0, &|p| fs::remove_file(p));
-        let _ = locked(cache).finish_pass(outcome.map_err(|e| {
-            crate::verr!("[CACHE]  Eviction at open failed: {e}");
-            e
-        }));
+        let _ = locked(cache).finish_pass(
+            outcome.inspect_err(|e| crate::verr!("[CACHE]  Eviction at open failed: {e}")),
+        );
     }
 
     /// Drop every cached file when the on-disk generation isn't the one this

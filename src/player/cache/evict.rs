@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::store::{MovesHeldOff, Wiping};
-use super::{AudioCache, CacheError, EVICTION_BATCH, HELD, OWNED_MAX, row_names, track_hash};
+use super::{
+    AudioCache, CacheError, EVICTION_BATCH, EVICTION_FACTOR, HELD, OWNED_MAX, locked, row_names,
+    track_hash,
+};
 
 /// The eviction pass a store's row owes, to run once the lock is let go.
 pub(super) struct Owed {
@@ -23,12 +26,6 @@ pub(super) struct Doomed {
     access_count: i64,
     generation: i64,
     pub(super) path: PathBuf,
-}
-
-/// One lock section of a pass over the shared cache. The lock is taken per step and is free while
-/// the files are unlinked.
-pub(super) fn locked(cache: &Mutex<AudioCache>) -> std::sync::MutexGuard<'_, AudioCache> {
-    cache.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Where a pass stands in the LRU order, `(last_access, track_id)`: a total order, so that rows
@@ -257,11 +254,7 @@ impl AudioCache {
             if batch.is_empty() {
                 return Ok(());
             }
-            // The same LRU head comes back on every query: stop rather than spin.
-            if Self::unlink_batch(cache, batch, remove).evicted.is_empty() {
-                crate::vprintln!("[CACHE]  Eviction stalled: no candidate could be removed");
-                return Ok(());
-            }
+            Self::unlink_batch(cache, batch, remove);
         }
     }
 
@@ -272,24 +265,7 @@ impl AudioCache {
         batch: Vec<Doomed>,
         remove: &dyn Fn(&Path) -> std::io::Result<()>,
     ) -> Settled {
-        // A panic of the unlink must not leave the ids doomed for good: every file counts as
-        // kept, its row goes back, and the panic carries on.
-        let unlinked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            batch
-                .iter()
-                .map(|doomed| remove(&doomed.path))
-                .collect::<Vec<_>>()
-        }));
-        let (results, panic) = match unlinked {
-            Ok(results) => (results, None),
-            Err(panic) => (
-                batch
-                    .iter()
-                    .map(|_| Err(std::io::ErrorKind::Other.into()))
-                    .collect(),
-                Some(panic),
-            ),
-        };
+        let results = batch.iter().map(|doomed| remove(&doomed.path)).collect();
         let settled = locked(cache).settle_unlinks(batch, results);
         for (id, size) in &settled.evicted {
             crate::vprintln!("[CACHE]  Evicted: {} (freed {} KB)", id, size / 1024);
@@ -297,10 +273,13 @@ impl AudioCache {
         for (id, e) in &settled.kept {
             crate::vprintln!("[CACHE]  Keeping the index row for {id}: {e}");
         }
-        if let Some(panic) = panic {
-            std::panic::resume_unwind(panic);
-        }
         settled
+    }
+
+    /// How far an overflow eviction drains, never a per-entry size limit. Eviction starts
+    /// only once `current_size` passes `max_bytes`; this is just the hysteresis floor.
+    fn eviction_target(&self) -> u64 {
+        (self.max_bytes as f64 * EVICTION_FACTOR) as u64
     }
 
     /// Under the lock, the first step of a batch: choose at most [`EVICTION_BATCH`] LRU rows (for a

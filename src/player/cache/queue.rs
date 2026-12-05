@@ -2,9 +2,8 @@ use std::fs;
 use std::sync::mpsc;
 use std::sync::{LazyLock, Mutex};
 
-use super::evict::locked;
 use super::store::hold_moves_off;
-use super::{AudioCache, CacheError, CacheState, Request};
+use super::{AudioCache, CacheError, CacheState, Request, locked};
 
 type Run = Box<dyn FnOnce(&mut AudioCache) -> Result<(), CacheError> + Send>;
 
