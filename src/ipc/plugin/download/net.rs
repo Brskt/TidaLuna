@@ -5,9 +5,10 @@ use crate::util::Refused;
 use futures_util::StreamExt;
 use std::time::Duration;
 
-/// Bounds the whole accumulated buffer (all `MAX_URLS` segments share it), not one response.
-/// Unbounded plugin-supplied urls would otherwise buffer fully before any check fires.
-const MAX_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
+/// Bounds the bytes a whole download receives (all `MAX_URLS` urls share it), not one response: a
+/// response that never ends would otherwise fill the disk for as long as the deadline lasts. The
+/// player's own load cap: a track the player would refuse to load is no track to download.
+const MAX_DOWNLOAD_BYTES: u64 = crate::audio::download::LOAD_BYTE_BUDGET;
 /// Cover art is an image, not an album.
 const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -60,14 +61,29 @@ fn next_request_timeout(remaining: Duration) -> Option<Duration> {
     (!remaining.is_zero()).then(|| TRACK_TIMEOUT.min(remaining))
 }
 
-/// Stream and stop at the ceiling: `Content-Length` is absent on a chunked response, and a
-/// buffered body is already allocated by the time it could be measured.
-pub(super) async fn fetch_track(urls: &[String]) -> anyhow::Result<Vec<u8>> {
+/// The receiving end of a download went away: its error, not this one, is the download's.
+#[derive(Debug)]
+pub(super) struct SinkGone;
+
+impl std::fmt::Display for SinkGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the download's writer stopped")
+    }
+}
+
+impl std::error::Error for SinkGone {}
+
+/// Stream every url's body into `sink`, chunk by chunk, and stop at the ceiling. `Content-Length`
+/// is absent on a chunked response; the bytes are counted as they come.
+pub(super) async fn fetch_track(
+    urls: &[String],
+    sink: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> anyhow::Result<()> {
     // `TRACK_TIMEOUT` bounds one url. With a list that long, a peer trickling a byte inside each
     // url's own window would hold the single download permit for months and block every other
     // plugin. The whole run gets a deadline too.
     let deadline = tokio::time::Instant::now() + WHOLE_DOWNLOAD_TIMEOUT;
-    let mut out = Vec::new();
+    let mut received = 0u64;
     for url in urls {
         if !allowed_url(url, is_media_host) {
             // Gated, like the ingress refusal in `super::mod`: the caller learns of it from its own
@@ -90,13 +106,13 @@ pub(super) async fn fetch_track(urls: &[String]) -> anyhow::Result<Vec<u8>> {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            if out.len() + chunk.len() > MAX_DOWNLOAD_BYTES {
-                anyhow::bail!("download exceeded the ceiling of {MAX_DOWNLOAD_BYTES} bytes");
-            }
-            out.extend_from_slice(&chunk);
+            received =
+                crate::util::byte_cap::bump_capped(received, chunk.len(), MAX_DOWNLOAD_BYTES)
+                    .map_err(|over| anyhow::anyhow!("download {over}"))?;
+            sink.send(chunk.to_vec()).await.map_err(|_| SinkGone)?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(super) async fn fetch_cover(url: &str) -> Option<Picture> {

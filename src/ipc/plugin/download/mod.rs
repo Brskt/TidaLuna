@@ -1,9 +1,10 @@
 //! `plugin.download`: the disk half of `MediaItem.download()`.
 //!
 //! The renderer computes the manifest, the destination and the tags but cannot write to
-//! disk; it hands them here: fetch the urls, decrypt with the player's decryptor, remux a DASH
-//! track, tag, write. Decryption follows the manifest's `encryptionType`; tagging does not follow
-//! its `codecs` field, see `run`.
+//! disk; it hands them here: stream the urls into a temporary file beside the destination,
+//! decrypting with the player's decryptor and tagging on the way, remux a DASH track, rename.
+//! Decryption follows the manifest's `encryptionType`; tagging does not follow its `codecs`
+//! field, see `run`.
 //!
 //! The renderer names the destination. A write is only legitimate if `ui::file_dialog`'s ledger shows
 //! the user answered a save or folder dialog for it; otherwise this channel is a general file-write
@@ -11,18 +12,20 @@
 
 use super::{IpcCallback, ipc_callback_err, ipc_callback_ok};
 use crate::app_state::IpcMessage;
-use crate::audio::flac_tags;
-use crate::audio::{fmp4_remux, mp4_tags};
+use crate::audio::flac_tags::NewBlocks;
+use crate::audio::mp4_tags;
 use crate::util::Refused;
 use serde::Deserialize;
 
 mod content;
 mod name;
 mod net;
+mod stage;
 
-use content::{is_audio_container, read_tags};
+use content::read_tags;
 pub(super) use name::{audio_named, sanitized_destination};
-use net::fetch_track;
+use net::{SinkGone, fetch_track};
+use stage::{Form, Staging};
 
 /// TIDAL's own container: one url, FLAC or AAC, encrypted per the manifest.
 const BTS_MIME: &str = "application/vnd.tidal.bts";
@@ -43,10 +46,13 @@ fn url_count_within_bounds(count: usize) -> bool {
     count > 0 && count <= MAX_URLS
 }
 
-/// One download at a time, as upstream does: each holds a whole track in memory and the
-/// retagger allocates a second copy. A parallel album would multiply that into gigabytes.
+/// One download at a time, as upstream does: a parallel album would only share the same link and
+/// the same disk, and hold as many temporary files at once.
 static DOWNLOADS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
+
+/// Chunks the network may run ahead of the disk. Backpressure, not a bound anything relies on.
+const CHUNKS_IN_FLIGHT: usize = 32;
 
 #[derive(Deserialize)]
 struct Request {
@@ -158,7 +164,7 @@ async fn run(
     };
     let auth = auth.ok_or(Refused("destination was not chosen in a save dialog"))?;
     // Judged before the fetch and before the existing-file check: an install file answers alike
-    // present or absent. `write_file` judges again at the rename.
+    // present or absent. `commit` judges again at the rename.
     if protected {
         return Err(Refused(IN_THE_INSTALL).into());
     }
@@ -166,7 +172,8 @@ async fn run(
         return Err(Refused(INTO_THE_HOME).into());
     }
     // The plugin names the file, with no dialog at all under a folder grant, and its tags join the
-    // bytes after the content check below: only the name can keep another program from opening it.
+    // bytes unjudged, since the content check judges what the server sent: only the name can keep
+    // another program from opening it.
     if !audio_named(&dest) {
         return Err(Refused(NOT_AUDIO_NAME).into());
     }
@@ -205,52 +212,66 @@ async fn run(
             other => anyhow::bail!("unusable manifest encryption type {other:?}"),
         }
     };
-    let data = fetch_track(&req.urls).await?;
-
-    let key_id = req.key_id;
-    let decrypted = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let mut data = data;
-        if decrypt {
-            crate::audio::decrypt::FlacDecryptor::new(&key_id)
-                .and_then(|dec| dec.decrypt_in_place(&mut data, 0))?;
-        }
-        Ok(data)
-    })
-    .await??;
-
-    // The name is audio already; the bytes must be too, from offset 0, where a reader that sniffs
-    // content looks first.
-    if !is_audio_container(&decrypted) {
-        return Err(Refused("the stream is not an audio container").into());
-    }
-
-    // `codecs` lies in both directions: it reports non-FLAC for real FLAC streams (why
-    // upstream dropped the check) and BTS does carry AAC; the container decides. A
-    // non-FLAC BTS stream is written through untagged rather than failing the download.
-    let finished = if req.manifest_mime_type == DASH_MIME {
-        // A remux that fails fails the download: the fragments are not
-        // the music file the plugin asked for.
-        let tags = match req.tags.as_ref() {
-            Some(meta) => {
-                let (comments, picture) = read_tags(Some(meta)).await;
-                Some(mp4_tags::udta_body(&comments, picture.as_ref())?)
-            }
-            None => None,
-        };
-        tokio::task::spawn_blocking(move || fmp4_remux::to_progressive(&decrypted, tags)).await??
-    } else if req.tags.is_some() && decrypted.starts_with(b"fLaC") {
-        let (comments, picture) = read_tags(req.tags.as_ref()).await;
-        tokio::task::spawn_blocking(move || flac_tags::retag(decrypted, &comments, picture))
-            .await??
+    let decryptor = if decrypt {
+        Some(crate::audio::decrypt::FlacDecryptor::new(&req.key_id)?)
     } else {
-        decrypted
+        None
     };
 
-    let size = finished.len() as u64;
+    // Read before the first byte: the tags go at the head of the file. `codecs` calls real FLAC
+    // non-FLAC (why upstream dropped the check) and BTS does carry AAC: the container decides, and
+    // a non-FLAC BTS stream is written through untagged rather than failing the download.
+    let tags = match req.tags.as_ref() {
+        Some(meta) => Some(read_tags(Some(meta)).await),
+        None => None,
+    };
+    let form = if req.manifest_mime_type == DASH_MIME {
+        Form::Dash {
+            udta: match tags {
+                Some((comments, picture)) => {
+                    Some(mp4_tags::udta_body(&comments, picture.as_ref())?)
+                }
+                None => None,
+            },
+        }
+    } else {
+        Form::Bts {
+            retag: match tags {
+                Some((comments, picture)) => Some(NewBlocks::new(&comments, picture)?),
+                None => None,
+            },
+        }
+    };
+
+    // The name is audio already; the bytes must be too, from offset 0, where a reader that sniffs
+    // content looks first: the writer judges them before the file gets its name.
+    let (chunks, received) = tokio::sync::mpsc::channel(CHUNKS_IN_FLIGHT);
+    let staging = Staging {
+        dest: dest.clone(),
+        guard,
+        decryptor,
+        form,
+    };
+    let writer = tokio::task::spawn_blocking(move || stage::stage(received, staging));
+    let fetched = fetch_track(&req.urls, &chunks).await;
+    drop(chunks);
+    let staged = writer.await?;
+    // A writer that stopped is the reason the fetch did; a fetch that failed leaves a body the
+    // writer judged short. Either way the temporary file goes with the result.
+    let staged = match fetched {
+        Ok(()) => staged?,
+        Err(e) if e.is::<SinkGone>() => {
+            staged?;
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+
+    let size = staged.len;
     let shown = dest.display().to_string();
-    let outcome = write_file(
+    let outcome = commit(
+        staged.file,
         dest,
-        finished,
         OnExisting::for_authorisation(&auth),
         before,
         guard,
@@ -337,40 +358,45 @@ enum WriteOutcome {
     Skipped,
 }
 
-/// Write to a temp file in the destination directory, then rename: an interrupted write
-/// leaves the previous file in place rather than a truncated one. Flushed before the rename to
-/// survive power loss; mode widened from the temp file's owner-only default for a media
-/// server to read the library.
-async fn write_file(
+/// The temporary file a download is written into, in the destination's directory: the rename that
+/// ends it cannot cross volumes, and an interrupted download leaves the previous file in place
+/// rather than a truncated one. The app's own files are never a download's to touch, whatever the
+/// dialog answered: judged before a directory is created, then again at the rename. Its name says
+/// what it is, should a killed process leave it behind: media libraries skip a `.part`.
+fn open_staging(
+    dest: &std::path::Path,
+    guard: Option<&'static crate::platform::install_guard::Protected>,
+) -> anyhow::Result<tempfile::NamedTempFile> {
+    let dir = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("destination has no directory: {}", dest.display()))?;
+    if guard.is_some_and(|g| g.covers(dest)) {
+        return Err(Refused(IN_THE_INSTALL).into());
+    }
+    std::fs::create_dir_all(dir)?;
+    Ok(tempfile::Builder::new()
+        .prefix(".tidalunar-")
+        .suffix(".part")
+        .tempfile_in(dir)?)
+}
+
+/// Give the finished file its name. Flushed before the rename to survive power loss; mode widened
+/// from the temp file's owner-only default for a media server to read the library.
+async fn commit(
+    tmp: tempfile::NamedTempFile,
     dest: std::path::PathBuf,
-    data: Vec<u8>,
     on_existing: OnExisting,
     before: Option<FileIdentity>,
     guard: Option<&'static crate::platform::install_guard::Protected>,
 ) -> anyhow::Result<WriteOutcome> {
     tokio::task::spawn_blocking(move || -> anyhow::Result<WriteOutcome> {
-        use std::io::Write;
-
-        // The app's own files are never a download's to touch, whatever the dialog answered.
-        // Judged before a directory is created, then again right before the rename.
-        let protected = |path: &std::path::Path| guard.is_some_and(|g| g.covers(path));
-        let dir = dest
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("destination has no directory: {}", dest.display()))?;
-        if protected(&dest) {
-            return Err(Refused(IN_THE_INSTALL).into());
-        }
-        std::fs::create_dir_all(dir)?;
-
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&data)?;
         tmp.as_file().sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o644))?;
         }
-        if protected(&dest) {
+        if guard.is_some_and(|g| g.covers(&dest)) {
             return Err(Refused(IN_THE_INSTALL).into());
         }
         // Replaces only what the user was actually asked about. A file that appeared after they

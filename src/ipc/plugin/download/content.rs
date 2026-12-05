@@ -1,95 +1,128 @@
 use super::net::fetch_cover;
 use crate::audio::flac_tags::Picture;
 
-/// Checks structure (a FLAC block chain or an ISO-BMFF box chain accounting for every byte), not a
-/// magic prefix, which `#abcftyp\n[Desktop Entry]` fools. Judged on bytes, never the file name:
-/// `fileExtension()` answers `flac` for every BTS manifest including AAC, which arrives as ISO-BMFF.
+/// What a body's first bytes say it is. Judged on bytes, never the file name: `fileExtension()`
+/// answers `flac` for every BTS manifest including AAC, which arrives as ISO-BMFF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Flac,
+    IsoBmff,
+    /// Neither: refused before a byte of it reaches the disk.
+    Other,
+}
+
+/// The bytes it takes to tell the kinds apart: an ISO-BMFF box type sits at offset 4.
+pub(super) const KIND_PREFIX: usize = 8;
+
+/// At most [`KIND_PREFIX`] bytes decide. A magic prefix only picks the judge:
+/// `#abcftyp\n[Desktop Entry]` passes here and fails the chain that follows.
+pub(super) fn kind_of(prefix: &[u8]) -> Kind {
+    if prefix.starts_with(b"fLaC") {
+        Kind::Flac
+    } else if prefix.get(4..8) == Some(b"ftyp") {
+        Kind::IsoBmff
+    } else {
+        Kind::Other
+    }
+}
+
+/// An ISO-BMFF box chain opening on `ftyp` and accounting for every byte to the end, judged as the
+/// bytes arrive. Text in the first four bytes (a size) yields one that does not land on the end,
+/// which rejects a polyglot prefix and appended data. `FlacStream` judges FLAC the same way.
 ///
 /// This only proves the file cannot ALSO be parsed as something else from offset 0. It seals neither
 /// the opaque payload (`mdat`, FLAC frames) nor the plugin's tags added after it: an archive reader
 /// finds a ZIP in those. What keeps such a reader away is the audio name `run` holds the file to.
-pub(super) fn is_audio_container(data: &[u8]) -> bool {
-    is_flac_stream(data) || is_iso_bmff(data)
+pub(super) struct BoxChain {
+    header: [u8; 16],
+    filled: usize,
+    /// 8, or 16 once a header says a 64-bit size follows its type.
+    header_len: usize,
+    /// Bytes of the current box still to come; `None` while a header is being read.
+    left: Option<u64>,
+    seen_ftyp: bool,
+    broken: bool,
 }
 
-/// A FLAC signature at offset 0 plus a metadata block chain that terminates inside the data. Nothing
-/// may precede the signature, which is what a prefix polyglot cannot satisfy.
-fn is_flac_stream(data: &[u8]) -> bool {
-    if !data.starts_with(b"fLaC") {
-        return false;
-    }
-    let mut at = 4;
-    loop {
-        // 1 byte of last-block flag plus block type, then a 24-bit big-endian length.
-        let header = match data.get(at..at + 4) {
-            Some(h) => h,
-            None => return false,
-        };
-        // STREAMINFO must open the chain, and it is the one block with a fixed length.
-        if at == 4
-            && (header[0] & 0x7F != 0
-                || u32::from_be_bytes([0, header[1], header[2], header[3]]) != 34)
-        {
-            return false;
-        }
-        let len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
-        at = match at.checked_add(4).and_then(|a| a.checked_add(len)) {
-            Some(a) if a <= data.len() => a,
-            // A block that runs past the end describes something this is not.
-            _ => return false,
-        };
-        if header[0] & 0x80 != 0 {
-            // Last block. Frames follow, and there must be some: a header alone is not a track.
-            return at < data.len();
+impl BoxChain {
+    pub(super) fn new() -> Self {
+        Self {
+            header: [0; 16],
+            filled: 0,
+            header_len: 8,
+            left: None,
+            seen_ftyp: false,
+            broken: false,
         }
     }
-}
 
-/// An ISO-BMFF box chain opening on `ftyp` and accounting for every byte to the end. The accounting
-/// rejects both a polyglot prefix and appended data: the first four bytes are a size; text there
-/// yields one that does not land on the end.
-fn is_iso_bmff(data: &[u8]) -> bool {
-    let mut at = 0usize;
-    let mut first = true;
-    while at < data.len() {
-        let header = match data.get(at..at + 8) {
-            Some(h) => h,
-            None => return false,
-        };
-        if first && &header[4..8] != b"ftyp" {
-            return false;
+    pub(super) fn feed(&mut self, mut data: &[u8]) {
+        while !data.is_empty() && !self.broken {
+            match self.left {
+                Some(left) => {
+                    let take = usize::try_from(left).unwrap_or(usize::MAX).min(data.len());
+                    data = &data[take..];
+                    let left = left - take as u64;
+                    self.left = (left > 0).then_some(left);
+                }
+                None => {
+                    let take = (self.header_len - self.filled).min(data.len());
+                    self.header[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+                    self.filled += take;
+                    data = &data[take..];
+                    if self.filled == self.header_len {
+                        self.close_header();
+                    }
+                }
+            }
         }
-        first = false;
-        let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    }
+
+    /// Landed exactly on the end, and saw at least the `ftyp`.
+    pub(super) fn is_complete(&self) -> bool {
+        !self.broken && self.seen_ftyp && self.left.is_none() && self.filled == 0
+    }
+
+    fn close_header(&mut self) {
+        if !self.seen_ftyp && &self.header[4..8] != b"ftyp" {
+            self.broken = true;
+            return;
+        }
+        self.seen_ftyp = true;
+        let size = u32::from_be_bytes([
+            self.header[0],
+            self.header[1],
+            self.header[2],
+            self.header[3],
+        ]);
         let size = match size {
             // Spec-legal for a final box, meaning "to end of file", which is the escape hatch: `ftyp`
             // then a zero-size box swallows any payload and the walk still terminates happily. TIDAL
             // writes explicit sizes.
-            0 => return false,
+            0 => None,
             // 1 means a 64-bit size follows the type. Accepted for real media, whose `mdat` needs
             // it past 4 GiB.
-            1 => {
-                let ext = match data.get(at + 8..at + 16) {
-                    Some(e) => e,
-                    None => return false,
-                };
-                match usize::try_from(u64::from_be_bytes(ext.try_into().unwrap_or([0; 8]))) {
-                    Ok(s) if s >= 16 => s,
-                    _ => return false,
-                }
+            1 if self.header_len == 8 => {
+                self.header_len = 16;
+                return;
             }
-            s if s >= 8 => s,
+            1 => Some(u64::from_be_bytes(
+                self.header[8..16].try_into().unwrap_or([0; 8]),
+            ))
+            .filter(|s| *s >= 16),
             // Smaller than its own header.
-            _ => return false,
+            s => Some(u64::from(s)).filter(|s| *s >= 8),
         };
-        at = match at.checked_add(size) {
-            Some(a) if a <= data.len() => a,
-            // A chain that runs past the end does not describe this file.
-            _ => return false,
+        let Some(size) = size else {
+            self.broken = true;
+            return;
         };
+        let header_len = self.header_len as u64;
+        self.filled = 0;
+        self.header_len = 8;
+        let left = size - header_len;
+        self.left = (left > 0).then_some(left);
     }
-    // Landed exactly on the end, and saw at least the `ftyp`.
-    !first
 }
 
 /// A Vorbis field name is printable ASCII without `=`. The names arrive as JSON keys: a

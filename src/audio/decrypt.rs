@@ -69,6 +69,12 @@ impl FlacDecryptor {
         Ok(Self { key, nonce })
     }
 
+    /// Raw key material, for tests that need a keystream without a TIDAL key id.
+    #[cfg(test)]
+    pub(crate) fn from_parts(key: [u8; 16], nonce: [u8; 8]) -> Self {
+        Self { key, nonce }
+    }
+
     pub fn new(encryption_key_b64: &str) -> anyhow::Result<Self> {
         if encryption_key_b64.is_empty() {
             anyhow::bail!("Empty encryption key");

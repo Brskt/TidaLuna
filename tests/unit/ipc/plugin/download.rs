@@ -2,6 +2,98 @@
 
 use super::*;
 
+/// What `run` does once the bytes are in: `data` written under the temporary name, then committed.
+async fn write_file(
+    dest: std::path::PathBuf,
+    data: Vec<u8>,
+    on_existing: OnExisting,
+    before: Option<FileIdentity>,
+    guard: Option<&'static crate::platform::install_guard::Protected>,
+) -> anyhow::Result<WriteOutcome> {
+    use std::io::Write;
+    let mut tmp = open_staging(&dest, guard)?;
+    tmp.write_all(&data)?;
+    commit(tmp, dest, on_existing, before, guard).await
+}
+
+/// Magic, a last-flagged 34-byte STREAMINFO, then `frames` bytes standing in for audio.
+fn flac_of(frames: usize) -> Vec<u8> {
+    let mut v = b"fLaC".to_vec();
+    v.push(0x80);
+    v.extend_from_slice(&[0x00, 0x00, 0x22]);
+    v.extend_from_slice(&[0u8; 34]);
+    v.extend((0..frames).map(|i| i as u8));
+    v
+}
+
+/// `body` streamed into `dest` in chunks of `chunk` bytes, through `decryptor` when given.
+fn staged(
+    dest: &std::path::Path,
+    body: &[u8],
+    chunk: usize,
+    decryptor: Option<crate::audio::decrypt::FlacDecryptor>,
+) -> anyhow::Result<stage::Staged> {
+    let (chunks, received) = tokio::sync::mpsc::channel(body.len().div_ceil(chunk).max(1));
+    for part in body.chunks(chunk) {
+        chunks.try_send(part.to_vec()).unwrap();
+    }
+    drop(chunks);
+    stage::stage(
+        received,
+        Staging {
+            dest: dest.to_path_buf(),
+            guard: None,
+            decryptor,
+            form: Form::Bts { retag: None },
+        },
+    )
+}
+
+/// Every name in `dir`, temporary files included.
+fn names_in(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect()
+}
+
+/// A track cut short is judged whole only at its end: the temporary file it was written into goes
+/// with the failure, and nothing takes the destination's name.
+#[test]
+fn a_track_cut_short_leaves_neither_a_temporary_nor_a_final_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("song.flac");
+    let cut = &flac_of(100)[..30];
+
+    let err = staged(&dest, cut, 7, None)
+        .err()
+        .expect("a header cut short is no track");
+
+    assert_eq!(status_for(&err), 403);
+    assert!(
+        names_in(dir.path()).is_empty(),
+        "{:?}",
+        names_in(dir.path())
+    );
+}
+
+/// The BTS keystream covers the whole body: each chunk is decrypted where it sits in it, never
+/// from zero. The odd chunk size lands boundaries inside cipher blocks.
+#[test]
+fn a_track_decrypted_in_chunks_is_the_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("song.flac");
+    let key = || crate::audio::decrypt::FlacDecryptor::from_parts([7u8; 16], [3u8; 8]);
+    let plain = flac_of(500);
+    let mut cipher = plain.clone();
+    key().decrypt_in_place(&mut cipher, 0).unwrap();
+
+    let done = staged(&dest, &cipher, 13, Some(key())).expect("the track decrypts");
+
+    assert_eq!(std::fs::read(done.file.path()).unwrap(), plain);
+    assert_eq!(done.len, plain.len() as u64);
+}
+
 /// The consent names a file, not a path, and the fetch between the two can run for an hour. What is
 /// at the destination now is not what the run was authorised against: replacing it would destroy
 /// something nobody was ever asked about, and `persist` renames over whatever it finds.

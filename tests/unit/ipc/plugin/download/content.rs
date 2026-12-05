@@ -1,6 +1,44 @@
 //! Tests for `src/ipc/plugin/download/content.rs`, attached to it by `#[path]`.
 
 use super::*;
+use crate::audio::flac_tags::FlacStream;
+
+/// `body` judged as the download judges it, fed in chunks of `chunk` bytes.
+fn judged(body: &[u8], chunk: usize) -> bool {
+    if body.len() < KIND_PREFIX {
+        return false;
+    }
+    match kind_of(&body[..KIND_PREFIX]) {
+        Kind::Flac => {
+            let mut stream = FlacStream::new(None);
+            for part in body.chunks(chunk) {
+                stream.feed(part, &mut std::io::sink()).unwrap();
+            }
+            stream.is_complete()
+        }
+        Kind::IsoBmff => {
+            let mut chain = BoxChain::new();
+            for part in body.chunks(chunk) {
+                chain.feed(part);
+            }
+            chain.is_complete()
+        }
+        Kind::Other => false,
+    }
+}
+
+/// The verdict on `body`, the same however the network splits it.
+fn is_audio_container(body: &[u8]) -> bool {
+    let verdicts: Vec<bool> = [1, 3, 7, body.len().max(1)]
+        .into_iter()
+        .map(|chunk| judged(body, chunk))
+        .collect();
+    assert!(
+        verdicts.windows(2).all(|pair| pair[0] == pair[1]),
+        "a verdict that depends on the split: {verdicts:?}"
+    );
+    verdicts[0]
+}
 
 #[test]
 fn field_names_outside_printable_ascii_are_refused() {
