@@ -207,7 +207,7 @@ pub(super) async fn start_stream_load(ctx: &LoadContext, url: &str, key: &str, t
     }
 
     let req_start = std::time::Instant::now();
-    let resp = match HTTP_CLIENT_PLAYBACK.get(url).send().await {
+    let resp = match HTTP_CLIENT_PLAYBACK.get(url, &ctx.budget).send().await {
         Ok(r) => {
             if !r.status().is_success() {
                 let status = r.status();

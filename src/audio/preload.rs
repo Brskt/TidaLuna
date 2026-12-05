@@ -541,7 +541,9 @@ async fn stage_streaming(
     attempt: u64,
     governor: &GovernorHandle,
 ) -> anyhow::Result<StageOutcome> {
-    let resp = HTTP_CLIENT_PRELOAD.get(&track.url).send().await?;
+    // The staging's own: an adopted download keeps drawing on it under its new owner.
+    let budget = crate::util::byte_cap::ByteBudget::new(super::download::LOAD_BYTE_BUDGET);
+    let resp = HTTP_CLIENT_PRELOAD.get(&track.url, &budget).send().await?;
     if !resp.status().is_success() {
         anyhow::bail!("Upstream status: {}", resp.status());
     }

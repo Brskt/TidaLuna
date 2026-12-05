@@ -1,6 +1,7 @@
 use crate::audio::bandwidth::GovernorHandle;
 use crate::player::buffer::RamBuffer;
 use crate::player::{MediaErrorCode, PlayerCommand, cache, current_gen};
+use crate::util::byte_cap::ByteBudget;
 use std::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -116,6 +117,8 @@ struct LoadContext {
     cancel_token: CancellationToken,
     /// The player's governor, for the download this load opens.
     governor: GovernorHandle,
+    /// The bytes this load may fetch, across every request its download makes.
+    budget: ByteBudget,
 }
 
 impl LoadContext {

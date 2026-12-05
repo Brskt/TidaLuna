@@ -4,6 +4,7 @@ use super::*;
 use crate::audio::bandwidth::GovernorHandle;
 use crate::player::buffer::DownloadOwner;
 use crate::state::{HANG_GUARD, warm_process_globals};
+use crate::util::byte_cap::ByteBudget;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -35,7 +36,10 @@ async fn a_refused_range_restart_publishes_no_credential() {
     });
 
     let resp = crate::state::HTTP_CLIENT_PRELOAD
-        .get(format!("http://127.0.0.1:{port}/track.flac"))
+        .get(
+            format!("http://127.0.0.1:{port}/track.flac"),
+            &ByteBudget::new(crate::audio::download::LOAD_BYTE_BUDGET),
+        )
         .send()
         .await
         .expect("the fixture accepts the first request");

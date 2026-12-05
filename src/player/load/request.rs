@@ -12,6 +12,7 @@ use crate::player::{
     refresh_retained_credential, short_id,
 };
 use crate::state::{CURRENT_TRACK, HTTP_CLIENT_PLAYBACK, StreamSource, TrackInfo};
+use crate::util::byte_cap::ByteBudget;
 use futures_util::stream::{self, StreamExt};
 use tokio_util::sync::CancellationToken;
 
@@ -79,6 +80,7 @@ impl Player {
             gains: track.gains,
             cancel_token,
             governor: self.governor.clone(),
+            budget: ByteBudget::new(self.load_budget_bytes),
         };
 
         let handle = self.rt_handle.spawn(async move {
@@ -300,6 +302,8 @@ impl Player {
             .publish_load(load_gen, None);
 
         let cmd_tx = self.cmd_tx.clone();
+        // One for the whole load: the init and every segment in flight draw on it together.
+        let budget = ByteBudget::new(self.load_budget_bytes);
         let handle = self.rt_handle.spawn(async move {
             let _settle = LoadSettleGuard {
                 cmd_tx: cmd_tx.clone(),
@@ -308,44 +312,22 @@ impl Player {
             let load_start = std::time::Instant::now();
             let is_stale = || current_gen() != load_gen;
 
+            let fail = |error: String| {
+                crate::vprintln!("[ERROR]  {error}");
+                let _ = cmd_tx.send(PlayerCommand::LoadFailed {
+                    error,
+                    code: MediaErrorCode::NoSuchFile,
+                    seq: event_seq,
+                    load_gen,
+                    product_id: product_id.clone(),
+                });
+            };
+
             crate::vprintln!("[DASH-LOAD #{load_gen}] fetching init segment...");
-            let init_data = match HTTP_CLIENT_PLAYBACK.get(&init_url).send().await {
-                Ok(r) if r.status().is_success() => match r.bytes().await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let text = e.to_string();
-                        crate::vprintln!("[ERROR]  DASH init segment read failed: {text}");
-                        let _ = cmd_tx.send(PlayerCommand::LoadFailed {
-                            error: format!("DASH init segment: {text}"),
-                            code: MediaErrorCode::NoSuchFile,
-                            seq: event_seq,
-                            load_gen,
-                            product_id: product_id.clone(),
-                        });
-                        return;
-                    }
-                },
-                Ok(r) => {
-                    crate::vprintln!("[ERROR]  DASH init segment HTTP {}", r.status());
-                    let _ = cmd_tx.send(PlayerCommand::LoadFailed {
-                        error: format!("DASH init HTTP {}", r.status()),
-                        code: MediaErrorCode::NoSuchFile,
-                        seq: event_seq,
-                        load_gen,
-                        product_id: product_id.clone(),
-                    });
-                    return;
-                }
-                Err(e) => {
-                    let text = e.to_string();
-                    crate::vprintln!("[ERROR]  DASH init segment request failed: {text}");
-                    let _ = cmd_tx.send(PlayerCommand::LoadFailed {
-                        error: format!("DASH init request: {text}"),
-                        code: MediaErrorCode::NoSuchFile,
-                        seq: event_seq,
-                        load_gen,
-                        product_id: product_id.clone(),
-                    });
+            let init_data = match fetch_dash_part(&init_url, DashPart::Init, &budget).await {
+                Ok(bytes) => bytes,
+                Err(msg) => {
+                    fail(msg);
                     return;
                 }
             };
@@ -372,15 +354,9 @@ impl Player {
 
             let mut mp4_data = init_data;
             let mut segments = stream::iter(segment_urls.into_iter().enumerate())
-                .map(|(i, url)| async move {
-                    match HTTP_CLIENT_PLAYBACK.get(&url).send().await {
-                        Ok(r) if r.status().is_success() => r
-                            .bytes()
-                            .await
-                            .map_err(|e| format!("DASH segment {i} read: {e}")),
-                        Ok(r) => Err(format!("DASH segment {i} HTTP {}", r.status())),
-                        Err(e) => Err(format!("DASH segment {i} request: {e}")),
-                    }
+                .map(|(i, url)| {
+                    let budget = budget.clone();
+                    async move { fetch_dash_part(&url, DashPart::Segment(i), &budget).await }
                 })
                 .buffered(DASH_MAX_CONCURRENT);
 
@@ -392,14 +368,7 @@ impl Player {
                 match result {
                     Ok(data) => mp4_data.extend_from_slice(&data),
                     Err(msg) => {
-                        crate::vprintln!("[ERROR]  {msg}");
-                        let _ = cmd_tx.send(PlayerCommand::LoadFailed {
-                            error: msg,
-                            code: MediaErrorCode::NoSuchFile,
-                            seq: event_seq,
-                            load_gen,
-                            product_id: product_id.clone(),
-                        });
+                        fail(msg);
                         return;
                     }
                 }
@@ -483,5 +452,33 @@ impl Player {
         };
         self.load_with_policy(track, policy, play, load_gen);
         Continuation::Started
+    }
+}
+
+/// A part of a DASH stream, named in the failure text its load reports.
+#[derive(Debug, Clone, Copy)]
+enum DashPart {
+    Init,
+    Segment(usize),
+}
+
+/// One DASH part whole, or the text its load fails with. That text reaches the page and plugins
+/// as a `mediaerror`: it keeps each part's exact wording.
+async fn fetch_dash_part(
+    url: &str,
+    part: DashPart,
+    budget: &ByteBudget,
+) -> Result<Vec<u8>, String> {
+    let name = match part {
+        DashPart::Init => "init".to_string(),
+        DashPart::Segment(i) => format!("segment {i}"),
+    };
+    match HTTP_CLIENT_PLAYBACK.get(url, budget).send().await {
+        Ok(r) if r.status().is_success() => r.bytes().await.map_err(|e| match part {
+            DashPart::Init => format!("DASH init segment: {e}"),
+            DashPart::Segment(i) => format!("DASH segment {i} read: {e}"),
+        }),
+        Ok(r) => Err(format!("DASH {name} HTTP {}", r.status())),
+        Err(e) => Err(format!("DASH {name} request: {e}")),
     }
 }

@@ -47,6 +47,8 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
         }
     };
 
+    // Every restart and reconnect draws on the budget the load opened this body with.
+    let budget = resp.budget().clone();
     let mut current_resp = Some(resp);
     let mut range_restarts: u32 = 0;
     let mut http_requests: u32 = 1; // initial GET counts as 1
@@ -100,7 +102,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
             };
             let send_fut = owner
                 .http_client()
-                .get(&fetch_url)
+                .get(&fetch_url, &budget)
                 .starting_at(target)
                 .send();
             let range_resp = tokio::select! {
@@ -121,7 +123,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                                 "[STREAM] DOWNLOAD DIED: range request failed at byte {target} | restarts={range_restarts}: {text}"
                             );
                             writer.finish_with_error(
-                                DownloadFailure::Network,
+                                super::failure_of(&e),
                                 format!("range request failed: {text}"),
                             );
                             return;
@@ -288,6 +290,13 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                         return;
                     }
                     crate::vprintln!("[STREAM] Stream error at byte {offset}: {e}");
+                    if e.is_final() {
+                        writer.finish_with_error(
+                            DownloadFailure::Source,
+                            format!("download refused: {e}"),
+                        );
+                        return;
+                    }
                     stream = 'reconnect: loop {
                         if writer.has_restart_pending() {
                             continue 'outer; // a seek supersedes the reconnect
@@ -323,7 +332,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                         };
                         let send_fut = owner
                             .http_client()
-                            .get(&fetch_url)
+                            .get(&fetch_url, &budget)
                             .starting_at(offset)
                             .send();
                         // A seek, stop or new track must not wait out a stalled send's bound.
@@ -377,6 +386,13 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                                     crate::util::redact_url_query(&fetch_url),
                                     send_err
                                 );
+                                if send_err.is_final() {
+                                    writer.finish_with_error(
+                                        DownloadFailure::Source,
+                                        format!("reconnect refused: {send_err}"),
+                                    );
+                                    return;
+                                }
                                 continue 'reconnect;
                             }
                         }

@@ -53,6 +53,7 @@ async fn a_download_that_dies_before_the_pre_buffer_target_still_publishes_at_on
         gains: crate::player::normalization::TrackGains::UNITY,
         cancel_token: CancellationToken::new(),
         governor: crate::audio::bandwidth::GovernorHandle::ungoverned(),
+        budget: crate::util::byte_cap::ByteBudget::new(crate::audio::download::LOAD_BYTE_BUDGET),
     };
 
     let url = format!("http://127.0.0.1:{port}/track.flac");

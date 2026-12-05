@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::plugins::outbound::OutboundRequest;
 use crate::ui::hosts::{EgressRefusal, HostShape, HostVerdict, Name, PermittedUrl};
+use crate::util::byte_cap::{ByteBudget, OverCap};
 
 /// Chromium version CEF wraps, `MAJOR.MINOR.BUILD.PATCH`. This is not the `cef` crate
 /// version: the crate tracks CEF releases, which wrap their own Chromium. One owner keeps
@@ -94,11 +95,14 @@ pub struct MediaClient {
 }
 
 impl MediaClient {
-    pub fn get(&self, url: impl reqwest::IntoUrl) -> MediaRequest {
+    /// `budget` is the load's, shared by every request it makes: no media body is read outside
+    /// one.
+    pub fn get(&self, url: impl reqwest::IntoUrl, budget: &ByteBudget) -> MediaRequest {
         MediaRequest {
             client: self.inner.clone(),
             inner: self.inner.get(url),
             silence: self.silence,
+            budget: budget.clone(),
         }
     }
 
@@ -113,6 +117,7 @@ pub struct MediaRequest {
     client: reqwest::Client,
     inner: reqwest::RequestBuilder,
     silence: Duration,
+    budget: ByteBudget,
 }
 
 impl MediaRequest {
@@ -133,14 +138,23 @@ impl MediaRequest {
         if let Some(refusal) = HostVerdict::of(request.url()).refusal() {
             return Err(AudioFetchError::Refused(refusal));
         }
-        match tokio::time::timeout(self.silence, self.client.execute(request)).await {
-            Ok(Ok(inner)) => Ok(MediaResponse {
-                inner,
-                silence: self.silence,
-            }),
-            Ok(Err(e)) => Err(AudioFetchError::transport(e)),
-            Err(_) => Err(AudioFetchError::NoAnswer),
+        let inner = match tokio::time::timeout(self.silence, self.client.execute(request)).await {
+            Ok(Ok(inner)) => inner,
+            Err(_) => return Err(AudioFetchError::NoAnswer),
+        };
+        // Only a success has its body read: a large error page nobody reads is no overrun.
+        if inner.status().is_success()
+            && let Some(declared) = inner.content_length()
+        {
+            self.budget
+                .admits(declared)
+                .map_err(AudioFetchError::OverBudget)?;
         }
+        Ok(MediaResponse {
+            inner,
+            silence: self.silence,
+            budget: self.budget,
+        })
     }
 }
 
@@ -149,6 +163,7 @@ impl MediaRequest {
 pub struct MediaResponse {
     inner: reqwest::Response,
     silence: Duration,
+    budget: ByteBudget,
 }
 
 impl std::ops::Deref for MediaResponse {
@@ -164,7 +179,13 @@ impl MediaResponse {
         MediaBody {
             inner: self.inner,
             silence: self.silence,
+            budget: self.budget,
         }
+    }
+
+    /// The load's budget, for the reconnects and restarts that continue this body.
+    pub fn budget(&self) -> &ByteBudget {
+        &self.budget
     }
 
     /// Each read is bounded on its own, not the whole: a slow segment still sending finishes.
@@ -183,14 +204,22 @@ impl MediaResponse {
 pub struct MediaBody {
     inner: reqwest::Response,
     silence: Duration,
+    budget: ByteBudget,
 }
 
 impl MediaBody {
     /// The next frame, `None` at the end. The clock runs only while this waits: a pause between
-    /// two reads costs nothing, and a read dropped mid-wait takes its clock with it.
+    /// two reads costs nothing, and a read dropped mid-wait takes its clock with it. A frame
+    /// past the load's budget is never handed over.
     pub async fn next(&mut self) -> Option<Result<tokio_util::bytes::Bytes, AudioFetchError>> {
         match tokio::time::timeout(self.silence, self.inner.chunk()).await {
-            Ok(Ok(chunk)) => chunk.map(Ok),
+            Ok(Ok(Some(chunk))) => Some(
+                self.budget
+                    .reserve(chunk.len())
+                    .map(|()| chunk)
+                    .map_err(AudioFetchError::OverBudget),
+            ),
+            Ok(Ok(None)) => None,
             Ok(Err(e)) => Some(Err(AudioFetchError::transport(e))),
             Err(_) => Some(Err(AudioFetchError::Stalled)),
         }
@@ -208,11 +237,21 @@ pub enum AudioFetchError {
     Transport(String),
     /// Never sent: the URL's host is one no media request may reach.
     Refused(EgressRefusal),
+    /// The body would take the load past its byte budget.
+    OverBudget(OverCap),
 }
 
 impl AudioFetchError {
     fn transport(e: reqwest::Error) -> Self {
         Self::Transport(crate::util::network_error_text(e))
+    }
+    /// The same request would fail the same way: a reconnect loop stops here rather than
+    /// retrying it as a network blip.
+    pub fn is_final(&self) -> bool {
+        match self {
+            Self::Refused(_) | Self::OverBudget(_) => true,
+            Self::NoAnswer | Self::Stalled | Self::Transport(_) => false,
+        }
     }
 }
 
@@ -223,6 +262,11 @@ impl std::fmt::Display for AudioFetchError {
             Self::Stalled => f.write_str("the server stopped sending"),
             Self::Transport(text) => f.write_str(text),
             Self::Refused(refusal) => refusal.fmt(f),
+            Self::OverBudget(cap) => write!(
+                f,
+                "the response is larger than the {} one load may fetch",
+                crate::util::fmt::format_bytes(cap.max)
+            ),
         }
     }
 }

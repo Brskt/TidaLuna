@@ -1,5 +1,5 @@
 use crate::audio::bandwidth::TrafficClass;
-use crate::player::buffer::{DownloadOwner, RamBufferWriter};
+use crate::player::buffer::{DownloadFailure, DownloadOwner, RamBufferWriter};
 use crate::state::HTTP_CLIENT_PRELOAD;
 
 mod stream;
@@ -11,6 +11,21 @@ pub(in crate::audio) use whole::fetch_and_decrypt_inner;
 
 /// How much ciphertext to accumulate before touching the disk.
 const STAGING_FLUSH_BYTES: usize = 1024 * 1024;
+
+/// The most one load, or one plugin download, may fetch: the largest file the cache can ever keep.
+/// Never the user's own cache setting, which a long hi-res track that plays fine today would exceed.
+pub(crate) const LOAD_BYTE_BUDGET: u64 =
+    crate::player::cache::capacity_bytes(crate::player::cache::MAX_CAPACITY_GB);
+
+/// How a failed restart ends the download: a refusal the same request would meet again is the
+/// source's, anything else the network's.
+fn failure_of(e: &crate::state::AudioFetchError) -> DownloadFailure {
+    if e.is_final() {
+        DownloadFailure::Source
+    } else {
+        DownloadFailure::Network
+    }
+}
 
 /// Collects the stream's bytes as they arrive from the CDN, before decryption, so
 /// the disk cache stores ciphertext rather than playable audio. Chunks pile up in

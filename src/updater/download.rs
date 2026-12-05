@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::types::{GhRelease, Manifest, UPDATER_STATE};
 use super::util::{exe_dir, fetch_gh_release, sha256_file};
+use crate::util::byte_cap::bump_capped;
 // Extraction is zip on Windows and tar.gz on Linux; anywhere else bails before
 // it needs to vet an entry's path.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -198,15 +199,6 @@ async fn download_update_inner(
 /// first-party files; the bound stops an oversized body from being buffered in
 /// the live app process before the signature can be verified.
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Add `add` to the running byte total, failing if it would exceed `max`.
-fn bump_capped(running: u64, add: usize, max: u64) -> Result<u64, anyhow::Error> {
-    let next = running.saturating_add(add as u64);
-    if next > max {
-        bail!("download exceeds the {max}-byte cap");
-    }
-    Ok(next)
-}
 
 /// Fetch `url` into memory, failing if the body exceeds `max` bytes. The cap is
 /// the only pre-verification defense, since the signature can only be checked
@@ -474,7 +466,3 @@ pub(super) fn cleanup_staging() {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/updater/download.rs"]
-mod tests;

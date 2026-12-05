@@ -32,6 +32,8 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
     } else {
         Some(FlacDecryptor::new(key)?)
     };
+    // A reconnect draws on the budget the load opened this body with.
+    let budget = resp.budget().clone();
     let mut stream = resp.body();
     let mut offset = 0u64;
     let mut decrypt_buf = Vec::new();
@@ -54,6 +56,9 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
                 // appending - the decrypt offset stays aligned and resumed bytes decrypt
                 // correctly. A 416 means `offset` is at/past EOF (all bytes buffered): finish.
                 crate::vprintln!("[PRELOAD] Stream error at byte {offset}: {e}");
+                if e.is_final() {
+                    return Err(e.into());
+                }
                 stream = 'reconnect: loop {
                     reconnect_attempts += 1;
                     if reconnect_attempts > MAX_PRELOAD_RECONNECTS {
@@ -69,7 +74,7 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
                     // traffic; a reconnect that switched pools would hand it straight back.
                     match owner
                         .http_client()
-                        .get(url)
+                        .get(url, &budget)
                         .starting_at(offset)
                         .send()
                         .await
@@ -93,6 +98,9 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
                                 crate::util::redact_url_query(url),
                                 send_err
                             );
+                            if send_err.is_final() {
+                                return Err(send_err.into());
+                            }
                             continue 'reconnect;
                         }
                     }

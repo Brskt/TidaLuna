@@ -91,6 +91,11 @@ fn permitted(url: &str) -> PermittedUrl {
     PermittedUrl::new(url::Url::parse(url).unwrap()).unwrap()
 }
 
+/// The budget a real load opens, far above anything these fixtures send.
+fn load_budget() -> ByteBudget {
+    ByteBudget::new(crate::audio::download::LOAD_BYTE_BUDGET)
+}
+
 // An open redirect on a host a plugin may reach must not carry its request, body and all, to a
 // sign-in host. The hop is refused before it is sent: the record holds the first request alone.
 #[tokio::test]
@@ -157,7 +162,7 @@ async fn a_media_url_on_a_sign_in_or_malformed_tidal_host_is_never_sent() {
             EgressRefusal::MalformedTidalHost,
         ),
     ] {
-        let outcome = client.get(url).send().await;
+        let outcome = client.get(url, &load_budget()).send().await;
         assert!(
             matches!(outcome, Err(AudioFetchError::Refused(refusal)) if refusal == expected),
             "{url}: {:?}",
@@ -166,13 +171,50 @@ async fn a_media_url_on_a_sign_in_or_malformed_tidal_host_is_never_sent() {
     }
 }
 
+// A body with no declared length, from a host a plugin or a peer named, reaches the read loop
+// with nothing to refuse at the send. It ends at the load's budget, and not a byte past it is
+// handed over.
+#[tokio::test]
+async fn a_body_past_the_budget_fails_without_handing_over_the_excess() {
+    fn chunked(_: usize) -> String {
+        let chunk = format!("400\r\n{}\r\n", "a".repeat(1024));
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{}0\r\n\r\n",
+            chunk.repeat(4)
+        )
+    }
+    const LIMIT: u64 = 1500;
+    let (base, _) = scripted_server(chunked).await;
+    let mut body = MediaClient::with_silence(SILENCE)
+        .get(format!("{base}/track.flac"), &ByteBudget::new(LIMIT))
+        .send()
+        .await
+        .expect("a body with no declared length is not refused at the send")
+        .body();
+    let mut handed = 0u64;
+    let end = loop {
+        match body.next().await {
+            Some(Ok(frame)) => handed += frame.len() as u64,
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(end, Some(Err(AudioFetchError::OverBudget(_)))),
+        "the body ended otherwise: {end:?}"
+    );
+    assert!(
+        handed <= LIMIT,
+        "{handed} bytes handed over a {LIMIT}-byte budget"
+    );
+}
+
 // The governor holds a download between two reads for as long as playback is paused. reqwest
 // 0.13.5's `read_timeout` counted that wait, and every resume after 15 s reconnected for nothing.
 #[tokio::test]
 async fn a_pause_between_two_reads_costs_nothing() {
     let client = MediaClient::with_silence(SILENCE);
     let mut body = client
-        .get(media_server(None).await)
+        .get(media_server(None).await, &load_budget())
         .send()
         .await
         .expect("the fixture answers")
@@ -200,7 +242,7 @@ async fn a_pause_between_two_reads_costs_nothing() {
 async fn a_body_that_goes_silent_ends_at_the_bound() {
     let client = MediaClient::with_silence(SILENCE);
     let mut body = client
-        .get(media_server(Some(SENT)).await)
+        .get(media_server(Some(SENT)).await, &load_budget())
         .send()
         .await
         .expect("the fixture answers")

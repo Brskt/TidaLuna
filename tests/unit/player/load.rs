@@ -162,6 +162,7 @@ async fn a_refused_connection_publishes_no_credential() {
         gains: crate::player::normalization::TrackGains::UNITY,
         cancel_token: CancellationToken::new(),
         governor: crate::audio::bandwidth::GovernorHandle::ungoverned(),
+        budget: crate::util::byte_cap::ByteBudget::new(crate::audio::download::LOAD_BYTE_BUDGET),
     };
 
     // Port 1 refuses the connection, failing the request before a response exists.
@@ -250,6 +251,89 @@ async fn a_failed_load_names_the_seq_the_load_answered() {
             _ => None,
         });
     assert_eq!(failure_seq, Some(seq), "the failure named another load");
+}
+
+/// The words every budget refusal carries, whichever request met it.
+const OVER_BUDGET: &str = "one load may fetch";
+
+/// Binds a listener that answers 1000 bytes for any part.
+async fn dash_parts_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0u8; 1024];
+                let _ = sock.read(&mut request).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&[0u8; 1000]).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    port
+}
+
+/// A plugin names a DASH load's parts, and the same object may stand behind each of them: the
+/// parts in flight draw on one budget, and the total stops at it whatever the list repeats.
+#[tokio::test]
+async fn dash_parts_share_one_load_budget() {
+    let _serialised = serialised().await;
+    let (player, events) = spying_player();
+    let player = player.with_load_budget(1500);
+    let port = dash_parts_port().await;
+
+    player.load_dash(
+        format!("http://127.0.0.1:{port}/init.mp4"),
+        SegmentUrls::new(vec![format!("http://127.0.0.1:{port}/seg-0.m4s")])
+            .expect("a non-empty segment list"),
+        "flac".to_string(),
+        None,
+        crate::player::normalization::TrackGains::UNITY,
+        LoadOrigin::Local,
+    );
+
+    let error = settled_error(&events).await;
+    assert!(error.contains(OVER_BUDGET), "{error}");
+}
+
+/// The budget reaches the stream load: a length past it fails the load at the send, rather than
+/// streaming into RAM until the server stops.
+#[tokio::test]
+async fn a_declared_length_past_the_load_budget_fails_the_load() {
+    let _serialised = serialised().await;
+    let (player, events) = spying_player();
+    let player = player.with_load_budget(1024 * 1024);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 1024];
+        let _ = sock.read(&mut request).await;
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\n\r\n")
+            .await;
+        let _ = sock.flush().await;
+        std::future::pending::<()>().await;
+    });
+
+    player.load_and_play(
+        crate::state::StreamSource {
+            url: format!("http://127.0.0.1:{port}/track.flac"),
+            format: "flac".to_string(),
+            key: String::new(),
+        },
+        None,
+        LoadOrigin::Local,
+    );
+
+    let error = settled_error(&events).await;
+    assert!(error.contains(OVER_BUDGET), "{error}");
 }
 
 /// Binds a listener that answers one request with a 429 and closes.

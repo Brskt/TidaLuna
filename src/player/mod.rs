@@ -90,6 +90,9 @@ pub struct Player {
     normalization: normalization::Normalization,
     /// Holds a sender to the thread. It drops with the player, and the thread still sees it go.
     device_watch: std::sync::Mutex<Option<device_watch::DeviceWatch>>,
+    /// The byte budget each load opens. A field, not the constant read in place, for a test
+    /// to run a load against a small one.
+    load_budget_bytes: u64,
 }
 
 pub(crate) use crate::util::fmt::{format_bytes, format_ms, short_id};
@@ -198,7 +201,14 @@ impl Player {
             governor,
             normalization,
             device_watch: std::sync::Mutex::new(None),
+            load_budget_bytes: crate::audio::download::LOAD_BYTE_BUDGET,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_load_budget(mut self, bytes: u64) -> Self {
+        self.load_budget_bytes = bytes;
+        self
     }
 
     /// Hands the page a fresh device list whenever the OS adds, removes or activates an output.

@@ -2,6 +2,7 @@ use super::{ipc_callback_err, ipc_callback_ok, take_ipc_callback};
 use crate::app_state::{IpcCallback, IpcMessage, with_state};
 use crate::plugins::store::StoredPlugin;
 use crate::ui::hosts::{EgressRefusal, PermittedUrl};
+use crate::util::byte_cap::bump_capped;
 use std::time::Duration;
 
 /// Bounds a version's fetches together. The source client's read timeout ends a stall, not a
@@ -222,7 +223,7 @@ pub(super) async fn read_bytes_capped(
 ) -> anyhow::Result<Vec<u8>> {
     use futures_util::StreamExt as _;
     let mut buf: Vec<u8> = Vec::new();
-    let mut total = 0usize;
+    let mut total = 0u64;
     let mut stream = resp.bytes_stream();
     // Nothing awaits between two reads here, and nothing may: the source client's
     // `read_timeout` counts that time too (reqwest 0.13.5), unlike the media one.
@@ -235,7 +236,7 @@ pub(super) async fn read_bytes_capped(
                 anyhow::anyhow!("{what} transport failed: {e}")
             }
         })?;
-        total = bump_capped(total, chunk.len(), max)?;
+        total = bump_capped(total, chunk.len(), max as u64)?;
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
@@ -375,16 +376,6 @@ async fn version_from(
             hash,
         })
     }
-}
-
-/// Running byte-total guard; `saturating_add` keeps a huge chunk from overflowing
-/// into a pass. Mirrors the updater's download cap.
-fn bump_capped(running: usize, add: usize, max: usize) -> anyhow::Result<usize> {
-    let next = running.saturating_add(add);
-    if next > max {
-        anyhow::bail!("response exceeds the {max}-byte cap");
-    }
-    Ok(next)
 }
 
 /// A missing `.json` manifest (classic .mjs-only plugin) is a 404; other non-2xx
