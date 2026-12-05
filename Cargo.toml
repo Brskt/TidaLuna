@@ -163,6 +163,7 @@ shiguredo_mp4 = { workspace = true }
 arc-swap = "1.9.5"
 async-trait = "0.1.92"
 gethostname = "1.1.0"
+if-addrs = "0.15.0"
 md-5 = "0.11.0"
 mdns-sd = "0.22.0"
 rustls = "0.23.46"

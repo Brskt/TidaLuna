@@ -58,8 +58,8 @@ impl ConnectManager {
             return Ok(());
         }
 
-        let (event_tx, mut event_rx) = mpsc::channel::<BrowserEvent>(64);
-        let browser = MdnsBrowser::new(event_tx, true)?;
+        let (event_tx, event_rx) = mpsc::channel::<BrowserEvent>(64);
+        let browser = MdnsBrowser::new(event_tx)?;
         let controller = self.install_controller(TidalConnectController::new(Some(browser)));
 
         // Spawn browser event polling task on the tokio runtime
@@ -71,18 +71,13 @@ impl ConnectManager {
             anyhow::bail!("Tokio runtime not available");
         };
         let _guard = rt.enter();
-        self.controller_tasks
-            .spawn("controller-browser-loop", async move {
-                while let Some(event) = event_rx.recv().await {
-                    let devices = {
-                        let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.handle_browser_event(event);
-                        guard.discovered_devices().to_vec()
-                    };
-                    // Emit to frontend - must post to CEF UI thread
-                    ipc::post_emit_with_data("connect.devices_received", &devices);
-                }
-            })?;
+        // Ends on the group's token. The controller holds the sender and this task holds the
+        // controller, which keeps the channel from ever closing.
+        let cancel = self.controller_tasks.cancel_token();
+        self.controller_tasks.spawn(
+            "controller-browser-loop",
+            relay_browser_events(ctrl, event_rx, cancel),
+        )?;
 
         crate::vprintln!("[connect] Controller initialized");
         Ok(())
@@ -218,6 +213,27 @@ impl ConnectManager {
             ctrl.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
         }
         crate::vprintln!("[connect] Shutdown complete");
+    }
+}
+
+/// Applies the browser's events to the controller and posts the list to the page, until the
+/// group's token ends it.
+async fn relay_browser_events(
+    ctrl: Arc<Mutex<TidalConnectController>>,
+    mut events: mpsc::Receiver<BrowserEvent>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    while let Some(Some(event)) = cancel.run_until_cancelled(events.recv()).await {
+        let devices = {
+            let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .handle_browser_event(event)
+                .then(|| guard.discovered_devices().to_vec())
+        };
+        // A browse replays every cached device: only a change reaches the page.
+        if let Some(devices) = devices {
+            ipc::post_emit_with_data("connect.devices_received", &devices);
+        }
     }
 }
 

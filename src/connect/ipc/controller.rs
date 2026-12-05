@@ -53,6 +53,16 @@ fn note_discovery(started: anyhow::Result<()>) {
     }
 }
 
+/// The list as it stands, for a page that may have reloaded since: the restarted browse replays
+/// devices that change nothing, and those are not posted. Sent under the controller lock; the
+/// browser loop, the list's only writer, posts its changes after it. An empty list stays unsent.
+fn post_device_snapshot(controller: &TidalConnectController) {
+    let devices = controller.discovered_devices();
+    if !devices.is_empty() {
+        super::post_emit_with_data("connect.devices_received", &devices);
+    }
+}
+
 pub(super) fn discover() {
     with_state(|state| {
         if let Some(ref mut cm) = state.connect {
@@ -61,6 +71,7 @@ pub(super) fn discover() {
             if let Some(ctrl) = cm.controller() {
                 let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
                 note_discovery(guard.start_discovery());
+                post_device_snapshot(&guard);
             }
         }
     });
@@ -83,6 +94,7 @@ pub(super) fn refresh() {
                     Err(e) => REFRESH_FAILURE
                         .failed(format_args!("[connect::ipc] Device refresh failed: {e}")),
                 }
+                post_device_snapshot(&guard);
             }
         }
     });

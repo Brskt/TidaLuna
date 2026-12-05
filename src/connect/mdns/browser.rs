@@ -1,8 +1,12 @@
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
+
 use mdns_sd::ServiceEvent;
 use tokio::sync::mpsc;
 
 use super::daemon::OwnedDaemon;
 use crate::connect::consts;
+use crate::connect::failure_latch::FailureLatch;
 use crate::connect::types::{DeviceType, MdnsDevice};
 
 pub(crate) enum BrowserEvent {
@@ -14,17 +18,15 @@ pub(crate) struct MdnsBrowser {
     daemon: OwnedDaemon,
     event_tx: mpsc::Sender<BrowserEvent>,
     browse_task: Option<tokio::task::JoinHandle<()>>,
-    filter_local: bool,
 }
 
 impl MdnsBrowser {
     /// Create with its own daemon, stopped when the browser is dropped.
-    pub fn new(event_tx: mpsc::Sender<BrowserEvent>, filter_local: bool) -> anyhow::Result<Self> {
+    pub fn new(event_tx: mpsc::Sender<BrowserEvent>) -> anyhow::Result<Self> {
         Ok(Self {
             daemon: OwnedDaemon::new()?,
             event_tx,
             browse_task: None,
-            filter_local,
         })
     }
 
@@ -34,27 +36,27 @@ impl MdnsBrowser {
 
         let receiver = self.daemon.browse(consts::MDNS_SERVICE_TYPE)?;
         let tx = self.event_tx.clone();
-        let filter_local = self.filter_local;
 
         let rt = crate::state::RT_HANDLE
             .get()
             .ok_or_else(|| anyhow::anyhow!("Tokio runtime not available"))?;
         let handle = rt.spawn(async move {
-            let local_ips = if filter_local {
-                get_local_ipv4s()
-            } else {
-                Vec::new()
-            };
+            let local_ips = local_ipv4s();
 
             while let Ok(event) = receiver.recv_async().await {
                 match event {
                     ServiceEvent::ServiceResolved(info) => {
-                        if let Some(device) = service_info_to_device(&info) {
-                            if filter_local && is_local_device(&device, &local_ips) {
-                                continue;
-                            }
-                            let _ = tx.send(BrowserEvent::DeviceFound(device)).await;
+                        if is_own(&info.get_addresses_v4(), &local_ips) {
+                            continue;
                         }
+                        // A snapshot that no longer names a way in takes a listed device off.
+                        let event = match device_from(&info) {
+                            Some(device) => BrowserEvent::DeviceFound(device),
+                            None => BrowserEvent::DeviceRemoved {
+                                fullname: info.get_fullname().to_string(),
+                            },
+                        };
+                        let _ = tx.send(event).await;
                     }
                     ServiceEvent::ServiceRemoved(_service_type, fullname) => {
                         // Use fullname as key (TXT id != instance name)
@@ -105,16 +107,35 @@ impl MdnsBrowser {
 /// fully controls these: bound their length.
 const MAX_DEVICE_FIELD_BYTES: usize = 256;
 
-fn service_info_to_device(info: &mdns_sd::ResolvedService) -> Option<MdnsDevice> {
-    let addresses: Vec<String> = info
-        .get_addresses_v4()
-        .iter()
-        .map(|ip| ip.to_string())
-        .collect();
+/// Addresses kept per device, the best first. A peer names as many as it likes, and the list
+/// travels to the page on every change.
+const MAX_ADDRESSES_PER_DEVICE: usize = 8;
 
-    if addresses.is_empty() {
+/// An address a device can be dialled at: none of `0/8`, loopback, multicast or `240/4`
+/// (broadcast included), ranges no unicast peer answers on.
+fn dialable(ip: Ipv4Addr) -> bool {
+    let first = ip.octets()[0];
+    first != 0 && first < 240 && !ip.is_loopback() && !ip.is_multicast()
+}
+
+/// The device an announcement describes, `None` when it names no way in: no dialable address,
+/// or port 0. Addresses come in a set whose order changes from one snapshot to the next; sorted,
+/// link-local last, an unchanged device compares equal and is dialled at the same address.
+fn device_from(info: &mdns_sd::ResolvedService) -> Option<MdnsDevice> {
+    let port = info.get_port();
+    if port == 0 {
         return None;
     }
+    let mut ips: Vec<Ipv4Addr> = info
+        .get_addresses_v4()
+        .into_iter()
+        .filter(|ip| dialable(*ip))
+        .collect();
+    if ips.is_empty() {
+        return None;
+    }
+    ips.sort_by_key(|ip| (ip.is_link_local(), *ip));
+    ips.truncate(MAX_ADDRESSES_PER_DEVICE);
 
     let friendly_name = crate::util::truncate_str(
         info.get_property_val_str("fn").unwrap_or("Unknown"),
@@ -128,37 +149,43 @@ fn service_info_to_device(info: &mdns_sd::ResolvedService) -> Option<MdnsDevice>
     .to_string();
 
     Some(MdnsDevice {
-        addresses,
+        addresses: ips.iter().map(Ipv4Addr::to_string).collect(),
         friendly_name,
         fullname: info.get_fullname().to_string(),
         id,
-        port: info.get_port(),
+        port,
         device_type: DeviceType::TidalConnect,
     })
 }
 
-fn get_local_ipv4s() -> Vec<String> {
-    // Use gethostname + DNS resolution as a simple cross-platform approach.
-    // On most systems, the hostname resolves to the local IPs.
-    let mut ips = Vec::new();
+/// Read at every browse start, which TIDAL's picker repeats every 7 s.
+static INTERFACES_FAILURE: FailureLatch = FailureLatch::new();
 
-    // Fallback: common local addresses
-    if let Ok(hostname) = std::net::ToSocketAddrs::to_socket_addrs(&(
-        gethostname::gethostname().to_string_lossy().to_string(),
-        0u16,
-    )) {
-        for addr in hostname {
-            if let std::net::SocketAddr::V4(v4) = addr {
-                ips.push(v4.ip().to_string());
-            }
+/// The IPv4 addresses of this machine's interfaces, as TIDAL's desktop controller reads them
+/// (`networkInterfaces()`) to keep its own receiver off its list.
+fn local_ipv4s() -> Vec<Ipv4Addr> {
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => {
+            INTERFACES_FAILURE.recovered();
+            interfaces
+                .iter()
+                .filter_map(|interface| match interface.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
+                })
+                .collect()
+        }
+        Err(e) => {
+            INTERFACES_FAILURE.failed(format_args!(
+                "[connect::mdns] Local interfaces unreadable, own receiver may be listed: {e}"
+            ));
+            Vec::new()
         }
     }
-
-    // Always include loopback
-    ips.push("127.0.0.1".to_string());
-    ips
 }
 
-fn is_local_device(device: &MdnsDevice, local_ips: &[String]) -> bool {
-    device.addresses.iter().any(|addr| local_ips.contains(addr))
+/// A receiver announced from one of this machine's own addresses: ours, or another on the same
+/// host, which TIDAL's desktop controller leaves off its list too.
+fn is_own(announced: &HashSet<Ipv4Addr>, local: &[Ipv4Addr]) -> bool {
+    local.iter().any(|ip| announced.contains(ip))
 }

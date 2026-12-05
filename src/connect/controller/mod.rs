@@ -23,17 +23,36 @@ use session::{ControllerSession, ControllerSessionEvent, EndQueue, ResumePlan};
 /// grow the list without bound by announcing many instances.
 const MAX_DISCOVERED_DEVICES: usize = 256;
 
-/// Insert `device` into `devices` deduped by `fullname`, refusing to grow past
-/// `max` entries.
-fn insert_device_capped(devices: &mut Vec<MdnsDevice>, device: MdnsDevice, max: usize) {
-    if devices.iter().any(|d| d.fullname == device.fullname) {
-        return;
+/// What an announcement did to the discovered list.
+enum DeviceUpsert {
+    Added,
+    Replaced,
+    Unchanged,
+    /// A new device met a full list. First come stays: a peer re-announcing would win any
+    /// eviction by recency.
+    ListFull,
+}
+
+/// Put `device` in `devices` under its `fullname`. Each announcement is the whole device now: a
+/// known one takes the latest in place, which a full list still allows; a new one is refused
+/// past `max` entries.
+fn insert_device_capped(
+    devices: &mut Vec<MdnsDevice>,
+    device: MdnsDevice,
+    max: usize,
+) -> DeviceUpsert {
+    if let Some(known) = devices.iter_mut().find(|d| d.fullname == device.fullname) {
+        if *known == device {
+            return DeviceUpsert::Unchanged;
+        }
+        *known = device;
+        return DeviceUpsert::Replaced;
     }
     if devices.len() >= max {
-        crate::vprintln!("[connect::controller] Discovery list full; ignoring new device");
-        return;
+        return DeviceUpsert::ListFull;
     }
     devices.push(device);
+    DeviceUpsert::Added
 }
 
 /// One report per outage of a device sending frames whose text field is not JSON, a latch for
@@ -96,6 +115,8 @@ pub(crate) struct TidalConnectController {
     token_owed: bool,
     server_info: ServerInfoLedger,
     frame_faults: FrameFaults,
+    /// One report per outage of a discovered list at its cap.
+    list_full: FailureLatch,
 }
 
 impl TidalConnectController {
@@ -116,6 +137,7 @@ impl TidalConnectController {
             token_owed: false,
             server_info: ServerInfoLedger::default(),
             frame_faults: FrameFaults::default(),
+            list_full: FailureLatch::new(),
         }
     }
 
@@ -387,24 +409,50 @@ impl TidalConnectController {
         }
     }
 
-    /// Handle a browser event (device found/removed).
+    /// `true` when the event changed the list.
     /// Uses `fullname` as the dedup/removal key (TXT id != instance name).
-    pub fn handle_browser_event(&mut self, event: BrowserEvent) {
-        match event {
+    pub fn handle_browser_event(&mut self, event: BrowserEvent) -> bool {
+        let changed = match event {
             BrowserEvent::DeviceFound(device) => {
-                insert_device_capped(&mut self.discovered_devices, device, MAX_DISCOVERED_DEVICES);
-                // Sort alphabetically by friendly_name (case-insensitive)
-                self.discovered_devices.sort_by(|a, b| {
-                    a.friendly_name
-                        .to_lowercase()
-                        .cmp(&b.friendly_name.to_lowercase())
-                });
+                match insert_device_capped(
+                    &mut self.discovered_devices,
+                    device,
+                    MAX_DISCOVERED_DEVICES,
+                ) {
+                    DeviceUpsert::Added => {
+                        self.list_full.recovered();
+                        true
+                    }
+                    DeviceUpsert::Replaced => true,
+                    DeviceUpsert::Unchanged => false,
+                    DeviceUpsert::ListFull => {
+                        self.list_full.failed(format_args!(
+                            "[connect::controller] Discovery list full ({MAX_DISCOVERED_DEVICES} entries); ignoring new devices"
+                        ));
+                        false
+                    }
+                }
             }
             BrowserEvent::DeviceRemoved { fullname } => {
+                let before = self.discovered_devices.len();
                 self.discovered_devices.retain(|d| d.fullname != fullname);
+                let removed = self.discovered_devices.len() != before;
+                if removed {
+                    self.list_full.recovered();
+                }
+                removed
             }
+        };
+        if changed {
+            // Sort alphabetically by friendly_name (case-insensitive)
+            self.discovered_devices.sort_by(|a, b| {
+                a.friendly_name
+                    .to_lowercase()
+                    .cmp(&b.friendly_name.to_lowercase())
+            });
+            self.device_changes.send_replace(());
         }
-        self.device_changes.send_replace(());
+        changed
     }
 
     /// A receiver woken by every change of the discovered list. Taken in the same lock hold as

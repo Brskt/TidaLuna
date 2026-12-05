@@ -4712,6 +4712,7 @@ dependencies = [
  "futures-util",
  "gethostname",
  "getrandom 0.4.3",
+ "if-addrs",
  "libc",
  "md-5",
  "mdns-sd",
