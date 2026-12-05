@@ -519,15 +519,27 @@ fn dispatch_playback(ctrl: &mut PlaybackController, command: &str, payload: &ser
         "stop" => ctrl.stop(),
         "seek" => {
             crate::vprintln!("[connect::playback] seek payload: {}", payload);
-            let pos = payload
-                .get("position")
-                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
-                .unwrap_or(0);
+            let Some(pos) = seek_target(payload) else {
+                crate::verr!("[connect::playback] seek refused: no position in milliseconds");
+                return;
+            };
             crate::vprintln!("[connect::playback] seek to {}ms", pos);
             ctrl.seek(pos);
         }
         _ => {}
     }
+}
+
+/// The position a seek names, in milliseconds: a number, finite and not negative. Anything else
+/// names none, rather than the start of the track.
+fn seek_target(payload: &serde_json::Value) -> Option<u64> {
+    let position = payload.get("position")?;
+    position.as_u64().or_else(|| {
+        position
+            .as_f64()
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map(|ms| ms as u64)
+    })
 }
 
 /// Push track metadata to the local frontend when a Connect receiver loads a new track.
