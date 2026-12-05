@@ -445,6 +445,8 @@ fn decode_loop(cfg: DecodeThreadConfig) {
     };
 
     let mut sample_vec: Vec<f32> = Vec::new();
+    // The resampler's output, reused across packets like `sample_vec`.
+    let mut resampled: Vec<f32> = Vec::new();
     // What a pause cut off mid-packet. It outlives the iteration that decoded it because the
     // packet is gone from the reader by then: `next_packet` returns the one after it.
     let mut carried_tail: Vec<f32> = Vec::new();
@@ -724,16 +726,12 @@ fn decode_loop(cfg: DecodeThreadConfig) {
             );
         }
 
-        let resampled: Vec<f32>;
         let samples_to_push: &[f32] = if let Some(ref mut pipe) = pipeline {
-            resampled = match pipe.process(source_samples) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = event_tx.send(DecodeEvent::Error(e));
-                    let _ = event_tx.send(DecodeEvent::Finished);
-                    return;
-                }
-            };
+            if let Err(e) = pipe.process_into(source_samples, &mut resampled) {
+                let _ = event_tx.send(DecodeEvent::Error(e));
+                let _ = event_tx.send(DecodeEvent::Finished);
+                return;
+            }
             if !first_push_logged && !resampled.is_empty() {
                 let (min, max) = resampled
                     .iter()

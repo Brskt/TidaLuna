@@ -13,6 +13,8 @@ pub(in crate::player::thread) struct AudioPipeline {
     output_channels: usize,
     accum: Vec<Vec<f32>>,
     accum_frames: usize,
+    /// One chunk's resampled output, reused: a packet allocates nothing here.
+    scratch: Vec<f32>,
 }
 
 impl AudioPipeline {
@@ -49,11 +51,15 @@ impl AudioPipeline {
         };
 
         // The accumulator stages frames for the resampler and has no second reader: rate parity
-        // leaves it unbuilt rather than holding a buffer `process` and `flush` both skip.
+        // leaves it unbuilt rather than holding a buffer `process_into` and `flush` both skip.
         let accum = if resampler.is_some() {
             vec![Vec::with_capacity(CHUNK_SIZE * 2); source_channels]
         } else {
             Vec::new()
+        };
+        let scratch = match &resampler {
+            Some(r) => vec![0.0; r.output_frames_max() * source_channels],
+            None => Vec::new(),
         };
 
         Ok(Self {
@@ -62,6 +68,7 @@ impl AudioPipeline {
             output_channels,
             accum,
             accum_frames: 0,
+            scratch,
         })
     }
 
@@ -69,10 +76,15 @@ impl AudioPipeline {
         self.resampler.is_some()
     }
 
-    /// Errors instead of dropping the chunk: a gated log paired with an unconditional drain
-    /// lets a whole track vanish under normal-looking playback.
-    pub fn process(&mut self, interleaved: &[f32]) -> Result<Vec<f32>, String> {
-        use audioadapter_buffers::direct::SequentialSliceOfVecs;
+    /// Replaces `output` with the packet's samples: cleared first, or the previous packet would
+    /// play again. Errors instead of dropping the chunk: a gated log paired with an
+    /// unconditional drain lets a whole track vanish under normal-looking playback.
+    pub fn process_into(
+        &mut self,
+        interleaved: &[f32],
+        output: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        use audioadapter_buffers::direct::{InterleavedSlice, SequentialSliceOfVecs};
 
         let Self {
             resampler,
@@ -80,34 +92,38 @@ impl AudioPipeline {
             output_channels,
             accum,
             accum_frames,
+            scratch,
         } = self;
         let (src_ch, out_ch) = (*source_channels, *output_channels);
+        output.clear();
 
         let Some(resampler) = resampler.as_mut() else {
-            let mut output = Vec::new();
-            remap_channels(interleaved, src_ch, out_ch, &mut output);
-            return Ok(output);
+            remap_channels(interleaved, src_ch, out_ch, output);
+            return Ok(());
         };
 
-        let frames = interleaved.len() / src_ch;
-        for f in 0..frames {
-            for ch in 0..src_ch {
-                accum[ch].push(interleaved[f * src_ch + ch]);
+        let frames = interleaved.chunks_exact(src_ch);
+        *accum_frames += frames.len();
+        for frame in frames {
+            for (channel, &sample) in accum.iter_mut().zip(frame) {
+                channel.push(sample);
             }
         }
-        *accum_frames += frames;
 
-        let mut output = Vec::new();
+        let scratch_frames = scratch.len() / src_ch;
         while *accum_frames >= CHUNK_SIZE {
-            let data = {
-                let adapter = SequentialSliceOfVecs::new(accum, src_ch, CHUNK_SIZE)
+            let written = {
+                let input = SequentialSliceOfVecs::new(accum, src_ch, CHUNK_SIZE)
                     .map_err(|e| format!("resampler input rejected: {e}"))?;
-                resampler
-                    .process(&adapter, None)
-                    .map_err(|e| format!("resampling failed: {e}"))?
-                    .take_data()
+                let mut out =
+                    InterleavedSlice::new_mut(scratch.as_mut_slice(), src_ch, scratch_frames)
+                        .map_err(|e| format!("resampler output rejected: {e}"))?;
+                let (_consumed, written) = resampler
+                    .process_into_buffer(&input, &mut out, None)
+                    .map_err(|e| format!("resampling failed: {e}"))?;
+                written
             };
-            remap_channels(&data, src_ch, out_ch, &mut output);
+            remap_channels(&scratch[..written * src_ch], src_ch, out_ch, output);
 
             for ch in accum.iter_mut() {
                 ch.drain(..CHUNK_SIZE);
@@ -115,7 +131,7 @@ impl AudioPipeline {
             *accum_frames -= CHUNK_SIZE;
         }
 
-        Ok(output)
+        Ok(())
     }
 
     pub fn flush(&mut self) -> Result<Vec<f32>, String> {
@@ -128,10 +144,11 @@ impl AudioPipeline {
             output_channels,
             accum,
             accum_frames,
+            ..
         } = self;
         let (src_ch, out_ch) = (*source_channels, *output_channels);
 
-        // Nothing accumulates without a resampler: `process` remaps and returns in one go.
+        // Nothing accumulates without a resampler: `process_into` remaps and returns in one go.
         let Some(resampler) = resampler.as_mut() else {
             return Ok(Vec::new());
         };
@@ -188,7 +205,7 @@ impl AudioPipeline {
     }
 }
 
-/// Free function rather than a method: `process` holds a split borrow of the accumulator
+/// Free function rather than a method: `process_into` holds a split borrow of the accumulator
 /// and the resampler, which a `&self` receiver would conflict with.
 fn remap_channels(data: &[f32], src_ch: usize, out_ch: usize, output: &mut Vec<f32>) {
     let frames = data.len() / src_ch;
@@ -199,17 +216,16 @@ fn remap_channels(data: &[f32], src_ch: usize, out_ch: usize, output: &mut Vec<f
         return;
     }
 
-    for f_idx in 0..frames {
-        for ch in 0..out_ch {
-            let sample = if ch < src_ch {
-                data[f_idx * src_ch + ch]
-            } else if src_ch == 1 {
-                data[f_idx * src_ch] // mono -> multi: duplicate
-            } else {
-                0.0 // extra channels: silence
-            };
-            output.push(sample);
-        }
+    for frame in data.chunks_exact(src_ch) {
+        // Past the source's channels: a mono source repeats, a wider one is silent.
+        let pad = if src_ch == 1 { frame[0] } else { 0.0 };
+        output.extend(
+            frame
+                .iter()
+                .copied()
+                .chain(std::iter::repeat(pad))
+                .take(out_ch),
+        );
     }
 }
 
