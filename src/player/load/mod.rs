@@ -17,10 +17,22 @@ pub(crate) use sources::{cdn_cache_status, log_response_headers};
 #[derive(Debug, PartialEq)]
 pub(crate) struct SegmentUrls(Vec<String>);
 
+/// Why a segment list is not loaded.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SegmentListFault {
+    Empty,
+    /// More than a manifest may expand to: a list named by a plugin or a LAN peer would otherwise
+    /// send as many requests as it holds.
+    TooMany(usize),
+}
+
 impl SegmentUrls {
-    /// `None` for an empty list.
-    pub(crate) fn new(urls: Vec<String>) -> Option<Self> {
-        (!urls.is_empty()).then_some(Self(urls))
+    pub(crate) fn new(urls: Vec<String>) -> Result<Self, SegmentListFault> {
+        match urls.len() {
+            0 => Err(SegmentListFault::Empty),
+            n if n > crate::player::dash::MAX_SEGMENTS => Err(SegmentListFault::TooMany(n)),
+            _ => Ok(Self(urls)),
+        }
     }
 
     fn len(&self) -> usize {

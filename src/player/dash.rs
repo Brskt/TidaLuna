@@ -31,7 +31,7 @@ pub struct DashManifest {
 /// 43 200; 10s yields 8 640), then rounds up. Shaka Player is the precedent for capping the
 /// count rather than the declared duration, at a far tighter default
 /// (`dash.initialSegmentLimit`, 1000); ExoPlayer, GPAC and ffmpeg's `dashdec` cap nothing.
-const MAX_SEGMENTS: usize = 50_000;
+pub(crate) const MAX_SEGMENTS: usize = 50_000;
 
 /// What the expansion may claim in BYTES, which the count above does not bound.
 ///

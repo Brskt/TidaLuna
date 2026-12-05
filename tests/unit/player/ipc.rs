@@ -179,7 +179,21 @@ fn a_dash_load_carries_its_track_and_is_refused_without_a_segment_or_an_init_url
             "{args:?}"
         );
     }
-    assert_eq!(SegmentUrls::new(Vec::new()), None);
+    assert_eq!(
+        SegmentUrls::new(Vec::new()),
+        Err(crate::player::SegmentListFault::Empty)
+    );
+}
+
+/// A list a peer or a plugin hands over is held to what a manifest may expand to: past it, each
+/// URL is one more request sent on their word.
+#[test]
+fn a_segment_list_past_the_manifest_bound_is_refused() {
+    let over = crate::player::dash::MAX_SEGMENTS + 1;
+    assert_eq!(
+        SegmentUrls::new(vec![String::new(); over]),
+        Err(crate::player::SegmentListFault::TooMany(over))
+    );
 }
 
 /// A blank id reads as absent (two blanks compare equal and lend a length across tracks), and

@@ -315,7 +315,7 @@ pub(crate) fn parse_player_ipc(
                 .get(1)
                 .and_then(|v| v.as_str())
                 .and_then(|s| serde_json::from_str(s).ok())
-                .and_then(SegmentUrls::new);
+                .and_then(|urls| SegmentUrls::new(urls).ok());
             let format = args.get(2).and_then(|v| v.as_str()).unwrap_or("aac");
             match segment_urls {
                 Some(segment_urls) if !init_url.is_empty() => Ok(PlayerIpc::LoadDash {
