@@ -19,7 +19,7 @@ use crate::player::asio::driver::{
     AsioDriverInfo, driver_error_message, enumerate_asio_drivers, open_candidates,
 };
 use crate::player::asio::iasio::{
-    AsioBufferInfo, AsioCallbacks, AsioChannelInfo, AsioDriver, asio_ok,
+    AsioBufferInfo, AsioCallbacks, AsioChannelInfo, AsioDriver, ase_check, asio_ok,
 };
 use crate::player::declick::{
     DECLICK_FADE_MS, RESYNC_SILENCE_MS, fade_out_wait_ms, silence_frames,
@@ -235,17 +235,15 @@ impl ControlCtx {
             }
 
             let (mut num_in, mut num_out) = (0i32, 0i32);
-            if !asio_ok(driver.get_channels(&mut num_in, &mut num_out)) {
-                return Err(AsioEvent::InitFailed("getChannels failed".into()));
-            }
+            ase_check(driver.get_channels(&mut num_in, &mut num_out))
+                .map_err(|e| AsioEvent::InitFailed(format!("getChannels failed: {e}")))?;
             if num_out < channels as i32 {
                 return Err(AsioEvent::FormatUnsupported { stream_id });
             }
 
             let (mut min, mut max, mut pref, mut gran) = (0i32, 0i32, 0i32, 0i32);
-            if !asio_ok(driver.get_buffer_size(&mut min, &mut max, &mut pref, &mut gran)) {
-                return Err(AsioEvent::InitFailed("getBufferSize failed".into()));
-            }
+            ase_check(driver.get_buffer_size(&mut min, &mut max, &mut pref, &mut gran))
+                .map_err(|e| AsioEvent::InitFailed(format!("getBufferSize failed: {e}")))?;
             let frames = pref.max(1) as usize;
 
             let mut ch_info = AsioChannelInfo {
@@ -256,9 +254,8 @@ impl ControlCtx {
                 sample_type: 0,
                 name: [0; 32],
             };
-            if !asio_ok(driver.get_channel_info(&mut ch_info)) {
-                return Err(AsioEvent::InitFailed("getChannelInfo failed".into()));
-            }
+            ase_check(driver.get_channel_info(&mut ch_info))
+                .map_err(|e| AsioEvent::InitFailed(format!("getChannelInfo failed: {e}")))?;
             let Some(dst) = AsioSampleType::from_asio(ch_info.sample_type) else {
                 return Err(AsioEvent::FormatUnsupported { stream_id });
             };
@@ -271,14 +268,13 @@ impl ControlCtx {
                     buffers: [core::ptr::null_mut(); 2],
                 })
                 .collect();
-            if !asio_ok(driver.create_buffers(
+            ase_check(driver.create_buffers(
                 infos.as_mut_ptr(),
                 channels as i32,
                 frames as i32,
                 &*self.callbacks,
-            )) {
-                return Err(AsioEvent::InitFailed("createBuffers failed".into()));
-            }
+            ))
+            .map_err(|e| AsioEvent::InitFailed(format!("createBuffers failed: {e}")))?;
 
             let mut out_buffers = [[core::ptr::null_mut::<u8>(); 2]; CHANNELS];
             for ch in 0..channels {
@@ -403,6 +399,8 @@ impl ControlCtx {
         }
     }
 
+    /// A refusal reports its event first, then idles; the player's Shared fallback shuts
+    /// this handle down.
     #[expect(clippy::too_many_arguments)]
     fn handle_start_stream(
         &mut self,
@@ -415,7 +413,7 @@ impl ControlCtx {
         start_secs: f64,
         start_paused: bool,
         consumed: Arc<AtomicU64>,
-    ) -> Result<(), ()> {
+    ) {
         let want_channels = (channels as usize).clamp(1, CHANNELS);
 
         // First stream: open the driver the switch named, else the first enumerated
@@ -425,7 +423,8 @@ impl ControlCtx {
             let candidates = open_candidates(&installed, self.requested_driver.as_deref());
             if candidates.is_empty() {
                 let _ = event_tx.send(AsioEvent::DriverNotFound);
-                return Err(());
+                self.state = AsioState::Idle;
+                return;
             }
             let mut last_error = String::new();
             for info in candidates {
@@ -443,7 +442,8 @@ impl ControlCtx {
             }
             if self.driver.is_none() {
                 let _ = event_tx.send(AsioEvent::InitFailed(last_error));
-                return Err(());
+                self.state = AsioState::Idle;
+                return;
             }
         }
 
@@ -468,7 +468,7 @@ impl ControlCtx {
                 start_paused,
                 consumed,
             );
-            return Ok(());
+            return;
         }
 
         if !self.has_buffers || format_changed {
@@ -479,7 +479,8 @@ impl ControlCtx {
                 Ok(opened) => self.install_stream(opened, format_changed, sample_rate),
                 Err(ev) => {
                     let _ = event_tx.send(ev);
-                    return Err(());
+                    self.state = AsioState::Idle;
+                    return;
                 }
             }
         } else {
@@ -527,7 +528,6 @@ impl ControlCtx {
             consumed,
         );
         self.settle_transport(start_paused, event_tx);
-        Ok(())
     }
 
     /// Adopt a stream's logical identity: ids, format, position baseline, per-stream
@@ -799,9 +799,10 @@ impl ControlCtx {
             }
             if let Some(ref driver) = self.driver {
                 // SAFETY: live driver with buffers created; ASIOStart restarts the clock.
-                if !asio_ok(unsafe { driver.start() }) {
-                    let _ =
-                        event_tx.send(AsioEvent::InitFailed("ASIOStart (resume) failed".into()));
+                if let Err(e) = ase_check(unsafe { driver.start() }) {
+                    let _ = event_tx.send(AsioEvent::InitFailed(format!(
+                        "ASIOStart (resume) failed: {e}"
+                    )));
                     self.dispose_stream();
                     self.state = AsioState::Idle;
                     return;
@@ -894,8 +895,8 @@ impl ControlCtx {
         if let Some(ref driver) = self.driver {
             // SAFETY: createBuffers installed our callbacks + STREAM_CTX, and the ring
             // holds a pre-fill cushion (or we timed out waiting for one).
-            if !asio_ok(unsafe { driver.start() }) {
-                let _ = event_tx.send(AsioEvent::InitFailed("ASIOStart failed".into()));
+            if let Err(e) = ase_check(unsafe { driver.start() }) {
+                let _ = event_tx.send(AsioEvent::InitFailed(format!("ASIOStart failed: {e}")));
                 self.dispose_stream();
                 self.pending_start = false;
                 self.pending_since = None;
@@ -1093,8 +1094,8 @@ impl ControlCtx {
                         deadline,
                         start_paused,
                     };
-                } else if self
-                    .handle_start_stream(
+                } else {
+                    self.handle_start_stream(
                         event_tx,
                         stream_id,
                         opened_under,
@@ -1104,12 +1105,7 @@ impl ControlCtx {
                         start_secs,
                         start_paused,
                         consumed,
-                    )
-                    .is_err()
-                {
-                    // The error event triggers the player's Shared fallback, which
-                    // shuts this handle down; idle until then.
-                    self.state = AsioState::Idle;
+                    );
                 }
             }
             AsioCommand::PushPcm { stream_id, samples } => self.handle_push_pcm(stream_id, samples),
@@ -1431,8 +1427,8 @@ fn try_open_driver(info: &AsioDriverInfo) -> Result<AsioDriver, String> {
     }
     let (mut ins, mut outs) = (0i32, 0i32);
     // SAFETY: the driver is initialised and both out-params outlive the call.
-    if !asio_ok(unsafe { driver.get_channels(&mut ins, &mut outs) }) {
-        return Err("getChannels failed".into());
+    if let Err(code) = ase_check(unsafe { driver.get_channels(&mut ins, &mut outs) }) {
+        return Err(format!("getChannels failed: {code}"));
     }
     if outs <= 0 {
         return Err(format!("no output channels ({ins} in / {outs} out)"));

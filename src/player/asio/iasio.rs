@@ -29,9 +29,45 @@ pub(crate) type AsioSampleType = i32;
 
 pub(crate) const ASE_OK: AsioError = 0;
 
+const ASE_NOT_PRESENT: AsioError = -1000;
+const ASE_HW_MALFUNCTION: AsioError = -999;
+const ASE_INVALID_PARAMETER: AsioError = -998;
+const ASE_INVALID_MODE: AsioError = -997;
+const ASE_SP_NOT_ADVANCING: AsioError = -996;
+const ASE_NO_CLOCK: AsioError = -995;
+const ASE_NO_MEMORY: AsioError = -994;
+
 /// True if an `ASIOError` indicates success.
 pub(crate) fn asio_ok(err: AsioError) -> bool {
     err == ASE_OK
+}
+
+/// An `ASIOError` under its `asio.h` name, for messages.
+pub(crate) struct AseCode(pub AsioError);
+
+impl core::fmt::Display for AseCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let name = match self.0 {
+            ASE_NOT_PRESENT => "ASE_NotPresent",
+            ASE_HW_MALFUNCTION => "ASE_HWMalfunction",
+            ASE_INVALID_PARAMETER => "ASE_InvalidParameter",
+            ASE_INVALID_MODE => "ASE_InvalidMode",
+            ASE_SP_NOT_ADVANCING => "ASE_SPNotAdvancing",
+            ASE_NO_CLOCK => "ASE_NoClock",
+            ASE_NO_MEMORY => "ASE_NoMemory",
+            code => return write!(f, "ASE code {code}"),
+        };
+        write!(f, "{name} ({})", self.0)
+    }
+}
+
+/// `Ok` for `ASE_OK`, else the failing code.
+pub(crate) fn ase_check(err: AsioError) -> Result<(), AseCode> {
+    if err == ASE_OK {
+        Ok(())
+    } else {
+        Err(AseCode(err))
+    }
 }
 
 // 64-bit split types: Windows uses {hi, lo}, not a native i64.
