@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::player::dash_fixture::{AAC_FRAME, Durations, SEGMENTS, dash_track_primed};
+use crate::util::mp4_samples::sample_bytes;
 use shiguredo_mp4::demux::Mp4FileDemuxer;
+use std::io::Cursor;
 
 /// Fills every `mdat` of `file` with bytes that differ per position, and returns them in file
 /// order: the fixture's zero filler could not tell one sample from another.
@@ -32,7 +34,14 @@ fn a_remux_keeps_every_sample_the_length_and_the_encoder_delay() {
     let payload = stamp_payloads(&mut source);
     let udta = b"\0\0\0\x08free".to_vec();
 
-    let out = to_progressive(&source, Some(udta.clone())).unwrap();
+    let mut out = Vec::new();
+    to_progressive(
+        &mut Cursor::new(&source),
+        source.len() as u64,
+        Some(udta.clone()),
+        &mut out,
+    )
+    .unwrap();
 
     let mut demuxer = Mp4FileDemuxer::new();
     demuxer.handle_input(Input {
@@ -52,7 +61,10 @@ fn a_remux_keeps_every_sample_the_length_and_the_encoder_delay() {
     assert_eq!(count, frames as usize);
     assert_eq!(ticks, u64::from(frames * AAC_FRAME));
 
-    let (moov, _) = MoovBox::decode(top_level_box(&out, b"moov").unwrap()).unwrap();
+    let moov = top_level_box(&mut Cursor::new(&out), out.len() as u64, b"moov")
+        .unwrap()
+        .unwrap();
+    let (moov, _) = MoovBox::decode(&moov).unwrap();
     let movie = u64::from(moov.mvhd_box.timescale.get());
     let media = u64::from(moov.trak_boxes[0].mdia_box.mdhd_box.timescale.get());
     let presentation = ((ticks - u64::from(PRIMING)) * movie + media / 2) / media;

@@ -12,6 +12,30 @@ fn minimal_flac() -> Vec<u8> {
     v
 }
 
+/// `stream` through [`FlacStream`] whole, as the download writes it: `Err` when it is no FLAC.
+fn retag(
+    stream: Vec<u8>,
+    comments: &[(String, String)],
+    picture: Option<Picture>,
+) -> anyhow::Result<Vec<u8>> {
+    retag_in_chunks(&stream, comments, picture, stream.len().max(1))
+}
+
+fn retag_in_chunks(
+    stream: &[u8],
+    comments: &[(String, String)],
+    picture: Option<Picture>,
+    chunk: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut parsed = FlacStream::new(Some(NewBlocks::new(comments, picture)?));
+    let mut out = Vec::new();
+    for part in stream.chunks(chunk) {
+        parsed.feed(part, &mut out)?;
+    }
+    anyhow::ensure!(parsed.is_complete(), "not a FLAC stream");
+    Ok(out)
+}
+
 fn comments() -> Vec<(String, String)> {
     vec![
         ("TITLE".to_string(), "Song".to_string()),
@@ -109,6 +133,47 @@ fn a_second_pass_replaces_the_blocks_instead_of_stacking_them() {
     let blocks = chain(&twice);
     assert_eq!(blocks.iter().filter(|b| b.0 == VORBIS_COMMENT).count(), 1);
     assert_eq!(blocks.iter().filter(|b| b.0 == PICTURE).count(), 1);
+}
+
+/// A block of `block_type` and `len` bytes of `fill`, flagged last or not.
+fn block(block_type: u8, last: bool, len: usize, fill: u8) -> Vec<u8> {
+    let mut out = vec![block_type | if last { 0x80 } else { 0 }];
+    out.extend_from_slice(&(len as u32).to_be_bytes()[1..]);
+    out.extend(std::iter::repeat_n(fill, len));
+    out
+}
+
+/// The network splits the track anywhere, a block header included. Every split writes the same
+/// file.
+#[test]
+fn a_track_retagged_as_it_arrives_is_the_same_file_however_it_is_split() {
+    let mut stream = b"fLaC".to_vec();
+    stream.extend(block(0, false, 34, 0x11));
+    stream.extend(block(3, false, 18, 0x33));
+    stream.extend(block(VORBIS_COMMENT, false, 9, 0x44));
+    stream.extend(block(PICTURE, false, 5, 0x66));
+    stream.extend(block(1, true, 7, 0x00));
+    let frames: Vec<u8> = (0..50u8).collect();
+    stream.extend_from_slice(&frames);
+    let pic = || Picture {
+        mime: "image/png".to_string(),
+        data: vec![1, 2, 3],
+    };
+
+    let mut expected = b"fLaC".to_vec();
+    expected.extend(block(0, false, 34, 0x11));
+    expected.extend(block(3, false, 18, 0x33));
+    expected.extend(block(1, false, 7, 0x00));
+    NewBlocks::new(&comments(), Some(pic()))
+        .unwrap()
+        .write(&mut expected)
+        .unwrap();
+    expected.extend_from_slice(&frames);
+
+    for chunk in 1..=stream.len() {
+        let out = retag_in_chunks(&stream, &comments(), Some(pic()), chunk).unwrap();
+        assert_eq!(out, expected, "split every {chunk} bytes");
+    }
 }
 
 #[test]
