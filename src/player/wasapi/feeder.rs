@@ -202,7 +202,7 @@ pub(in crate::player) fn stream_flac_reader_to_wasapi(
     // seeks that follow carry their own on the channel.
     seek_gen_id: u32,
     start_paused: bool,
-    seek_rx: mpsc::Receiver<(f64, u32)>,
+    seek_rx: mpsc::Receiver<crate::player::seek_request::SeekRequest>,
     consumed: Arc<AtomicU64>,
     gains: crate::player::normalization::TrackGains,
 ) -> Result<(), String> {

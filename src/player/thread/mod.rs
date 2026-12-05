@@ -276,7 +276,7 @@ pub(super) struct PlayerThread<F> {
     exclusive_stream_cancel: Option<Arc<AtomicBool>>,
     // Sender to the live exclusive decoder for in-place seeks (no respawn).
     #[cfg(target_os = "windows")]
-    exclusive_seek_tx: Option<mpsc::Sender<(f64, u32)>>,
+    exclusive_seek_tx: Option<mpsc::Sender<crate::player::seek_request::SeekRequest>>,
     // Live exclusive stream id: scopes Play/Pause to the adopted stream (mirrors
     // current_asio_stream_id): a premature or stale command cannot act on the
     // old render context.
@@ -316,7 +316,7 @@ pub(super) struct PlayerThread<F> {
     asio_stream_cancel: Option<Arc<AtomicBool>>,
     // Sender to the live ASIO decoder for in-place seeks (no respawn).
     #[cfg(target_os = "windows")]
-    asio_seek_tx: Option<mpsc::Sender<(f64, u32)>>,
+    asio_seek_tx: Option<mpsc::Sender<crate::player::seek_request::SeekRequest>>,
     // The live ASIO decoder's stream_id; gates stale Stopped/Completed events (from a
     // superseded stream): they cannot null a newer track's has_track.
     #[cfg(target_os = "windows")]

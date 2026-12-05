@@ -12,6 +12,7 @@ use symphonia::core::codecs::audio::AudioCodecParameters;
 use super::{Closed, Feed, FeedSink, run};
 use crate::player::buffer::RamBuffer;
 use crate::player::packet_failure::PacketFailure;
+use crate::player::seek_request::SeekRequest;
 use crate::player::thread::wav_fixture::wav_s16_mono;
 
 const RATE: u32 = 44_100;
@@ -94,7 +95,7 @@ impl FeedSink for FakeSink {
 /// The loop on its own thread, as the engines spawn it, over a short complete WAV.
 struct Feeding {
     seen: mpsc::Receiver<Seen>,
-    seek_tx: mpsc::Sender<(f64, u32)>,
+    seek_tx: mpsc::Sender<SeekRequest>,
     thread: JoinHandle<Result<(), String>>,
 }
 
@@ -175,7 +176,13 @@ fn a_seek_after_eof_plays_the_stream_again() {
     assert_eq!(end, Seen::EndStream);
     assert!(played > 0, "the source decoded to nothing");
 
-    feeding.seek_tx.send((0.0, 7)).unwrap();
+    feeding
+        .seek_tx
+        .send(SeekRequest {
+            secs: 0.0,
+            gen_id: 7,
+        })
+        .unwrap();
     assert_eq!(
         feeding.next(),
         (
@@ -200,7 +207,13 @@ fn an_out_of_range_seek_is_refused_not_dropped() {
     feeding.assert_started();
     assert_eq!(feeding.next().0, Seen::EndStream);
 
-    feeding.seek_tx.send((f64::MAX, 9)).unwrap();
+    feeding
+        .seek_tx
+        .send(SeekRequest {
+            secs: f64::MAX,
+            gen_id: 9,
+        })
+        .unwrap();
     assert_eq!(feeding.next(), (Seen::SeekFailed { gen_id: 9 }, 0));
     assert_eq!(
         feeding.next(),

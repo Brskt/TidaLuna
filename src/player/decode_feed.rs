@@ -15,7 +15,8 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::player::buffer::RamBuffer;
 use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
-use crate::player::throttle::{DECODE_AHEAD_SECS, throttle_decode_ahead};
+use crate::player::seek_request::{Attempt, Miss, PendingSeek, SeekRequest};
+use crate::player::throttle::{DECODE_AHEAD_SECS, Throttled, throttle_decode_ahead};
 
 /// What the loop tells the backend; each sink maps it onto its own command enum.
 pub(super) enum Feed {
@@ -95,7 +96,7 @@ pub(super) fn run<S: FeedSink>(
     // Identity of the initial seek, minted by the spawn alongside `stream_id`; the live
     // seeks that follow carry their own on the channel.
     seek_gen_id: u32,
-    seek_rx: &mpsc::Receiver<(f64, u32)>,
+    seek_rx: &mpsc::Receiver<SeekRequest>,
     consumed: &AtomicU64,
 ) -> Result<(), String> {
     let tag = S::TAG;
@@ -166,12 +167,10 @@ pub(super) fn run<S: FeedSink>(
     // (mirrors do_decode_seek). On success re-base the backend via ResetForSeek; on
     // failure (offset not yet downloaded) seed an initial seek the decode loop
     // retries, rather than playing from 0.
-    let mut pending_initial_seek: Option<(f64, u32)> = None;
-    let mut was_initial_seek = false;
+    let mut pending = PendingSeek::Idle;
     if let Some(t) = seek_to
         && t > 0.0
     {
-        was_initial_seek = true;
         if let Some(time_pos) = symphonia::core::units::Time::try_from_secs_f64(t) {
             match format_reader.seek(
                 symphonia::core::formats::SeekMode::Coarse,
@@ -181,8 +180,6 @@ pub(super) fn run<S: FeedSink>(
                 },
             ) {
                 Ok(seeked) => {
-                    // Settled: a later live-seek failure must not re-arm an initial retry.
-                    was_initial_seek = false;
                     let actual = if sample_rate > 0 {
                         seeked.actual_ts.get() as f64 / sample_rate as f64
                     } else {
@@ -201,14 +198,16 @@ pub(super) fn run<S: FeedSink>(
                 }
                 Err(e) => {
                     crate::vprintln!("{tag} decoder seek to {t:.1}s failed, will retry: {e}");
-                    pending_initial_seek = Some((t, seek_gen_id));
+                    pending = PendingSeek::Retry(SeekRequest {
+                        secs: t,
+                        gen_id: seek_gen_id,
+                    });
                 }
             }
         } else {
             // A target that `Time` cannot represent will not become representable: refuse it
             // rather than arm a retry that can only fail the same way.
             crate::vprintln!("{tag} decoder seek to {t:.1}s is out of range");
-            was_initial_seek = false;
             if sink
                 .send(Feed::SeekFailed {
                     gen_id: seek_gen_id,
@@ -251,42 +250,37 @@ pub(super) fn run<S: FeedSink>(
             return Ok(());
         }
 
-        if throttle_decode_ahead(
-            sent,
-            consumed,
-            throttle_hi,
-            cancel,
-            seek_rx,
-            &mut pending_initial_seek,
-            &mut was_initial_seek,
-        ) {
-            return Ok(());
+        match throttle_decode_ahead(sent, consumed, throttle_hi, cancel, seek_rx, &pending) {
+            Throttled::Cancelled => return Ok(()),
+            Throttled::Seek(request) => pending.live(request),
+            Throttled::Proceed => {}
         }
 
         // Apply the pending seek in place (no re-probe), mirroring do_decode_seek.
         // Start from a seeded initial seek, then let a newer live seek win. On
         // success the backend flushes between old and new PCM (channel order is the
         // epoch); a failed initial seek re-seeds for a later retry.
-        let mut pending_seek = pending_initial_seek.take();
-        while let Ok(t) = seek_rx.try_recv() {
-            pending_seek = Some(t);
-            was_initial_seek = false;
+        let mut attempt = pending.take();
+        while let Ok(request) = seek_rx.try_recv() {
+            attempt = Some(Attempt::live(request));
         }
         // Answered here rather than in the chain below: a failed conversion makes that
         // chain fall through as a whole, dropping the seek with no reply at all.
-        if let Some((t, gen_id)) = pending_seek
-            && symphonia::core::units::Time::try_from_secs_f64(t).is_none()
+        if let Some(a) = &attempt
+            && symphonia::core::units::Time::try_from_secs_f64(a.request.secs).is_none()
         {
+            let SeekRequest { secs: t, gen_id } = a.request;
             crate::vprintln!("{tag} live seek to {t:.1}s is out of range");
-            pending_seek = None;
-            was_initial_seek = false;
+            attempt = None;
             if sink.send(Feed::SeekFailed { gen_id }).is_err() {
                 return Ok(());
             }
         }
-        if let Some((t, gen_id)) = pending_seek
-            && let Some(time_pos) = symphonia::core::units::Time::try_from_secs_f64(t)
+        if let Some(attempt) = attempt
+            && let Some(time_pos) =
+                symphonia::core::units::Time::try_from_secs_f64(attempt.request.secs)
         {
+            let SeekRequest { secs: t, gen_id } = attempt.request;
             match format_reader.seek(
                 symphonia::core::formats::SeekMode::Coarse,
                 symphonia::core::formats::SeekTo::Time {
@@ -296,7 +290,6 @@ pub(super) fn run<S: FeedSink>(
             ) {
                 Ok(seeked) => {
                     decoder.reset();
-                    was_initial_seek = false;
                     let actual = if sample_rate > 0 {
                         seeked.actual_ts.get() as f64 / sample_rate as f64
                     } else {
@@ -315,10 +308,18 @@ pub(super) fn run<S: FeedSink>(
                 }
                 Err(e) => {
                     crate::vprintln!("{tag} live seek to {t:.1}s failed: {e}");
-                    if was_initial_seek {
-                        pending_initial_seek = Some((t, gen_id));
-                    } else if sink.send(Feed::SeekFailed { gen_id }).is_err() {
-                        return Ok(());
+                    match attempt.miss() {
+                        Miss::Retry(request) => pending = PendingSeek::Retry(request),
+                        Miss::Refuse(request) => {
+                            if sink
+                                .send(Feed::SeekFailed {
+                                    gen_id: request.gen_id,
+                                })
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
@@ -343,9 +344,8 @@ pub(super) fn run<S: FeedSink>(
                 // stores `cancel` then drops the sender, and natural completion
                 // just drops it. Either way nobody can seek this stream again.
                 match seek_rx.recv() {
-                    Ok(t) => {
-                        pending_initial_seek = Some(t);
-                        was_initial_seek = false;
+                    Ok(request) => {
+                        pending.live(request);
                         continue;
                     }
                     Err(_) => return Ok(()),

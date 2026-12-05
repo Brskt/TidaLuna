@@ -755,7 +755,7 @@ fn an_exclusive_seek_pins_and_announces_only_once_dispatched() {
     h.player.exclusive_seek_tx = Some(tx);
     h.player.handle_seek(45.0);
 
-    assert_eq!(rx.try_recv().ok().map(|(target, _gen)| target), Some(45.0));
+    assert_eq!(rx.try_recv().ok().map(|r| r.secs), Some(45.0));
     assert!(h.player.seeking);
     assert_eq!(h.player.seek_target, Some(45.0));
     assert_eq!(
@@ -815,7 +815,7 @@ fn an_asio_seek_pins_and_announces_only_once_dispatched() {
     h.player.asio_seek_tx = Some(tx);
     h.player.handle_seek(45.0);
 
-    assert_eq!(rx.try_recv().ok().map(|(target, _gen)| target), Some(45.0));
+    assert_eq!(rx.try_recv().ok().map(|r| r.secs), Some(45.0));
     assert!(h.player.seeking);
     assert_eq!(h.player.seek_target, Some(45.0));
     assert_eq!(

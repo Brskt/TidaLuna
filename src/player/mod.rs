@@ -23,6 +23,9 @@ pub(crate) mod normalization;
 mod packet_failure;
 mod protocol;
 mod resume;
+// The seek state the shared bypass decode loop keeps, compiled wherever that loop is.
+#[cfg(any(target_os = "windows", test))]
+mod seek_request;
 mod thread;
 // Compiled under test too: the shared decode loop's tests run it on every host.
 #[cfg(any(target_os = "windows", test))]

@@ -7,6 +7,8 @@ use cpal::traits::StreamTrait;
 #[cfg(target_os = "windows")]
 use crate::player::asio::host::AsioCommand;
 #[cfg(target_os = "windows")]
+use crate::player::seek_request::SeekRequest;
+#[cfg(target_os = "windows")]
 use crate::player::wasapi::ExclusiveCommand;
 
 /// The defined outcomes of a `player.play`, given the player's current state.
@@ -185,10 +187,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // a queued seek can outlive its decoder, and a park leaves none at all.
                     let target = seek_time.max(0.0);
                     let gen_id = self.next_seek_gen();
-                    let dispatched = self
-                        .asio_seek_tx
-                        .as_ref()
-                        .is_some_and(|tx| tx.send((seek_time, gen_id)).is_ok());
+                    let dispatched = self.asio_seek_tx.as_ref().is_some_and(|tx| {
+                        tx.send(SeekRequest {
+                            secs: seek_time,
+                            gen_id,
+                        })
+                        .is_ok()
+                    });
                     if dispatched {
                         self.last_asio_pos = Some(target);
                         (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
@@ -241,10 +246,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // nothing, and presence alone reads as success.
                     let target = seek_time.max(0.0);
                     let gen_id = self.next_seek_gen();
-                    let dispatched = self
-                        .exclusive_seek_tx
-                        .as_ref()
-                        .is_some_and(|tx| tx.send((seek_time, gen_id)).is_ok());
+                    let dispatched = self.exclusive_seek_tx.as_ref().is_some_and(|tx| {
+                        tx.send(SeekRequest {
+                            secs: seek_time,
+                            gen_id,
+                        })
+                        .is_ok()
+                    });
                     if dispatched {
                         self.last_exclusive_pos = Some(target);
                         (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
@@ -566,10 +574,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // a target the decoder never received. Seeks in place and signals the
                     // control thread to flush the ring (ResetForSeek).
                     let gen_id = self.next_seek_gen();
-                    let dispatched = self
-                        .asio_seek_tx
-                        .as_ref()
-                        .is_some_and(|tx| tx.send((latest_time, gen_id)).is_ok());
+                    let dispatched = self.asio_seek_tx.as_ref().is_some_and(|tx| {
+                        tx.send(SeekRequest {
+                            secs: latest_time,
+                            gen_id,
+                        })
+                        .is_ok()
+                    });
                     if dispatched {
                         let target = latest_time.max(0.0);
                         self.last_asio_pos = Some(target);
@@ -611,10 +622,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // target that never converges and nothing clears. Seeks in place (no
                     // respawn or re-probe) and signals the render to flush.
                     let gen_id = self.next_seek_gen();
-                    let dispatched = self
-                        .exclusive_seek_tx
-                        .as_ref()
-                        .is_some_and(|tx| tx.send((latest_time, gen_id)).is_ok());
+                    let dispatched = self.exclusive_seek_tx.as_ref().is_some_and(|tx| {
+                        tx.send(SeekRequest {
+                            secs: latest_time,
+                            gen_id,
+                        })
+                        .is_ok()
+                    });
                     if dispatched {
                         let target = latest_time.max(0.0);
                         // Cover the window before the decoder's first post-seek
