@@ -2,7 +2,7 @@ use super::{seek_ack_is_current, verdict_names_current_stream};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::thread::PlayerThread;
 use crate::player::thread::playback::{relays_backend_state, stream_state_seq};
-use crate::player::wasapi::ExclusiveEvent;
+use crate::player::wasapi::{EndpointFailure, ExclusiveEvent};
 use crate::player::{
     DeviceErrorKind, EXCLUSIVE_STREAM_SEQ, MediaErrorCode, PlaybackState, PlayerEvent, wasapi,
 };
@@ -286,16 +286,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                 self.duration_announced = true;
                             }
                         }
+                        // No shared replay: it would open the same gone device and report it a
+                        // second time. Answered as a device gone at open, which settles the load.
                         ExclusiveEvent::DeviceNotFound(e) => {
                             crate::vprintln!("[WASAPI] Device not found: {e}");
-                            if let Some(cancel) = self.exclusive_stream_cancel.take() {
-                                cancel.store(true, Relaxed);
-                            }
-                            self.is_exclusive_mode = false;
-                            // No shared replay: it would open the same gone device and report
-                            // it a second time. The page stops on `devicenotfound` by itself.
-                            self.release_failed_exclusive_track();
-                            (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::NotFound));
+                            self.end_stream_on_lost_endpoint(LostEndpoint::GoneAtOpen);
                         }
                         ExclusiveEvent::InitFailed(e) => {
                             crate::vprintln!(
@@ -351,6 +346,33 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             (self.callback)(PlayerEvent::DeviceError(kind));
                             self.rearm_shared_after_exclusive_failure(kind);
                         }
+                        ExclusiveEvent::EndpointFailed(failure) => match failure {
+                            // The device went while the stream played: paused and reported once.
+                            // No shared replay: it would open the same gone device.
+                            EndpointFailure::Lost(loss) => {
+                                crate::vprintln!(
+                                    "[WASAPI] exclusive endpoint lost ({loss:?}): paused, no shared replay"
+                                );
+                                self.end_stream_on_lost_endpoint(LostEndpoint::LostInPlay);
+                            }
+                            // Gone before the stream opened: the shared open's NotFound, which
+                            // ends the track and stays terminal for the page.
+                            EndpointFailure::GoneAtOpen(e) => {
+                                crate::vprintln!("[WASAPI] exclusive endpoint gone at open: {e}");
+                                self.end_stream_on_lost_endpoint(LostEndpoint::GoneAtOpen);
+                            }
+                            EndpointFailure::Broken(e) => {
+                                crate::verr!("[WASAPI] endpoint failed, re-arming shared: {e}");
+                                super::super::retire_reader(
+                                    &mut self.exclusive_stream_cancel,
+                                    self.current_buffer.as_ref(),
+                                );
+                                self.is_exclusive_mode = false;
+                                let kind = DeviceErrorKind::Unknown;
+                                (self.callback)(PlayerEvent::DeviceError(kind));
+                                self.rearm_shared_after_exclusive_failure(kind);
+                            }
+                        },
                     }
                 }
             }
@@ -460,5 +482,68 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // ASIO twin keeps its id: no ASIO refusal ends its control thread.
         self.current_exclusive_stream_id = None;
         (had_track, was_playing)
+    }
+
+    /// The endpoint ended the stream and the render is gone. The page hears why after the pause
+    /// the render owed it; the rest is settled once the mode is cleared.
+    fn end_stream_on_lost_endpoint(&mut self, lost: LostEndpoint) {
+        super::super::retire_reader(
+            &mut self.exclusive_stream_cancel,
+            self.current_buffer.as_ref(),
+        );
+        // True while a load's stream never opened: only the render's Duration, sent at
+        // adoption, clears it, and until then load() still awaits a length.
+        let owes_length = !self.duration_announced;
+        if self.is_playing && !owes_length {
+            (self.callback)(PlayerEvent::StateChange(
+                PlaybackState::Paused,
+                self.current_seq,
+            ));
+        }
+        // Before the mode clears: the pause bookkeeping and the default reopen read it.
+        match lost {
+            LostEndpoint::GoneAtOpen => self.report_gone_at_open(),
+            LostEndpoint::LostInPlay => self.handle_device_lost(),
+        }
+        self.is_exclusive_mode = false;
+        self.settle_seek_on_release();
+        let (had_track, _) = self.release_failed_exclusive_track();
+        if owes_length && had_track {
+            self.end_failed_track(
+                "the exclusive output was lost before the stream opened".into(),
+                MediaErrorCode::UnreadableFile,
+                Some(lost.kind()),
+            );
+        } else {
+            // Left set, a same-track reload is skipped as idempotent with nothing to resume.
+            self.set_committed_track(None);
+        }
+    }
+
+    /// A device gone at open is reported as the shared open reports it: NotFound once. Unlike
+    /// a loss in play it lists no devices and arms no default reopen.
+    fn report_gone_at_open(&mut self) {
+        if self.is_playing {
+            self.handle_pause();
+        }
+        (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::NotFound));
+    }
+}
+
+/// How the exclusive endpoint went, which decides what the page hears.
+#[derive(Clone, Copy)]
+enum LostEndpoint {
+    /// Before the stream opened: NotFound once, as the shared open reports it.
+    GoneAtOpen,
+    /// While the stream played: a device loss, which arms the default reopen.
+    LostInPlay,
+}
+
+impl LostEndpoint {
+    fn kind(self) -> DeviceErrorKind {
+        match self {
+            Self::GoneAtOpen => DeviceErrorKind::NotFound,
+            Self::LostInPlay => DeviceErrorKind::Disconnected,
+        }
     }
 }

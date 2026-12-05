@@ -1,13 +1,16 @@
-use std::sync::mpsc;
-
 use cpal::traits::DeviceTrait;
 
 use wasapi::{
-    AudioClient, AudioRenderClient, DeviceEnumerator, Direction, Handle, SampleType, StreamMode,
-    WaveFormat, calculate_period_100ns,
+    AudioClient, AudioRenderClient, DeviceEnumerator, DeviceState, Direction, Handle, SampleType,
+    StreamMode, WasapiError, WaveFormat, calculate_period_100ns,
+};
+use windows::Win32::Media::Audio::{
+    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_ENDPOINT_CREATE_FAILED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
 };
 
 use super::ExclusiveEvent;
+use super::fault::{EndpointFailure, hresult};
 use super::render::timed_endpoint;
 use crate::player::thread::output::{find_output_device, is_default_selector};
 
@@ -96,12 +99,216 @@ pub(super) fn init_exclusive_client(
     Ok((enumerator, device))
 }
 
+/// Why no exclusive stream opened. The variant is the decision the player acts on; nothing
+/// re-reads error text to recover it.
+enum OpenFailure {
+    /// AUDCLNT_E_DEVICE_IN_USE: another process holds the endpoint. Transient.
+    InUse(WasapiError),
+    /// AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: the Windows toggle is off. Every candidate
+    /// says the same, and probing stops.
+    ExclusiveDisabled(WasapiError),
+    /// Every candidate was refused: this track's format has no exclusive shape.
+    NoFormat,
+    /// The call reported the device gone and the endpoint is not Active.
+    Gone(WasapiError),
+    /// Any other failure, with the step that raised it.
+    Other {
+        step: &'static str,
+        error: WasapiError,
+    },
+}
+
+impl OpenFailure {
+    /// The one event this failure becomes. `stream_id` only scopes `NoFormat`.
+    fn into_event(self, stream_id: u32) -> ExclusiveEvent {
+        match self {
+            Self::InUse(e) => ExclusiveEvent::DeviceLocked(e.to_string()),
+            // Per-track: exclusive itself works for other rates. The track plays shared and
+            // exclusive stays on, unlike the device-wide ExclusiveModeNotAllowed.
+            Self::NoFormat => ExclusiveEvent::FormatUnsupported { stream_id },
+            Self::ExclusiveDisabled(e) => ExclusiveEvent::InitFailed(e.to_string()),
+            Self::Gone(e) => {
+                ExclusiveEvent::EndpointFailed(EndpointFailure::GoneAtOpen(e.to_string()))
+            }
+            Self::Other { step, error } => ExclusiveEvent::InitFailed(format!("{step}: {error}")),
+        }
+    }
+}
+
+impl std::fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InUse(e) => write!(f, "device in use: {e}"),
+            Self::ExclusiveDisabled(e) => write!(f, "exclusive mode not allowed: {e}"),
+            Self::NoFormat => f.write_str("no compatible exclusive format found"),
+            Self::Gone(e) => write!(f, "device gone: {e}"),
+            Self::Other { step, error } => write!(f, "{step}: {error}"),
+        }
+    }
+}
+
+/// What a refused `initialize` means for the candidate loop. Applied to the first refusal and
+/// to the realigned retry's.
+enum InitVerdict {
+    /// The driver wants another buffer size: retry once at the size it reports.
+    Realign(WasapiError),
+    Abort(OpenFailure),
+    /// This candidate only: log it and try the next.
+    Refused(WasapiError),
+}
+
+fn judge_init(e: WasapiError) -> InitVerdict {
+    match hresult(&e) {
+        Some(AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) => InitVerdict::Realign(e),
+        Some(AUDCLNT_E_DEVICE_IN_USE) => InitVerdict::Abort(OpenFailure::InUse(e)),
+        Some(AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) => {
+            InitVerdict::Abort(OpenFailure::ExclusiveDisabled(e))
+        }
+        _ => InitVerdict::Refused(e),
+    }
+}
+
+/// The two codes an unplug or a disable raises at open. A driver that cannot configure one
+/// candidate returns them too; only an endpoint that is not Active makes them a loss.
+fn gone_at_open(device: &wasapi::Device, e: &WasapiError) -> bool {
+    matches!(
+        hresult(e),
+        Some(AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_ENDPOINT_CREATE_FAILED)
+    ) && !matches!(device.get_state(), Ok(DeviceState::Active))
+}
+
+/// A failed open step: gone when the code says so and the endpoint confirms it.
+fn failed_at(device: &wasapi::Device, step: &'static str, error: WasapiError) -> OpenFailure {
+    if gone_at_open(device, &error) {
+        OpenFailure::Gone(error)
+    } else {
+        OpenFailure::Other { step, error }
+    }
+}
+
+/// A candidate the driver refused: logged and skipped, unless the endpoint itself is gone.
+fn refusal(device: &wasapi::Device, e: WasapiError) -> Result<WasapiError, OpenFailure> {
+    if gone_at_open(device, &e) {
+        Err(OpenFailure::Gone(e))
+    } else {
+        Ok(e)
+    }
+}
+
+/// Logs the abort the loop ends on and hands the failure back.
+fn abort(failure: OpenFailure, label: &str, untried: usize) -> OpenFailure {
+    match &failure {
+        OpenFailure::InUse(e) => {
+            crate::vprintln!(
+                "[WASAPI] Device in use on {label}, {untried} candidate(s) left untried: {e}"
+            );
+        }
+        OpenFailure::ExclusiveDisabled(e) => {
+            crate::vprintln!(
+                "[WASAPI] Exclusive mode disabled for this device in Windows \
+                 (Sound > device > Advanced > Allow exclusive control), on {label}: {e}"
+            );
+        }
+        OpenFailure::Gone(e) => {
+            crate::vprintln!(
+                "[WASAPI] Device gone on {label}, {untried} candidate(s) left untried: {e}"
+            );
+        }
+        OpenFailure::NoFormat | OpenFailure::Other { .. } => {}
+    }
+    failure
+}
+
+/// What an open hands the render: the client, its render handle, the buffer event, the format
+/// the driver accepted and the buffer size in frames.
+pub(super) type Opened = (AudioClient, AudioRenderClient, Handle, WaveFormat, u32);
+
+fn finish_open(
+    device: &wasapi::Device,
+    audio_client: AudioClient,
+    wave_fmt: &WaveFormat,
+    label: &str,
+    sample_rate: u32,
+    channels: u32,
+) -> Result<Opened, OpenFailure> {
+    let h_event = audio_client
+        .set_get_eventhandle()
+        .map_err(|e| failed_at(device, "eventhandle", e))?;
+    let buffer_size = audio_client
+        .get_buffer_size()
+        .map_err(|e| failed_at(device, "buffer_size", e))?;
+    let render_client = audio_client
+        .get_audiorenderclient()
+        .map_err(|e| failed_at(device, "render_client", e))?;
+    crate::vprintln!(
+        "[WASAPI] Exclusive stream opened ({label}): {}Hz {}ch {}bit, buffer={}frames",
+        sample_rate,
+        channels,
+        wave_fmt.get_validbitspersample(),
+        buffer_size
+    );
+    Ok((
+        audio_client,
+        render_client,
+        h_event,
+        wave_fmt.clone(),
+        buffer_size,
+    ))
+}
+
+enum Realigned {
+    Opened(AudioClient),
+    /// This candidate stays refused: the error to log.
+    Refused(WasapiError),
+    Abort(OpenFailure),
+}
+
+/// Initialize again at the buffer size the driver reported when it refused the period. A
+/// refused Initialize leaves the client unusable, hence the fresh one. The refused client's own
+/// `get_buffer_size` is never judged for loss: it is the one call made on a client just refused.
+fn initialize_realigned(
+    device: &wasapi::Device,
+    refused: AudioClient,
+    first: WasapiError,
+    wave_fmt: &WaveFormat,
+    sample_rate: u32,
+    label: &str,
+) -> Realigned {
+    let Ok(aligned) = refused.get_buffer_size() else {
+        return Realigned::Refused(first);
+    };
+    drop(refused);
+    let mut client = match device.get_iaudioclient() {
+        Ok(c) => c,
+        Err(e) => return Realigned::Abort(failed_at(device, "get_iaudioclient retry", e)),
+    };
+    let period_hns = calculate_period_100ns(i64::from(aligned), i64::from(sample_rate));
+    let retried = timed_endpoint(format_args!("initialize (aligned, {label})"), || {
+        client.initialize_client(
+            wave_fmt,
+            Direction::Render,
+            StreamMode::EventsExclusive { period_hns },
+            None,
+        )
+    });
+    match retried {
+        Ok(()) => Realigned::Opened(client),
+        Err(e) => match judge_init(e) {
+            InitVerdict::Abort(failure) => Realigned::Abort(failure),
+            InitVerdict::Realign(e) | InitVerdict::Refused(e) => match refusal(device, e) {
+                Ok(e) => Realigned::Refused(e),
+                Err(failure) => Realigned::Abort(failure),
+            },
+        },
+    }
+}
+
 fn open_exclusive_stream(
     device: &wasapi::Device,
     sample_rate: u32,
     channels: u32,
     source_bps: u32,
-) -> Result<(AudioClient, AudioRenderClient, Handle, WaveFormat, u32), String> {
+) -> Result<Opened, OpenFailure> {
     let candidates = negotiate_format(sample_rate, channels, source_bps);
     crate::vprintln!(
         "[WASAPI] Exclusive negotiate: {}Hz {}ch source {}bit, {} candidates",
@@ -112,6 +319,7 @@ fn open_exclusive_stream(
     );
 
     for (idx, (wave_fmt, period, label)) in candidates.iter().enumerate() {
+        let untried = candidates.len() - idx - 1;
         // One line per attempt rather than the list up front: the timestamps show how long
         // each candidate held the driver, which a single list cannot.
         crate::vprintln!(
@@ -121,149 +329,60 @@ fn open_exclusive_stream(
         );
         let mut audio_client = device
             .get_iaudioclient()
-            .map_err(|e| format!("get_iaudioclient: {e}"))?;
-
-        let stream_mode = StreamMode::EventsExclusive {
-            period_hns: *period,
-        };
+            .map_err(|e| failed_at(device, "get_iaudioclient", e))?;
 
         // Bound the borrow to this statement: the arms below use `audio_client` again.
         let initialized = timed_endpoint(format_args!("initialize ({label})"), || {
-            audio_client.initialize_client(wave_fmt, Direction::Render, stream_mode, None)
+            audio_client.initialize_client(
+                wave_fmt,
+                Direction::Render,
+                StreamMode::EventsExclusive {
+                    period_hns: *period,
+                },
+                None,
+            )
         });
-        match initialized {
+        let refused = match initialized {
             Ok(()) => {
-                let h_event = audio_client
-                    .set_get_eventhandle()
-                    .map_err(|e| format!("eventhandle: {e}"))?;
-                let buffer_size = audio_client
-                    .get_buffer_size()
-                    .map_err(|e| format!("buffer_size: {e}"))?;
-                let render_client = audio_client
-                    .get_audiorenderclient()
-                    .map_err(|e| format!("render_client: {e}"))?;
-
-                crate::vprintln!(
-                    "[WASAPI] Exclusive stream opened ({label}): {}Hz {}ch {}bit, buffer={}frames",
-                    sample_rate,
-                    channels,
-                    wave_fmt.get_validbitspersample(),
-                    buffer_size
-                );
-
-                return Ok((
-                    audio_client,
-                    render_client,
-                    h_event,
-                    wave_fmt.clone(),
-                    buffer_size,
-                ));
+                return finish_open(device, audio_client, wave_fmt, label, sample_rate, channels);
             }
-            Err(e) => {
-                let err_str = format!("{e}");
-                // Handle AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
-                if err_str.contains("BUFFER_SIZE_NOT_ALIGNED") || err_str.contains("88890019") {
-                    // Get aligned size and retry
-                    if let Ok(aligned_size) = audio_client.get_buffer_size() {
-                        let aligned_period =
-                            calculate_period_100ns(aligned_size as i64, sample_rate as i64);
-
-                        drop(audio_client);
-                        let mut audio_client2 = device
-                            .get_iaudioclient()
-                            .map_err(|e| format!("get_iaudioclient retry: {e}"))?;
-
-                        let stream_mode2 = StreamMode::EventsExclusive {
-                            period_hns: aligned_period,
-                        };
-
-                        let realigned =
-                            timed_endpoint(format_args!("initialize (aligned, {label})"), || {
-                                audio_client2.initialize_client(
-                                    wave_fmt,
-                                    Direction::Render,
-                                    stream_mode2,
-                                    None,
-                                )
-                            });
-                        if realigned.is_ok() {
-                            let h_event = audio_client2
-                                .set_get_eventhandle()
-                                .map_err(|e| format!("eventhandle: {e}"))?;
-                            let buffer_size = audio_client2
-                                .get_buffer_size()
-                                .map_err(|e| format!("buffer_size: {e}"))?;
-                            let render_client = audio_client2
-                                .get_audiorenderclient()
-                                .map_err(|e| format!("render_client: {e}"))?;
-
-                            crate::vprintln!(
-                                "[WASAPI] Exclusive stream opened (aligned, {label}): {}Hz {}ch {}bit, buffer={}frames",
+            Err(e) => match judge_init(e) {
+                InitVerdict::Abort(failure) => return Err(abort(failure, label, untried)),
+                InitVerdict::Refused(e) => match refusal(device, e) {
+                    Ok(e) => e,
+                    Err(failure) => return Err(abort(failure, label, untried)),
+                },
+                InitVerdict::Realign(first) => {
+                    match initialize_realigned(
+                        device,
+                        audio_client,
+                        first,
+                        wave_fmt,
+                        sample_rate,
+                        label,
+                    ) {
+                        Realigned::Opened(client) => {
+                            return finish_open(
+                                device,
+                                client,
+                                wave_fmt,
+                                &format!("aligned, {label}"),
                                 sample_rate,
                                 channels,
-                                wave_fmt.get_validbitspersample(),
-                                buffer_size
                             );
-
-                            return Ok((
-                                audio_client2,
-                                render_client,
-                                h_event,
-                                wave_fmt.clone(),
-                                buffer_size,
-                            ));
                         }
+                        Realigned::Refused(e) => e,
+                        Realigned::Abort(failure) => return Err(abort(failure, label, untried)),
                     }
                 }
-                // Propagate a transient lock instead of the generic error, so
-                // try_open_stream emits DeviceLocked, not the permanent
-                // ExclusiveModeNotAllowed that demotes the saved mode.
-                if is_device_in_use_error(&err_str) {
-                    // Names the candidate: the abort hides which one met the lock, and
-                    // whether any remained untried behind it.
-                    crate::vprintln!(
-                        "[WASAPI] Device in use on {label}, {} candidate(s) left untried: {e}",
-                        candidates.len() - idx - 1
-                    );
-                    return Err(err_str);
-                }
-                // Exclusive disabled for the device in Windows: every candidate
-                // returns the same error; stop probing and propagate it (lands
-                // in InitFailed -> ExclusiveModeNotAllowed, the permanent class).
-                if is_exclusive_mode_disabled_error(&err_str) {
-                    crate::vprintln!(
-                        "[WASAPI] Exclusive mode disabled for this device in Windows \
-                         (Sound > device > Advanced > Allow exclusive control), on {label}: {e}"
-                    );
-                    return Err(err_str);
-                }
-                // "Refused", not "format rejected": this arm also catches
-                // ENDPOINT_CREATE_FAILED, which reports a device the driver could not
-                // configure rather than a format it does not support.
-                crate::vprintln!("[WASAPI] Candidate refused ({label}): {e}");
-                continue;
-            }
-        }
+            },
+        };
+        // "Refused", not "format rejected": on an Active device ENDPOINT_CREATE_FAILED lands
+        // here too, a device the driver could not configure rather than a format it lacks.
+        crate::vprintln!("[WASAPI] Candidate refused ({label}): {refused}");
     }
 
-    Err("no compatible exclusive format found".to_string())
-}
-
-/// Check if a WASAPI error indicates the device is locked by another process.
-fn is_device_in_use_error(err_str: &str) -> bool {
-    err_str.contains("DEVICE_IN_USE")
-        || err_str.contains("8889000a")
-        || err_str.contains("8889000A")
-}
-
-/// Check if WASAPI reports exclusive mode disabled system-wide (the Windows
-/// "Allow applications to take exclusive control of this device" toggle is OFF).
-/// This is a session-level block (AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
-/// 0x8889000E), not a format-level rejection. No other candidate can succeed.
-fn is_exclusive_mode_disabled_error(err_str: &str) -> bool {
-    err_str.contains("EXCLUSIVE_MODE_NOT_ALLOWED")
-        || err_str.contains("8889000e")
-        || err_str.contains("8889000E")
+    Err(OpenFailure::NoFormat)
 }
 
 /// Convert source PCM bytes to the format expected by the WASAPI device.
@@ -364,34 +483,19 @@ pub(super) fn convert_pcm_frame(
     }
 }
 
-/// Open a new exclusive stream and dispatch error events on failure. Returns Ok with the
-/// new resources, or Err(()) when an error event has been sent and the render thread
-/// should exit. The caller has already dropped whatever client it held.
+/// Open a new exclusive stream. On failure returns the one event that says why; the render
+/// thread exits with it. The caller has already dropped whatever client it held.
 pub(super) fn try_open_stream(
     device: &wasapi::Device,
     stream_id: u32,
     sample_rate: u32,
     channels: u32,
     bits_per_sample: u32,
-    event_tx: &mpsc::Sender<ExclusiveEvent>,
-) -> Result<(AudioClient, AudioRenderClient, Handle, WaveFormat, u32), ()> {
-    match open_exclusive_stream(device, sample_rate, channels, bits_per_sample) {
-        Ok(resources) => Ok(resources),
-        Err(e) => {
-            crate::vprintln!("[WASAPI] Failed to open stream: {e}");
-            if is_device_in_use_error(&e) {
-                let _ = event_tx.send(ExclusiveEvent::DeviceLocked(e));
-            } else if e.as_str() == "no compatible exclusive format found" {
-                // Per-track: this track's format isn't exclusive-compatible, but exclusive
-                // itself is fine for other rates. Play shared, keep exclusive on (do NOT treat
-                // it as a device-wide ExclusiveModeNotAllowed, which would disable exclusive).
-                let _ = event_tx.send(ExclusiveEvent::FormatUnsupported { stream_id });
-            } else {
-                let _ = event_tx.send(ExclusiveEvent::InitFailed(e));
-            }
-            Err(())
-        }
-    }
+) -> Result<Opened, ExclusiveEvent> {
+    open_exclusive_stream(device, sample_rate, channels, bits_per_sample).map_err(|failure| {
+        crate::vprintln!("[WASAPI] Failed to open stream: {failure}");
+        failure.into_event(stream_id)
+    })
 }
 
 #[cfg(test)]

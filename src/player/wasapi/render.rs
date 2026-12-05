@@ -9,6 +9,7 @@ use windows::Win32::System::Threading::{
 };
 
 use super::endpoint::{convert_pcm_frame, init_exclusive_client, try_open_stream};
+use super::fault::{DeviceLoss, EndpointFailure};
 use super::{ExclusiveCommand, ExclusiveEvent, StreamStart};
 use crate::player::declick::{RESYNC_SILENCE_MS, silence_frames};
 use crate::player::normalization::{Normalization, TrackGains};
@@ -250,13 +251,13 @@ impl RenderContext {
     /// Open a new stream, reset all PCM/playback state, start playback.
     /// Postconditions on an admitted Ok: pcm_data cleared, cursors zeroed, stream_id set,
     /// audio resources replaced, state = Playing, Duration + Active events sent.
-    /// On Err: an error event was sent and render_thread must exit.
+    /// On Err: the event the render thread exits with.
     fn handle_start_stream(
         &mut self,
         device: &wasapi::Device,
         event_tx: &mpsc::Sender<ExclusiveEvent>,
         start: StreamStart,
-    ) -> Result<(), ()> {
+    ) -> Result<(), ExclusiveEvent> {
         if !admits(&start) {
             crate::vprintln!(
                 "[WASAPI] render: StartStream of retired stream {} refused",
@@ -289,14 +290,8 @@ impl RenderContext {
             self.h_event = None;
             self.audio_client = None;
 
-            let (ac, rc, ev, wf, bs) = try_open_stream(
-                device,
-                stream_id,
-                sample_rate,
-                channels,
-                bits_per_sample,
-                event_tx,
-            )?;
+            let (ac, rc, ev, wf, bs) =
+                try_open_stream(device, stream_id, sample_rate, channels, bits_per_sample)?;
 
             // Sized once per format, keeping the per-period path allocation-free.
             let period_bytes =
@@ -650,6 +645,21 @@ impl Drop for ProAudioMmcss {
     }
 }
 
+/// A write that fails because the device is gone ends the stream. Any other failure drops one
+/// packet and is logged: no documented code of it is a lasting condition.
+fn write_packet(rc: &AudioRenderClient, data: &[u8]) -> Result<(), ExclusiveEvent> {
+    match rc.write_to_device(data, None) {
+        Ok(()) => Ok(()),
+        Err(e) => match DeviceLoss::of(&e) {
+            Some(loss) => Err(ExclusiveEvent::EndpointFailed(EndpointFailure::Lost(loss))),
+            None => {
+                crate::vprintln!("[WASAPI] write error: {e}");
+                Ok(())
+            }
+        },
+    }
+}
+
 pub(super) fn render_thread(
     device_id: String,
     cmd_rx: mpsc::Receiver<ExclusiveCommand>,
@@ -657,29 +667,25 @@ pub(super) fn render_thread(
     gain: Arc<AtomicU32>,
     normalization: Normalization,
 ) {
-    let _ = render_thread_inner(device_id, cmd_rx, event_tx, gain, normalization);
+    // The only send of an exit: a thread cannot leave with an Err that carries no event.
+    if let Err(exit) = render_thread_inner(device_id, cmd_rx, &event_tx, gain, normalization) {
+        let _ = event_tx.send(exit);
+    }
 }
 
 fn render_thread_inner(
     device_id: String,
     cmd_rx: mpsc::Receiver<ExclusiveCommand>,
-    event_tx: mpsc::Sender<ExclusiveEvent>,
+    event_tx: &mpsc::Sender<ExclusiveEvent>,
     gain: Arc<AtomicU32>,
     normalization: Normalization,
-) -> Result<(), ()> {
+) -> Result<(), ExclusiveEvent> {
     let hr = wasapi::initialize_mta();
     if hr.is_err() {
-        let _ = event_tx.send(ExclusiveEvent::InitFailed(format!("COM init: {hr}")));
-        return Err(());
+        return Err(ExclusiveEvent::InitFailed(format!("COM init: {hr}")));
     }
 
-    let (_enumerator, device) = match init_exclusive_client(&device_id) {
-        Ok(v) => v,
-        Err(event) => {
-            let _ = event_tx.send(event);
-            return Err(());
-        }
-    };
+    let (_enumerator, device) = init_exclusive_client(&device_id)?;
     crate::vprintln!("[WASAPI-DBG] render: device '{device_id}' resolved, awaiting StartStream");
 
     // MMCSS "Pro Audio": wake on the device period, not the coarse system timer. Held
@@ -730,16 +736,14 @@ fn render_thread_inner(
                         crate::vprintln!(
                             "[WASAPI-DBG] render: StartStream received, opening exclusive client"
                         );
-                        ctx.handle_start_stream(&device, &event_tx, start)?;
+                        ctx.handle_start_stream(&device, event_tx, start)?;
                     }
                     Ok(ExclusiveCommand::ReleaseDevice) => ctx.release_device(),
                     Ok(ExclusiveCommand::Shutdown) | Err(_) => break,
                     // Play/Pause come from the command thread, not the decoder, and can arrive
                     // before the probe-delayed StartStream they belong to. Idle is where that
                     // race is certain: dropping them started a track after a pause request.
-                    Ok(ExclusiveCommand::Play { stream_id }) => {
-                        ctx.apply_play(&event_tx, stream_id)
-                    }
+                    Ok(ExclusiveCommand::Play { stream_id }) => ctx.apply_play(event_tx, stream_id),
                     Ok(ExclusiveCommand::Pause { stream_id }) => {
                         if ctx.current_stream_id != Some(stream_id) {
                             ctx.pending_transport = Some((stream_id, false));
@@ -752,7 +756,7 @@ fn render_thread_inner(
                         stream_id,
                         error,
                         cause,
-                    }) => ctx.handle_startup_failed(&event_tx, stream_id, error, cause),
+                    }) => ctx.handle_startup_failed(event_tx, stream_id, error, cause),
                     // The rest is decoder-sent AFTER its own StartStream (`StartupFailed` is
                     // the sole one that precedes it, hence handled just above), so one
                     // reaching idle names a stream already gone. Named rather than
@@ -772,14 +776,12 @@ fn render_thread_inner(
                     // indistinguishable from a thread blocked on a syscall.
                     let handler = cmd.label();
                     match cmd {
-                        ExclusiveCommand::Play { stream_id } => {
-                            ctx.apply_play(&event_tx, stream_id)
-                        }
+                        ExclusiveCommand::Play { stream_id } => ctx.apply_play(event_tx, stream_id),
                         ExclusiveCommand::Pause { stream_id } => {
-                            ctx.apply_pause(&event_tx, stream_id)
+                            ctx.apply_pause(event_tx, stream_id)
                         }
                         ExclusiveCommand::StartStream(start) => {
-                            ctx.handle_start_stream(&device, &event_tx, start)?;
+                            ctx.handle_start_stream(&device, event_tx, start)?;
                         }
                         ExclusiveCommand::PushPcm {
                             stream_id,
@@ -792,20 +794,20 @@ fn render_thread_inner(
                             stream_id,
                             gen_id,
                             start_secs,
-                        } => ctx.handle_reset_for_seek(&event_tx, stream_id, gen_id, start_secs),
+                        } => ctx.handle_reset_for_seek(event_tx, stream_id, gen_id, start_secs),
                         ExclusiveCommand::SeekFailed { stream_id, gen_id } => {
-                            ctx.handle_seek_failed(&event_tx, stream_id, gen_id)
+                            ctx.handle_seek_failed(event_tx, stream_id, gen_id)
                         }
                         ExclusiveCommand::DecodeFailed {
                             stream_id,
                             error,
                             cause,
-                        } => ctx.handle_decode_failed(&event_tx, stream_id, error, cause),
+                        } => ctx.handle_decode_failed(event_tx, stream_id, error, cause),
                         ExclusiveCommand::StartupFailed {
                             stream_id,
                             error,
                             cause,
-                        } => ctx.handle_startup_failed(&event_tx, stream_id, error, cause),
+                        } => ctx.handle_startup_failed(event_tx, stream_id, error, cause),
                         ExclusiveCommand::ReleaseDevice => ctx.release_device(),
                         ExclusiveCommand::Shutdown => {
                             ctx.stop_audio_client();
@@ -846,7 +848,16 @@ fn render_thread_inner(
                 {
                     let available = match ac.get_available_space_in_frames() {
                         Ok(n) => n as usize,
-                        Err(_) => continue,
+                        Err(e) => {
+                            // None of this call's documented codes is transient: the client
+                            // cannot size a buffer.
+                            let failure = EndpointFailure::of(e);
+                            // A client that is still live is stopped as every other exit does.
+                            if matches!(failure, EndpointFailure::Broken(_)) {
+                                ctx.stop_audio_client();
+                            }
+                            return Err(ExclusiveEvent::EndpointFailed(failure));
+                        }
                     };
 
                     if available == 0 {
@@ -872,10 +883,7 @@ fn render_thread_inner(
                     // DAC PLL relocks at the new rate. Emits silence without consuming pcm_data,
                     // delaying the track head rather than dropping it.
                     if ctx.post_start_silence_remaining > 0 {
-                        let _ = rc.write_to_device(
-                            &ctx.silence_buf[..available * dst_bytes_per_frame],
-                            None,
-                        );
+                        write_packet(rc, &ctx.silence_buf[..available * dst_bytes_per_frame])?;
                         ctx.endpoint_dirty = true;
                         ctx.post_start_silence_remaining = ctx
                             .post_start_silence_remaining
@@ -995,10 +1003,7 @@ fn render_thread_inner(
                         if remaining_frames == 0 && !ctx.stream_ended {
                             ctx.pending_start = true;
                         }
-                        let _ = rc.write_to_device(
-                            &ctx.silence_buf[..available * dst_bytes_per_frame],
-                            None,
-                        );
+                        write_packet(rc, &ctx.silence_buf[..available * dst_bytes_per_frame])?;
                         ctx.endpoint_dirty = true;
                         // The running-clock refill counts too: without this the cushion line
                         // reports a count only the stopped-clock path ever measured.
@@ -1100,10 +1105,8 @@ fn render_thread_inner(
                     // reaches the driver: charged to a whole pass it would be one more
                     // unattributed span.
                     stall.lap("pass up to write");
-                    if let Err(e) = rc.write_to_device(write_slice, None) {
-                        crate::vprintln!("[WASAPI] write error: {e}");
-                    }
-                    // Set even on failure: whether frames landed is unknown, and a missed
+                    write_packet(rc, write_slice)?;
+                    // Set even on a dropped packet: whether frames landed is unknown, and a missed
                     // Reset() plays a stale tail where a needless one only costs time.
                     ctx.endpoint_dirty = true;
                     stall.lap("write_to_device");
@@ -1152,7 +1155,7 @@ fn render_thread_inner(
                     Ok(ExclusiveCommand::Play { stream_id }) => {
                         // Falls through on the latched branch, like the Playing arm's Pause:
                         // an early exit would leave the probe's span open.
-                        ctx.apply_play(&event_tx, stream_id)
+                        ctx.apply_play(event_tx, stream_id)
                     }
                     Ok(ExclusiveCommand::Pause { stream_id }) => {
                         // Already paused; only a pause for a not-yet-adopted stream
@@ -1162,7 +1165,7 @@ fn render_thread_inner(
                         }
                     }
                     Ok(ExclusiveCommand::StartStream(start)) => {
-                        ctx.handle_start_stream(&device, &event_tx, start)?;
+                        ctx.handle_start_stream(&device, event_tx, start)?;
                     }
                     Ok(ExclusiveCommand::PushPcm {
                         stream_id,
@@ -1175,20 +1178,20 @@ fn render_thread_inner(
                         stream_id,
                         gen_id,
                         start_secs,
-                    }) => ctx.handle_reset_for_seek(&event_tx, stream_id, gen_id, start_secs),
+                    }) => ctx.handle_reset_for_seek(event_tx, stream_id, gen_id, start_secs),
                     Ok(ExclusiveCommand::SeekFailed { stream_id, gen_id }) => {
-                        ctx.handle_seek_failed(&event_tx, stream_id, gen_id)
+                        ctx.handle_seek_failed(event_tx, stream_id, gen_id)
                     }
                     Ok(ExclusiveCommand::DecodeFailed {
                         stream_id,
                         error,
                         cause,
-                    }) => ctx.handle_decode_failed(&event_tx, stream_id, error, cause),
+                    }) => ctx.handle_decode_failed(event_tx, stream_id, error, cause),
                     Ok(ExclusiveCommand::StartupFailed {
                         stream_id,
                         error,
                         cause,
-                    }) => ctx.handle_startup_failed(&event_tx, stream_id, error, cause),
+                    }) => ctx.handle_startup_failed(event_tx, stream_id, error, cause),
                     Ok(ExclusiveCommand::ReleaseDevice) => ctx.release_device(),
                     Ok(ExclusiveCommand::Shutdown) | Err(_) => {
                         ctx.stop_audio_client();

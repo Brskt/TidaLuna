@@ -5,9 +5,11 @@ use std::thread::{self, JoinHandle};
 use crate::player::packet_failure::PacketFailure;
 
 mod endpoint;
+mod fault;
 mod feeder;
 mod render;
 
+pub(super) use fault::EndpointFailure;
 pub(super) use feeder::stream_flac_reader_to_wasapi;
 use render::render_thread;
 
@@ -154,6 +156,10 @@ pub(super) enum ExclusiveEvent {
     FormatUnsupported {
         stream_id: u32,
     },
+    /// A call on the open endpoint failed and the render thread is exiting. Not stream-scoped:
+    /// the client is dead for every stream it served, as `FormatUnsupported` takes the thread
+    /// down whichever stream it judged.
+    EndpointFailed(EndpointFailure),
     /// The decoder thread died mid-stream. Settled like the shared path's fatal decode
     /// error, never like `Completed`: the track did not finish, and its resume point has
     /// to survive. Stream-scoped, keeping a superseded decoder's death off a newer track.

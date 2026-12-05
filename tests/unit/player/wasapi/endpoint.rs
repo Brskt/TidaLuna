@@ -1,10 +1,15 @@
 //! Tests for `src/player/wasapi/endpoint.rs`, attached to it by `#[path]`.
 //!
 //! Two pure surfaces sit under the exclusive negotiation: the candidate list, whose ORDER
-//! decides which format the hardware is asked for first, and the two error classifiers,
-//! which read the Display text of a third-party error type. Neither needs a device.
+//! decides which format the hardware is asked for first, and the init verdict, which reads
+//! the HRESULT of a third-party error type. Neither needs a device.
 
-use super::{is_device_in_use_error, is_exclusive_mode_disabled_error, negotiate_format};
+use super::{InitVerdict, OpenFailure, judge_init, negotiate_format};
+use wasapi::WasapiError;
+use windows::Win32::Media::Audio::{
+    AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_ENDPOINT_CREATE_FAILED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
+};
+use windows::core::Error;
 
 const RATE: u32 = 44_100;
 
@@ -34,20 +39,25 @@ fn a_source_is_offered_wider_containers_first_and_never_a_no_op_re_offer() {
 /// the user disabled, and the reverse demotes a mode that would work. 0x8889000F must fall
 /// through to the next candidate: read as a lock it would abandon formats the device accepts.
 #[test]
-fn the_two_error_classifiers_each_claim_only_their_own_codes() {
-    for (text, in_use, mode_disabled) in [
-        ("AUDCLNT_E_DEVICE_IN_USE", true, false),
-        ("Windows returned an error: 0x8889000A", true, false),
-        ("windows returned an error: 0x8889000a", true, false),
-        ("error: 0x8889000A", true, false),
-        ("error: 0x8889000E", false, true),
-        ("error: 0x8889000F", false, false),
+fn the_init_verdict_claims_only_its_own_codes() {
+    for (code, in_use, mode_disabled) in [
+        (AUDCLNT_E_DEVICE_IN_USE, true, false),
+        (AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, false, true),
+        (AUDCLNT_E_ENDPOINT_CREATE_FAILED, false, false),
     ] {
-        assert_eq!(is_device_in_use_error(text), in_use, "{text}");
+        let verdict = judge_init(WasapiError::Windows(Error::from_hresult(code)));
         assert_eq!(
-            is_exclusive_mode_disabled_error(text),
+            matches!(verdict, InitVerdict::Abort(OpenFailure::InUse(_))),
+            in_use,
+            "{code:?}"
+        );
+        assert_eq!(
+            matches!(
+                verdict,
+                InitVerdict::Abort(OpenFailure::ExclusiveDisabled(_))
+            ),
             mode_disabled,
-            "{text}"
+            "{code:?}"
         );
     }
 }
