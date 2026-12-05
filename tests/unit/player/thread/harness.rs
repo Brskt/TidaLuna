@@ -71,8 +71,7 @@ pub(super) fn driven(cmd_rx: mpsc::Receiver<PlayerCommand>, callback: Callback) 
         Arc::new(Mutex::new(None)),
         crate::audio::bandwidth::GovernorHandle::ungoverned(),
         crate::player::normalization::Normalization::default(),
-    )
-    .expect("construction opens no device and cannot fail off Windows");
+    );
 
     player.resume_store = ResumeStore::new(dir.path().join("resume_position.json"));
 

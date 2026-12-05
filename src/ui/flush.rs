@@ -242,16 +242,12 @@ pub(crate) fn handle_player_event(event: PlayerEvent, owner: crate::player::Load
                     .push(PlayerBridgeEvent::state(st.as_str(), seq, owner));
             }
             PlayerEvent::Duration(duration, seq, track_id) => {
-                // Taken by value to keep the decision below out of the lock, and to record the
-                // measurement even under a poisoned one: what the slot says only ever decided
-                // whether to publish, never what the length was measured on.
-                let announced = match crate::state::CURRENT_METADATA.lock() {
-                    Ok(lock) => lock.clone(),
-                    Err(e) => {
-                        crate::vprintln!("[BRIDGE] CURRENT_METADATA lock poisoned: {e}");
-                        None
-                    }
-                };
+                // Taken by value to keep the decision below out of the lock: what the slot says
+                // only ever decides whether to publish, never what the length was measured on.
+                let announced = crate::state::CURRENT_METADATA
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let product = track_id.clone();
                 let (measured, action) =
                     settle_measured_duration(duration, track_id, announced.as_ref());

@@ -310,21 +310,27 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         #[cfg(target_os = "windows")]
         {
-            // Idempotent ASIO re-assert: TIDAL re-emits player.devices.set around play/track
-            // changes. Already in ASIO mode, this must be a pure no-op: the decoder-cancel
-            // below would kill the live decoder with no respawn, leaving the ring silent.
-            if mode == OutputMode::Asio && self.is_asio_mode {
-                self.current_device_id = Some(id);
-                return;
-            }
-            // Exclusive omits has_track (unlike shared): a track-change set arrives
-            // after stop cleared it and re-arming would double-load. is_exclusive_mode
-            // implies a live handle; a dead pipeline still re-arms.
-            if mode == OutputMode::Exclusive
-                && self.is_exclusive_mode
-                && self.current_device_id.as_deref() == Some(id.as_str())
-            {
-                return;
+            match mode {
+                // Idempotent ASIO re-assert: TIDAL re-emits player.devices.set around play/track
+                // changes. Already in ASIO mode, this must be a pure no-op: the decoder-cancel
+                // below would kill the live decoder with no respawn, leaving the ring silent.
+                OutputMode::Asio => {
+                    if self.is_asio_mode {
+                        self.current_device_id = Some(id);
+                        return;
+                    }
+                }
+                // Exclusive omits has_track (unlike shared): a track-change set arrives
+                // after stop cleared it and re-arming would double-load. is_exclusive_mode
+                // implies a live handle; a dead pipeline still re-arms.
+                OutputMode::Exclusive => {
+                    if self.is_exclusive_mode
+                        && self.current_device_id.as_deref() == Some(id.as_str())
+                    {
+                        return;
+                    }
+                }
+                OutputMode::Shared => {}
             }
         }
         self.apply_device_switch(id, mode);
@@ -345,27 +351,31 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // asio_skip_track) must not kill the live decoder with nothing re-armed: that
             // leaves silence with stale is_playing/mode flags. Keep the current backend
             // playing; the skip clears on the next different-track load.
-            if mode == OutputMode::Asio
-                && self.current_track_id.is_some()
-                && self.asio_skip_track.as_deref() == self.current_track_id.as_deref()
-            {
-                self.current_device_id = Some(id);
-                // A rate rejection and the progress watchdog both set this flag, and each
-                // logs its own reason where it decides: name the effect here, never a cause.
-                crate::vprintln!(
-                    "[ASIO] skip: this track is marked to play shared; keeping the current output"
-                );
-                return;
-            }
-            if mode == OutputMode::Exclusive
-                && self.current_track_id.is_some()
-                && self.exclusive_skip_track.as_deref() == self.current_track_id.as_deref()
-            {
-                self.current_device_id = Some(id);
-                crate::vprintln!(
-                    "[WASAPI] skip: device can't do this track's format in exclusive; keeping the current output"
-                );
-                return;
+            match mode {
+                OutputMode::Asio
+                    if self.current_track_id.is_some()
+                        && self.asio_skip_track.as_deref() == self.current_track_id.as_deref() =>
+                {
+                    self.current_device_id = Some(id);
+                    // A rate rejection and the progress watchdog both set this flag, and each
+                    // logs its own reason where it decides: name the effect here, never a cause.
+                    crate::vprintln!(
+                        "[ASIO] skip: this track is marked to play shared; keeping the current output"
+                    );
+                    return;
+                }
+                OutputMode::Exclusive
+                    if self.current_track_id.is_some()
+                        && self.exclusive_skip_track.as_deref()
+                            == self.current_track_id.as_deref() =>
+                {
+                    self.current_device_id = Some(id);
+                    crate::vprintln!(
+                        "[WASAPI] skip: device can't do this track's format in exclusive; keeping the current output"
+                    );
+                    return;
+                }
+                OutputMode::Asio | OutputMode::Exclusive | OutputMode::Shared => {}
             }
             // Retire any live exclusive/asio reader before the new stream contends
             // for the same buffer.
@@ -375,17 +385,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             );
             super::retire_reader(&mut self.asio_stream_cancel, self.current_buffer.as_ref());
 
-            if mode == OutputMode::Asio {
-                return self.switch_to_asio(id, mode);
-            }
-            if mode == OutputMode::Exclusive {
-                return self.switch_to_exclusive(id, mode);
-            }
-            if self.is_exclusive_mode {
-                return self.exclusive_to_shared(id);
-            }
-            if self.is_asio_mode {
-                return self.asio_to_shared(id, mode);
+            match mode {
+                OutputMode::Asio => return self.switch_to_asio(id, mode),
+                OutputMode::Exclusive => return self.switch_to_exclusive(id, mode),
+                OutputMode::Shared => {
+                    if self.is_exclusive_mode {
+                        return self.exclusive_to_shared(id);
+                    }
+                    if self.is_asio_mode {
+                        return self.asio_to_shared(id, mode);
+                    }
+                }
             }
         }
 

@@ -173,7 +173,7 @@ impl Player {
         let thread_owner = event_owner.clone();
         let tag = move |event| callback(event, event_owner.get());
         std::thread::spawn(move || {
-            if let Some(mut pt) = thread::PlayerThread::new(
+            let mut pt = thread::PlayerThread::new(
                 cmd_rx,
                 tag,
                 volume_sync_enabled,
@@ -181,10 +181,9 @@ impl Player {
                 thread_committed,
                 thread_governor,
                 thread_normalization,
-            ) {
-                pt.share_event_owner(thread_owner);
-                pt.run();
-            }
+            );
+            pt.share_event_owner(thread_owner);
+            pt.run();
         });
 
         Self {

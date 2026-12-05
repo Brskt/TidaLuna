@@ -386,27 +386,21 @@ fn open_exclusive_stream(
 }
 
 /// Convert source PCM bytes to the format expected by the WASAPI device.
-/// Source is always integer PCM at `src_bps` bits, output is at `dst_store_bits`/`dst_valid_bits`.
+/// Source is always integer PCM at `src_bps` bits, output is at `dst_store_bits`.
 pub(super) fn convert_pcm_frame(
     src: &[u8],
     src_bps: u32,
     dst_store_bits: u32,
-    _dst_valid_bits: u32,
     dst_sample_type: &SampleType,
-    _channels: u32,
     gain: f32,
     out: &mut Vec<u8>,
 ) {
     let src_bytes_per_sample = (src_bps / 8) as usize;
     let dst_bytes_per_sample = (dst_store_bits / 8) as usize;
-    let num_samples = src.len() / src_bytes_per_sample;
     out.clear();
-    out.reserve(num_samples * dst_bytes_per_sample);
+    out.reserve(src.len() / src_bytes_per_sample * dst_bytes_per_sample);
 
-    for i in 0..num_samples {
-        let offset = i * src_bytes_per_sample;
-        let sample_bytes = &src[offset..offset + src_bytes_per_sample];
-
+    for sample_bytes in src.chunks_exact(src_bytes_per_sample) {
         // Read source sample as i32 (sign-extended)
         let sample_i32: i32 = match src_bps {
             16 => {
@@ -440,46 +434,56 @@ pub(super) fn convert_pcm_frame(
             sample_i32
         };
 
-        match dst_sample_type {
-            SampleType::Float => {
-                // Convert to f32 normalized [-1.0, 1.0]
-                let max_val = (1i64 << (src_bps - 1)) as f32;
-                let f = (sample_i32 as f32) / max_val;
-                out.extend_from_slice(&f.to_le_bytes());
-            }
-            SampleType::Int => match dst_store_bits {
-                16 => {
-                    let val = match src_bps {
-                        16 => sample_i32 as i16,
-                        24 => (sample_i32 >> 8) as i16,
-                        32 => (sample_i32 >> 16) as i16,
-                        _ => 0,
-                    };
-                    out.extend_from_slice(&val.to_le_bytes());
-                }
-                24 => {
-                    let val = match src_bps {
-                        16 => sample_i32 << 8,
-                        24 => sample_i32,
-                        32 => sample_i32 >> 8,
-                        _ => 0,
-                    };
-                    out.push((val & 0xFF) as u8);
-                    out.push(((val >> 8) & 0xFF) as u8);
-                    out.push(((val >> 16) & 0xFF) as u8);
-                }
-                32 => {
-                    let val = match src_bps {
-                        16 => sample_i32 << 16,
-                        24 => sample_i32 << 8,
-                        32 => sample_i32,
-                        _ => 0,
-                    };
-                    out.extend_from_slice(&val.to_le_bytes());
-                }
-                _ => {}
-            },
+        write_sample(sample_i32, src_bps, dst_store_bits, dst_sample_type, out);
+    }
+}
+
+fn write_sample(
+    sample_i32: i32,
+    src_bps: u32,
+    dst_store_bits: u32,
+    dst_sample_type: &SampleType,
+    out: &mut Vec<u8>,
+) {
+    match dst_sample_type {
+        SampleType::Float => {
+            // Convert to f32 normalized [-1.0, 1.0]
+            let max_val = (1i64 << (src_bps - 1)) as f32;
+            let f = (sample_i32 as f32) / max_val;
+            out.extend_from_slice(&f.to_le_bytes());
         }
+        SampleType::Int => match dst_store_bits {
+            16 => {
+                let val = match src_bps {
+                    16 => sample_i32 as i16,
+                    24 => (sample_i32 >> 8) as i16,
+                    32 => (sample_i32 >> 16) as i16,
+                    _ => 0,
+                };
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            24 => {
+                let val = match src_bps {
+                    16 => sample_i32 << 8,
+                    24 => sample_i32,
+                    32 => sample_i32 >> 8,
+                    _ => 0,
+                };
+                out.push((val & 0xFF) as u8);
+                out.push(((val >> 8) & 0xFF) as u8);
+                out.push(((val >> 16) & 0xFF) as u8);
+            }
+            32 => {
+                let val = match src_bps {
+                    16 => sample_i32 << 16,
+                    24 => sample_i32 << 8,
+                    32 => sample_i32,
+                    _ => 0,
+                };
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            _ => {}
+        },
     }
 }
 

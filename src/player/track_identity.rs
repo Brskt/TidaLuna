@@ -93,10 +93,7 @@ pub(crate) fn announcement_is_stale(load: Option<&str>, announced: Option<&str>)
 /// `product_id` is the load's own id, used only to tell whether the announced metadata
 /// describes this load. Logging-only: nothing downstream reads the banner.
 pub(super) fn print_track_banner(format: &str, product_id: Option<&str>) {
-    let Ok(lock) = CURRENT_METADATA.lock() else {
-        crate::vprintln!("[PLAYER] CURRENT_METADATA lock poisoned, skipping banner");
-        return;
-    };
+    let lock = CURRENT_METADATA.lock().unwrap_or_else(|e| e.into_inner());
     let format_upper = format.to_uppercase();
     let announced_id = lock.as_ref().and_then(|m| m.id.as_deref());
     let unannounced = product_id.filter(|load| announcement_is_stale(Some(load), announced_id));

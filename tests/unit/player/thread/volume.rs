@@ -21,8 +21,7 @@ fn the_thread_starts_at_the_restored_level() {
         Arc::new(Mutex::new(None)),
         crate::audio::bandwidth::GovernorHandle::ungoverned(),
         crate::player::normalization::Normalization::default(),
-    )
-    .expect("construction opens no device and cannot fail off Windows");
+    );
     assert_eq!(f32::from_bits(player.volume.load(Relaxed)), 0.4);
     // On Windows the restored level also seeds the OS session and the exclusive/ASIO gain.
     #[cfg(target_os = "windows")]

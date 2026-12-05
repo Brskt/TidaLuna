@@ -32,11 +32,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         #[cfg(target_os = "windows")]
         if let Some(ref vs) = self.volume_sync {
-            if vs.set(vol_f32).is_ok() {
-                self.volume.store(f32::to_bits(1.0), Relaxed);
-                return;
+            match vs.set(vol_f32) {
+                Ok(()) => {
+                    self.volume.store(f32::to_bits(1.0), Relaxed);
+                    return;
+                }
+                Err(e) => crate::vprintln!(
+                    "[VOLUME] Session set failed: {e}, falling back to software gain"
+                ),
             }
-            crate::vprintln!("[VOLUME] Session set failed, falling back to software gain");
             self.drop_volume_sync();
             return;
         }
@@ -125,7 +129,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// the app's level.
     #[cfg(target_os = "windows")]
     pub(super) fn init_volume_sync(&mut self) {
-        if self._com_guard.is_none() || !self.volume_sync_enabled {
+        if self.com_guard.is_none() || !self.volume_sync_enabled {
             return;
         }
         let stale = self.session_is_stale();

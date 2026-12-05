@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -26,26 +25,12 @@ pub(crate) struct ResumeStore {
 }
 
 impl ResumeStore {
-    /// Read whatever `path` holds, migrating the old multi-entry format on the way. The path
-    /// is a parameter, letting a caller own a store that writes outside the app's own file.
+    /// Read whatever `path` holds. The path is a parameter, letting a caller own a store that
+    /// writes outside the app's own file.
     pub fn new(path: PathBuf) -> Self {
         let entry = fs::read(&path)
             .ok()
-            .and_then(|bytes| {
-                // Try new single-entry format first
-                serde_json::from_slice::<ResumeEntry>(&bytes)
-                    .ok()
-                    .or_else(|| {
-                        // Migrate from old HashMap format (resume_positions.json)
-                        let old: HashMap<String, f64> = serde_json::from_slice(&bytes).ok()?;
-                        let (track_id, position) = old
-                            .into_iter()
-                            .filter(|(_, v)| v.is_finite() && *v > RESUME_MIN_SECONDS)
-                            .last()?;
-                        crate::vprintln!("[RESUME] Migrated from old format");
-                        Some(ResumeEntry { track_id, position })
-                    })
-            })
+            .and_then(|bytes| serde_json::from_slice::<ResumeEntry>(&bytes).ok())
             .filter(|e| e.position.is_finite() && e.position > RESUME_MIN_SECONDS);
 
         Self {

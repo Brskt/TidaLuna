@@ -197,7 +197,8 @@ pub fn parse_dash_mpd(xml: &str) -> Result<DashManifest> {
         .audioSamplingRate
         .as_deref()
         .and_then(|s| s.parse::<u32>().ok());
-    let bandwidth = repr.bandwidth.map(|b| b as u32);
+    let bit_depth = repr.id.as_deref().and_then(bit_depth_of);
+    let bandwidth = repr.bandwidth.and_then(|b| u32::try_from(b).ok());
 
     // Lowest level first, which is the precedence order [`inherited`] walks.
     let levels = [

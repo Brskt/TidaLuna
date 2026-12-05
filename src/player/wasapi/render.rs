@@ -1061,9 +1061,7 @@ fn render_thread_inner(
                                 src_chunk,
                                 ctx.pcm_src_bps,
                                 dst_store,
-                                dst_valid,
                                 &dst_type,
-                                ctx.pcm_channels,
                                 g,
                                 &mut ctx.scratch,
                             );

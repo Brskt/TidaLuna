@@ -349,7 +349,7 @@ pub(super) struct PlayerThread<F> {
     exclusive_skip_track: Option<String>,
     // Volume sync (Windows session volume)
     #[cfg(target_os = "windows")]
-    _com_guard: Option<crate::platform::volume_sync::ComGuard>,
+    com_guard: Option<crate::platform::volume_sync::ComGuard>,
     #[cfg(target_os = "windows")]
     volume_sync: Option<crate::platform::volume_sync::VolumeSync>,
     #[cfg(target_os = "windows")]
@@ -401,7 +401,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         committed_track: Arc<std::sync::Mutex<Option<CommittedTrack>>>,
         governor: crate::audio::bandwidth::GovernorHandle,
         normalization: crate::player::normalization::Normalization,
-    ) -> Option<Self> {
+    ) -> Self {
         // The level an earlier launch left, full scale on a first launch.
         let gain = restored_level.map_or(1.0, crate::player::Volume::as_gain);
         #[cfg(target_os = "windows")]
@@ -427,7 +427,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             .buffer_progress()
             .set_crossfade_secs(crossfade_secs);
 
-        Some(Self {
+        Self {
             cmd_rx,
             callback,
             cpal_stream: None,
@@ -529,7 +529,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             #[cfg(target_os = "windows")]
             exclusive_skip_track: None,
             #[cfg(target_os = "windows")]
-            _com_guard: com_guard,
+            com_guard,
             #[cfg(target_os = "windows")]
             volume_sync: None,
             #[cfg(target_os = "windows")]
@@ -556,7 +556,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             governor,
             normalization,
             current_gains: crate::player::normalization::TrackGains::UNITY,
-        })
+        }
     }
 
     /// The owner cell the `Player`'s callback reads as each event is emitted.

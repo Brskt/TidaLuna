@@ -451,8 +451,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             }
         }
 
-        if let Some(ref open) = self.cpal_stream {
-            let _ = open.stream.pause();
+        // Logged ungated like `play()`'s: nothing else reports a stream left running.
+        if let Some(ref open) = self.cpal_stream
+            && let Err(e) = open.stream.pause()
+        {
+            crate::verr!("[ERROR]  cpal stream.pause() failed: {e}");
         }
         if let Some(ref tx) = self.decode_cmd_tx {
             let _ = tx.send(DecodeCommand::Pause);
@@ -734,9 +737,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // here, the next load overwrites the queue. Clear before setting: set() drops
             // anything at or under RESUME_MIN_SECONDS and would leave an older entry standing.
             let live = self.played_position_secs();
-            if let Some(track_id) = self.current_track_id.clone() {
-                self.resume_store.clear(&track_id);
-                self.resume_store.set(&track_id, live);
+            if let Some(track_id) = &self.current_track_id {
+                self.resume_store.clear(track_id);
+                self.resume_store.set(track_id, live);
                 self.resume_store.flush_if_due(true);
             }
             (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));

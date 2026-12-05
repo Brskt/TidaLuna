@@ -214,12 +214,9 @@ fn handle_player_ipc(msg: &IpcMessage) {
                         .as_ref()
                         .filter(|d| same_track(d.track_id.as_deref(), meta.id.as_deref()))
                         .map(|d| d.secs);
-                    match crate::state::CURRENT_METADATA.lock() {
-                        Ok(mut lock) => *lock = Some(meta),
-                        Err(e) => {
-                            crate::vprintln!("[PLAYER] CURRENT_METADATA lock poisoned: {e}")
-                        }
-                    }
+                    *crate::state::CURRENT_METADATA
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(meta);
                     let mc_metadata = Some((announced, length));
                     PlayerIpcEffects {
                         mc,
