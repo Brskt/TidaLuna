@@ -623,11 +623,7 @@ async fn what_the_session_says_of_its_queue_is_heard_by_its_phones_only() {
     let mut pair = two_sockets(ConnectHttp::production()).await;
     pair.phone_starts_a_session().await;
 
-    pair.say(
-        1,
-        serde_json::json!({ "command": "refreshQueue", "requestId": 8 }),
-    )
-    .await;
+    pair.say(1, refused_queue_load(8)).await;
     let phone: Vec<String> = heard_on(&mut pair.phone, Duration::from_millis(500))
         .await
         .iter()
@@ -638,12 +634,29 @@ async fn what_the_session_says_of_its_queue_is_heard_by_its_phones_only() {
 
     assert_eq!(
         phone,
-        vec!["notifyRequestResult#8", "notifyQueueItemsChanged"]
+        vec!["notifyRequestResult#8", "notifyQueueServerError"]
     );
     assert!(
         outsider.is_empty(),
         "a socket outside the session heard its queue: {outsider:?}"
     );
+}
+
+/// A `loadCloudQueue` whose queue server is refused before any fetch (not https): its refusal goes
+/// to the session's phones, a message on the session's queue that costs no network.
+fn refused_queue_load(request_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "command": "loadCloudQueue",
+        "requestId": request_id,
+        "queueServerInfo": { "serverUrl": "http://api.tidal.com/v1/queues" },
+        "queueInfo": {
+            "queueId": "q-1",
+            "repeatMode": "NONE",
+            "shuffled": false,
+            "maxAfterSize": 10,
+            "maxBeforeSize": 10,
+        },
+    })
 }
 
 /// The commands of the first `count` text messages written to the wire, fewer if it closes or
@@ -672,7 +685,7 @@ async fn closes_next(wire: &mut mpsc::Receiver<WsMessage>) -> bool {
         .is_ok_and(|message| message.is_none())
 }
 
-/// Socket 2 replaces the session socket 1 started and asked a queue refresh of. What the old
+/// Socket 2 replaces the session socket 1 started and loaded a queue on. What the old
 /// session says stays with its phone, which hears it is over and is closed. Socket 2 hears its
 /// own session only.
 #[tokio::test]
@@ -686,12 +699,9 @@ async fn a_replaced_sessions_phone_is_told_and_closed_and_the_new_one_hears_noth
         ClientEvent::Connected(1),
         ClientEvent::Connected(2),
         ClientEvent::message(1, serde_json::json!({ "command": "startSession" })),
+        ClientEvent::message(1, refused_queue_load(5)),
         ClientEvent::message(2, serde_json::json!({ "command": "startSession" })),
         ClientEvent::message(2, serde_json::json!({ "command": "play", "requestId": 9 })),
-        ClientEvent::Message {
-            socket_id: 1,
-            message: serde_json::json!({ "command": "refreshQueue", "requestId": 5 }),
-        },
     ] {
         client_tx.send(event).await.unwrap();
     }
@@ -708,7 +718,7 @@ async fn a_replaced_sessions_phone_is_told_and_closed_and_the_new_one_hears_noth
         vec![
             "notifySessionStarted",
             "notifyRequestResult#5",
-            "notifyQueueItemsChanged",
+            "notifyQueueServerError",
             "notifySessionEnded",
         ]
     );

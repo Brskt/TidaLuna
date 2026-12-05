@@ -1,3 +1,4 @@
+use super::{QueueError, QueueManager, QueueNotifyEvent, QueueState, cursor_in, http};
 use super::http::{ConnectRoot, RootKind, RootedUrl};
 use super::{PendingRetry, QueueError, QueueManager, QueueNotifyEvent, QueueState, http};
 use crate::connect::types::{QueueItem, QueueNotification, RepeatMode};
@@ -168,6 +169,11 @@ impl QueueManager {
                 crate::vprintln!(
                     "[connect::queue] All {raw} items failed to parse; keeping previous queue"
                 );
+                self.state = if self.queue_items.is_empty() {
+                    QueueState::Idle
+                } else {
+                    QueueState::Loaded
+                };
                 return;
             }
             if dropped > 0 {
@@ -179,31 +185,19 @@ impl QueueManager {
             self.queue_items = parsed;
         }
 
-        // Resolve current_index: try response itemId, then hints.
-        // The response may include itemId (UUID). We also have the media_id hint from currentMediaInfo.
+        // The response's itemId first, then the hints; the hints stay what the controller named.
+        // A window without the current track leaves no index: an old one would name another item.
         let item_id_hint = response
             .get("itemId")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| self.current_item_id_hint.clone());
-        // Try matching by item_id (UUID) first, then by media_id (track number)
-        let found = item_id_hint
-            .as_ref()
-            .and_then(|cid| {
-                self.queue_items
-                    .iter()
-                    .position(|item| item.item_id == *cid)
-            })
-            .or_else(|| {
-                self.current_media_id_hint.as_ref().and_then(|mid| {
-                    self.queue_items
-                        .iter()
-                        .position(|item| item.media_id == *mid)
-                })
-            });
-        if found.is_some() {
-            self.current_index = found;
-        }
+        let found = cursor_in(
+            &self.queue_items,
+            item_id_hint.as_deref(),
+            self.current_media_id_hint.as_deref(),
+        );
+        self.current_index = found;
         {
             crate::vprintln!(
                 "[connect::queue] Resolve current_index: item_hint={:?} media_hint={:?} found={:?} first_item_id={} first_media_id={}",

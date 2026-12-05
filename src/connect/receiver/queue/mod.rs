@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::outbox::Outbox;
 use crate::connect::token_state::AuthStore;
 use crate::connect::types::{
-    MediaInfo, QueueChangeReason, QueueInfo, QueueItem, QueueNotification, RepeatMode,
-    RequestResult, ServerInfo,
+    HttpFailure, LoadSource, MediaInfo, NamedMedia, QueueChangeReason, QueueInfo, QueueItem,
+    QueueNotification, RepeatMode, RequestResult, ServerFailure, ServerInfo,
 };
 use crate::player::LoadOrigin;
 use crate::player::ipc::ListenerAct;
@@ -152,6 +152,9 @@ pub(crate) struct QueueManager {
 
     outbox: Outbox,
 
+    /// The queue server turned the window down with a 401. The controller's next queue server
+    /// info fetches it again; any newer load or a new queue drops it.
+    window_awaits_token: bool,
     /// Pending request for retry after token refresh (single retry only)
     pending_retry: Option<PendingRetry>,
     /// Exactly-once gate for client notifications on terminal auth failure.
@@ -165,6 +168,9 @@ pub(crate) struct QueueManager {
     pending_change: Option<PendingChange>,
 }
 
+    /// The track `playbackinfo` turned down with a 401. Played again at the controller's next
+    /// content server info; any other track, a stop or a new queue drops it.
+    pending_media: Option<NamedMedia>,
 struct PendingRetry {
     url: http::RootedUrl,
 }
@@ -191,9 +197,11 @@ impl QueueManager {
             current_media_id_hint: None,
             current_item_id_hint: None,
             outbox,
+            window_awaits_token: false,
             pending_retry: None,
             terminal_notified: false,
             pending_change: None,
+            pending_media: None,
         }
     }
 
@@ -226,7 +234,15 @@ impl QueueManager {
         match command {
             "loadCloudQueue" => self.proc_load_cloud_queue(payload).await,
             "loadMedia" | "loadMediaInfo" => self.proc_load_media(payload).await,
-            "refreshQueue" => self.proc_refresh_queue(payload).await,
+            // No queue means nothing to refresh. A queue a failed window left Idle keeps its info
+            // and is refreshed: the only retry a phone has.
+            "refreshQueue" => match &self.queue_info {
+                None => return Some(self.refuse(command)),
+                Some(info) => {
+                    let window = (info.max_before_size, info.max_after_size);
+                    self.proc_refresh_queue(window).await;
+                }
+            },
             "updateServerInfo" => self.proc_update_server_info(payload).await,
             "next" => return Some(self.step(QueueStep::Next).await),
             "previous" => return Some(self.step(QueueStep::Previous).await),
@@ -276,9 +292,10 @@ impl QueueManager {
     }
 
     /// A step through the controller's queue, whoever asks: its own `next` or `previous`, or a
-    /// listener's during a cast. Refused with no queue loaded, as every command on the queue.
+    /// listener's during a cast. Refused with no queue loaded, as every command on the queue, and
+    /// with no track of it to step from: a step that does nothing is not answered done.
     pub async fn step(&mut self, step: QueueStep) -> RequestResult {
-        if !self.queue_loaded() {
+        if !self.queue_loaded() || self.current_index.is_none() {
             return self.refuse(&format!("{step:?}"));
         }
         match step {
@@ -482,6 +499,35 @@ impl QueueManager {
             .or_else(|| self.current_item_id_hint.clone())
     }
 
+    /// Points the queue at the item the controller named: the hints name it, and the index is
+    /// its place in the window, or none when the window lacks it. By its item id alone: another
+    /// copy of the same track elsewhere in the queue is another item.
+    fn point_cursor_at(&mut self, media: &NamedMedia) {
+        self.current_item_id_hint = Some(media.item_id.clone());
+        self.current_media_id_hint = Some(media.media_id.clone());
+        self.current_index = cursor_in(&self.queue_items, Some(&media.item_id), None);
+    }
+
+    /// A newer command supplants the change the queue server held: its phone hears it cancelled.
+    fn cancel_pending_change(&mut self) {
+        if let Some(replaced) = self.pending_change.take() {
+            self.answer(
+                replaced.socket_id,
+                replaced.request_id,
+                RequestResult::Cancelled,
+            );
+        }
+    }
+
+    /// Takes the server infos `payload` carries. One that does not parse is refused and the one
+    /// in place kept: wiping it would cost every later track its URL.
+    fn adopt_server_infos(&mut self, payload: &serde_json::Value) -> PushedInfos {
+        PushedInfos {
+            content: adopt_server_info(&mut self.content_server, payload, "contentServerInfo"),
+            queue: adopt_server_info(&mut self.queue_server, payload, "queueServerInfo"),
+        }
+    }
+
     /// Announce the queue's shuffle and repeat modes to this host's page, as the phones hear them.
     /// Nothing without a queue.
     pub fn announce_modes(&self) {
@@ -531,13 +577,35 @@ impl QueueManager {
         serde_json::to_value(&notification).unwrap_or_default()
     }
 
-    /// TIDAL's receiver drops its queue when the server refuses a change: every command on the
-    /// queue is then refused until the controller loads one again.
-    fn drop_queue(&mut self) {
-        self.state = QueueState::Idle;
-        self.queue_info = None;
-        self.queue_items.clear();
-        self.current_index = None;
+    /// A queue is over, as when the server refuses a change: what it owned goes with it, its held
+    /// change answered cancelled. Servers and the generation outlive it; the caller bumps the
+    /// generation, which is what voids the gapless slot. Every field is named on purpose.
+    fn reset_queue(&mut self) {
+        let Self {
+            state,
+            queue_info,
+            queue_items,
+            current_index,
+            current_media_id_hint,
+            current_item_id_hint,
+            pending_media,
+            window_awaits_token,
+            pending_change: _,
+            queue_gen: _,
+            http: _,
+            content_server: _,
+            queue_server: _,
+            outbox: _,
+        } = self;
+        *state = QueueState::Idle;
+        *queue_info = None;
+        queue_items.clear();
+        *current_index = None;
+        *current_media_id_hint = None;
+        *current_item_id_hint = None;
+        *pending_media = None;
+        *window_awaits_token = false;
+        self.cancel_pending_change();
     }
 
     fn notify_queue_server_error(&self, error_code: u32, message: &str) {
@@ -549,6 +617,51 @@ impl QueueManager {
             self.outbox.push(QueueNotifyEvent::ToSession(msg));
         }
     }
+}
+
+/// Which server infos a payload replaced: only a fresh one replays what a 401 kept waiting.
+#[derive(Clone, Copy, Debug)]
+struct PushedInfos {
+    content: bool,
+    queue: bool,
+}
+
+/// Where the track named by `item_id`, else `media_id`, sits in `items`.
+fn cursor_in(items: &[QueueItem], item_id: Option<&str>, media_id: Option<&str>) -> Option<usize> {
+    item_id
+        .and_then(|id| items.iter().position(|item| item.item_id == id))
+        .or_else(|| media_id.and_then(|id| items.iter().position(|item| item.media_id == id)))
+}
+
+/// Puts the `key` server info of `payload` in `slot`. Absent leaves the slot; one that does not
+/// parse is logged without its value, which carries tokens, and leaves the slot too.
+fn adopt_server_info(
+    slot: &mut Option<ServerInfo>,
+    payload: &serde_json::Value,
+    key: &str,
+) -> bool {
+    use serde::Deserialize;
+    let Some(raw) = payload.get(key) else {
+        return false;
+    };
+    match ServerInfo::deserialize(raw) {
+        Ok(info) => {
+            *slot = Some(info);
+            true
+        }
+        Err(e) => {
+            crate::verr!(
+                "[connect::queue] {key} refused, the one in place kept: {}",
+                parse_fault(&e)
+            );
+            false
+        }
+    }
+}
+
+/// What a payload's parse failure says without the value it choked on, which may carry a token.
+fn parse_fault(e: &serde_json::Error) -> String {
+    format!("{:?} at column {}", e.classify(), e.column())
 }
 
 fn next_media_seq() -> u32 {

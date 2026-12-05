@@ -1,5 +1,24 @@
 use serde::{Deserialize, Serialize};
 
+/// A track as a controller or the queue server names it: identity, display data, and its
+/// `customData`, announced back as named. Where to fetch it is never in here. This receiver
+/// resolves that itself, leaving a peer no way to point it at what to download.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NamedMedia {
+    pub item_id: String,
+    pub media_id: String,
+    #[serde(default)]
+    pub metadata: Option<MediaMetadata>,
+    #[serde(default)]
+    pub custom_data: Option<serde_json::Value>,
+    #[serde(default)]
+    pub media_type: i32,
+    #[serde(default = "default_policy")]
+    pub policy: serde_json::Value,
+}
+
+/// Where this receiver loads a track it resolved. Kept beside the `MediaInfo`, never in it: the
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MediaInfo {

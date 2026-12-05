@@ -10,83 +10,71 @@
 //! the same module. Visibility is `pub(super)`: `dispatch` in `mod.rs`
 //! can call them, but nothing outside the queue module can.
 
+use serde::Deserialize;
+
+use super::parse_fault;
 use super::http::{ConnectRoot, PutReply, RootKind};
 use super::media::resolve_media_url;
 use super::next_media_seq;
 use super::{
-    MediaInfo, PendingChange, QueueChange, QueueChangeReason, QueueInfo, QueueManager,
-    QueueNotification, QueueNotifyEvent, QueueState, RepeatMode, RequestResult, http,
+    NamedMedia, PendingChange, QueueChange, QueueChangeReason, QueueInfo, QueueManager,
+    QueueNotification, QueueNotifyEvent, QueueState, RequestResult, http,
 };
 
 impl QueueManager {
+    /// Everything is parsed before anything changes, then the queue held is dropped whole, even
+    /// when the new window fails to come. A `queueInfo` that does not parse loads no queue at all.
     pub(super) async fn proc_load_cloud_queue(&mut self, payload: &serde_json::Value) {
-        self.state = QueueState::Loading;
-        self.bump_queue_gen();
-
-        let has_content = payload.get("contentServerInfo").is_some();
-        let has_queue = payload.get("queueServerInfo").is_some();
-        let has_qi = payload.get("queueInfo").is_some();
-        let has_media = payload.get("currentMediaInfo").is_some();
         crate::vprintln!(
             "[connect::queue] loadCloudQueue: contentSI={} queueSI={} queueInfo={} currentMedia={}",
-            has_content,
-            has_queue,
-            has_qi,
-            has_media
+            payload.get("contentServerInfo").is_some(),
+            payload.get("queueServerInfo").is_some(),
+            payload.get("queueInfo").is_some(),
+            payload.get("currentMediaInfo").is_some()
         );
-
-        if let Some(content) = payload.get("contentServerInfo") {
-            self.content_server = serde_json::from_value(content.clone()).ok();
-        }
-        if let Some(queue) = payload.get("queueServerInfo") {
-            self.queue_server = serde_json::from_value(queue.clone()).ok();
-        }
+        let info = match payload.get("queueInfo").map(QueueInfo::deserialize) {
+            Some(Ok(info)) => Some(info),
+            Some(Err(e)) => {
+                crate::verr!(
+                    "[connect::queue] loadCloudQueue: queueInfo refused: {}",
+                    parse_fault(&e)
+                );
+                None
         self.sync_auth_from_server_info();
-        if let Some(qi) = payload.get("queueInfo") {
-            crate::vprintln!("[connect::queue] queueInfo raw: {}", qi);
-            match serde_json::from_value::<QueueInfo>(qi.clone()) {
-                Ok(parsed) => {
-                    crate::vprintln!(
-                        "[connect::queue] queueInfo parsed OK: id={}",
-                        parsed.queue_id
-                    );
-                    self.queue_info = Some(parsed);
-                }
-                Err(e) => {
-                    crate::vprintln!("[connect::queue] queueInfo parse FAILED: {}", e);
-                }
             }
+            None => {
+                crate::verr!("[connect::queue] loadCloudQueue without a queueInfo");
+                None
+            }
+        };
+        let current = match payload.get("currentMediaInfo").map(NamedMedia::deserialize) {
+            Some(Ok(media)) => Some(media),
+            Some(Err(e)) => {
+                crate::verr!(
+                    "[connect::queue] loadCloudQueue: currentMediaInfo refused: {}",
+                    parse_fault(&e)
+                );
+                None
+            }
+            None => None,
+        };
+
+        // TIDAL's receiver drops the queue it holds before fetching any window, the same queue
+        // sent again included (`loadCloudQueue` 0x49a410 in its 2.48.0 receiver).
+        self.bump_queue_gen();
+        self.reset_queue();
+        self.adopt_server_infos(payload);
+        // Before the window, which places the index from these hints.
+        if let Some(ref media) = current {
+            self.point_cursor_at(media);
         }
 
-        // Extract currentMediaInfo hints before loading the queue window;
-        // process_queue_window_response resolves current_index immediately.
-        let current_item_id = payload
-            .get("currentMediaInfo")
-            .and_then(|c| c.get("itemId"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        if let Some(ref id) = current_item_id {
-            self.current_item_id_hint = Some(id.clone());
-        }
-        if let Some(mid) = payload
-            .get("currentMediaInfo")
-            .and_then(|c| c.get("mediaId"))
-            .and_then(|v| v.as_str())
-        {
-            self.current_media_id_hint = Some(mid.to_string());
-        }
-
-        // Load queue window centered on the current item.
-        if let Some(ref qi) = self.queue_info {
-            let before = qi.max_before_size;
-            let after = qi.max_after_size;
-            crate::vprintln!(
-                "[connect::queue] Loading queue window (before={}, after={}, itemId={:?})",
-                before,
-                after,
-                current_item_id
-            );
-            self.load_queue_window(current_item_id.as_deref(), before, after)
+        if let Some(info) = info {
+            let (before, after) = (info.max_before_size, info.max_after_size);
+            self.queue_info = Some(info);
+            self.state = QueueState::Loading;
+            let item_id = current.as_ref().map(|media| media.item_id.clone());
+            self.load_queue_window(item_id.as_deref(), before, after)
                 .await;
             crate::vprintln!(
                 "[connect::queue] Queue window loaded: {} items",
@@ -141,21 +129,13 @@ impl QueueManager {
         }
     }
 
+    /// The controller's pick in its queue, which may lie past the window: the reload then centres
+    /// on the picked track, the window found around it giving its place.
     pub(super) async fn proc_select_queue_item(&mut self, payload: &serde_json::Value) {
         self.state = QueueState::Moving;
         self.bump_queue_gen();
+        self.point_cursor_at(&named);
 
-        if let Some(mi) = payload.get("mediaInfo")
-            && let Ok(mut media) = serde_json::from_value::<MediaInfo>(mi.clone())
-        {
-            // Find index in current queue.
-            if let Some(idx) = self
-                .queue_items
-                .iter()
-                .position(|item| item.item_id == media.item_id)
-            {
-                self.current_index = Some(idx);
-            }
 
             resolve_media_url(&self.http, self.content_server.as_ref(), &mut media).await;
             let seq = next_media_seq();
@@ -169,32 +149,24 @@ impl QueueManager {
         }
     }
 
-    pub(super) async fn proc_refresh_queue(&mut self, _payload: &serde_json::Value) {
+    /// Takes the loaded queue's `(max_before_size, max_after_size)`: `handle_command` refuses a
+    /// refresh with no queue.
+    pub(super) async fn proc_refresh_queue(&mut self, (before, after): (u32, u32)) {
         crate::vprintln!(
-            "[connect::queue] refreshQueue: queueInfo={:?}, currentItemId={:?}",
-            self.queue_info.is_some(),
+            "[connect::queue] refreshQueue: currentItemId={:?}",
             self.current_item_id()
         );
         self.state = QueueState::Loading;
         self.bump_queue_gen();
-
-        if let Some(ref qi) = self.queue_info {
-            self.load_queue_window(
-                self.current_item_id().as_deref(),
-                qi.max_before_size,
-                qi.max_after_size,
-            )
+        self.load_queue_window(self.current_item_id().as_deref(), before, after)
             .await;
-        }
 
+        // The window load updates the info but never drops it.
+        let Some(queue_info) = self.queue_info.clone() else {
+            return;
+        };
         let notification = QueueNotification::NotifyQueueItemsChanged {
-            queue_info: self.queue_info.clone().unwrap_or_else(|| QueueInfo {
-                queue_id: String::new(),
-                repeat_mode: RepeatMode::Off,
-                shuffled: false,
-                max_after_size: 0,
-                max_before_size: 0,
-            }),
+            queue_info,
             reason: Some(QueueChangeReason::RefreshRequested),
         };
         if let Ok(msg) = serde_json::to_value(&notification) {
@@ -212,13 +184,7 @@ impl QueueManager {
         change: QueueChange,
     ) -> Option<RequestResult> {
         self.bump_queue_gen();
-        if let Some(replaced) = self.pending_change.take() {
-            self.answer(
-                replaced.socket_id,
-                replaced.request_id,
-                RequestResult::Cancelled,
-            );
-        }
+        self.cancel_pending_change();
         // A media loaded alone has no cloud queue to change.
         let Some(current) = self.queue_info.clone() else {
             return Some(RequestResult::NoQueue);
@@ -285,7 +251,7 @@ impl QueueManager {
                     .push(QueueNotifyEvent::ToSession(Self::queue_server_refusal(
                         status, &body,
                     )));
-                self.drop_queue();
+                self.reset_queue();
                 Some(RequestResult::Cancelled)
             }
             // TIDAL's receiver leaves these unanswered until a newer change cancels them: the
@@ -326,12 +292,7 @@ impl QueueManager {
             payload.get("contentServerInfo").is_some(),
             payload.get("queueServerInfo").is_some()
         );
-        if let Some(content) = payload.get("contentServerInfo") {
-            self.content_server = serde_json::from_value(content.clone()).ok();
-        }
-        if let Some(queue) = payload.get("queueServerInfo") {
-            self.queue_server = serde_json::from_value(queue.clone()).ok();
-        }
+        let pushed = self.adopt_server_infos(payload);
         self.sync_auth_from_server_info();
 
         // Retry pending request if token was refreshed.
