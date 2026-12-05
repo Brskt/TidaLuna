@@ -183,3 +183,79 @@ impl MockWsConnection {
             .expect("send to the code under test");
     }
 }
+
+/// A TLS acceptor that presents TIDAL's public server certificate but signs its handshake with no
+/// key: a peer holding the certificate without its key. rustls checks key against certificate only
+/// in `with_single_cert`, not in `CertifiedKey::new`. It speaks only the `versions` given.
+pub fn keyless_tls_acceptor(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> tokio_rustls::TlsAcceptor {
+    static CERT_PEM: &[u8] = include_bytes!("ws/certs/tidal_server_cert.pem");
+    let certs = rustls_pemfile::certs(&mut &CERT_PEM[..])
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("the tracked server certificate parses");
+    let key = rustls::sign::CertifiedKey::new(certs, Arc::new(Keyless));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .expect("versions the provider supports")
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(FixedCert(Arc::new(key))));
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
+/// Whether `e` is the refusal of a handshake signature the certificate's key did not make.
+pub fn is_bad_signature(e: &std::io::Error) -> bool {
+    matches!(
+        e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadSignature
+        ))
+    )
+}
+
+#[derive(Debug)]
+struct FixedCert(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for FixedCert {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// Signs with RSA-PSS, the scheme the certificate's RSA key allows, but a signature of no key.
+#[derive(Debug)]
+struct Keyless;
+
+impl rustls::sign::SigningKey for Keyless {
+    fn choose_scheme(
+        &self,
+        offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        offered
+            .contains(&rustls::SignatureScheme::RSA_PSS_SHA256)
+            .then(|| Box::new(KeylessSigner) as Box<dyn rustls::sign::Signer>)
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::RSA
+    }
+}
+
+#[derive(Debug)]
+struct KeylessSigner;
+
+impl rustls::sign::Signer for KeylessSigner {
+    fn sign(&self, _: &[u8]) -> std::result::Result<Vec<u8>, rustls::Error> {
+        Ok(vec![0x42; 256])
+    }
+
+    fn scheme(&self) -> rustls::SignatureScheme {
+        rustls::SignatureScheme::RSA_PSS_SHA256
+    }
+}

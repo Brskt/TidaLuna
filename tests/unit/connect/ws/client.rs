@@ -29,6 +29,31 @@ async fn dial(port: u16) -> WsClient {
         .unwrap()
 }
 
+/// A device presenting TIDAL's certificate without its key is not dialled: the dial a session
+/// takes, TLS and all, refuses its handshake. On the real clock, on purpose: from 2031-05-16 the
+/// certificate our receiver presents has expired, and this fails on it.
+#[tokio::test]
+async fn a_device_without_its_certificates_key_is_not_dialled() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = crate::connect::testing::keyless_tls_acceptor(&[&rustls::version::TLS13]);
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let _ = acceptor.accept(tcp).await;
+    });
+    let (event_tx, _events) = mpsc::channel(8);
+
+    let Err(refused) = WsClient::connect("127.0.0.1", port, false, event_tx).await else {
+        panic!("a keyless device was dialled");
+    };
+    let bad_signature = matches!(
+        refused.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+        Some(tokio_tungstenite::tungstenite::Error::Io(io))
+            if crate::connect::testing::is_bad_signature(io)
+    );
+    assert!(bad_signature, "{refused:?}");
+}
+
 /// What was queued when the last holder let go is written, then the Close follows: a client closed
 /// on the spot would drop the queue, and the end of a session sent a moment before with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

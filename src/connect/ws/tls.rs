@@ -1,6 +1,9 @@
-use rustls::ClientConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::verify_server_cert_signed_by_trust_anchor;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{ClientConfig, RootCertStore};
 use rustls::{DigitallySignedStruct, Error, SignatureScheme};
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
@@ -11,80 +14,66 @@ const TIDAL_ROOT_CA_PEM: &str = include_str!("certs/tidal_root_ca.pem");
 /// Build a rustls ClientConfig that trusts only the TIDAL CA bundle
 /// and skips hostname verification (devices are addressed by IP, not DNS).
 pub(crate) fn tidal_client_tls_config() -> anyhow::Result<Arc<ClientConfig>> {
-    let mut root_store = rustls::RootCertStore::empty();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = tidal_server_verifier(tidal_root_store()?, &provider);
 
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    Ok(Arc::new(config))
+}
+
+fn tidal_root_store() -> anyhow::Result<RootCertStore> {
+    let mut root_store = RootCertStore::empty();
     for pem in [TIDAL_TS_CA_PEM, TIDAL_ROOT_CA_PEM] {
         let mut reader = std::io::BufReader::new(pem.as_bytes());
         for cert in rustls_pemfile::certs(&mut reader) {
             root_store.add(cert?)?;
         }
     }
-
-    // Build a standard WebPKI verifier, then wrap it to skip hostname check
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(root_store),
-        provider.clone(),
-    )
-    .build()?;
-
-    let verifier = TidalCertVerifier { inner };
-
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-
-    Ok(Arc::new(config))
+    Ok(root_store)
 }
 
-/// Custom certificate verifier that delegates CA chain validation to the
-/// standard WebPKI verifier but skips hostname verification.
-///
-/// SAFETY: Hostname check is intentionally skipped because TIDAL Connect
-/// devices are discovered via mDNS and addressed by IP, not DNS hostname.
-/// The server certificate is signed by TIDAL's private CA, which is
-/// sufficient to authenticate the device.
+fn tidal_server_verifier(
+    roots: RootCertStore,
+    provider: &CryptoProvider,
+) -> Arc<dyn ServerCertVerifier> {
+    Arc::new(TidalChainVerifier {
+        roots,
+        algs: provider.signature_verification_algorithms,
+    })
+}
+
+/// Accepts a certificate whose chain verifies, at `now`, to a TIDAL root for server use. The name
+/// dialled is no part of it: devices are dialled by IP, and TIDAL's controller ignores it too
+/// (`checkServerIdentity: () => null`). It proves a TIDAL-issued key, not which device holds it.
 #[derive(Debug)]
-struct TidalCertVerifier {
-    inner: Arc<dyn ServerCertVerifier>,
+struct TidalChainVerifier {
+    roots: RootCertStore,
+    algs: WebPkiSupportedAlgorithms,
 }
 
-impl ServerCertVerifier for TidalCertVerifier {
+impl ServerCertVerifier for TidalChainVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        // Try standard verification first (works if server cert has matching SAN)
-        match self.inner.verify_server_cert(
-            end_entity,
+        let cert = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(
+            &cert,
+            &self.roots,
             intermediates,
-            server_name,
-            ocsp_response,
             now,
-        ) {
-            Ok(v) => Ok(v),
-            Err(Error::InvalidCertificate(rustls::CertificateError::NotValidForName)) => {
-                // Hostname mismatch is expected: devices use IP addresses.
-                // The CA chain was still validated by the inner verifier before
-                // it rejected the hostname; the cert is authentic.
-                //
-                // Logged to surface a LAN MITM in traces: a legitimate
-                // device mismatch happens once per connection attempt, while
-                // a hostile peer could trigger a flood of these.
-                crate::vprintln!(
-                    "[connect::ws::tls] Accepted TIDAL-signed cert despite hostname mismatch: {:?}",
-                    server_name
-                );
-                Ok(ServerCertVerified::assertion())
-            }
-            Err(e) => Err(e),
-        }
+            self.algs.all,
+        )?;
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -93,7 +82,7 @@ impl ServerCertVerifier for TidalCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
     }
 
     fn verify_tls13_signature(
@@ -102,11 +91,11 @@ impl ServerCertVerifier for TidalCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.inner.supported_verify_schemes()
+        self.algs.supported_schemes()
     }
 }
 
@@ -139,3 +128,7 @@ pub(super) fn build_tls_acceptor() -> anyhow::Result<TlsAcceptor> {
 pub(super) fn build_tls_acceptor() -> anyhow::Result<TlsAcceptor> {
     anyhow::bail!("no TIDAL Connect server key was bundled at build time")
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/connect/ws/tls.rs"]
+mod tests;
