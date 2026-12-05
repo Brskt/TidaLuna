@@ -625,20 +625,15 @@ wrap_task! {
                         secs,
                     ));
                 }
-                match crate::state::CURRENT_METADATA.lock() {
-                    Ok(mut lock) => {
-                        *lock = Some(crate::state::TrackMetadata {
-                            title: self.title.clone(),
-                            artist: self.artist.clone(),
-                            quality: String::new(),
-                            id: self.track_id.clone(),
-                            ..Default::default()
-                        });
-                    }
-                    Err(e) => {
-                        crate::vprintln!("[connect] CURRENT_METADATA lock poisoned: {e}")
-                    }
-                }
+                *crate::state::CURRENT_METADATA
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(crate::state::TrackMetadata {
+                    title: self.title.clone(),
+                    artist: self.artist.clone(),
+                    quality: String::new(),
+                    id: self.track_id.clone(),
+                    ..Default::default()
+                });
             });
         }
     }

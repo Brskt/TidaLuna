@@ -58,9 +58,6 @@ pub(crate) enum Admission {
 
 struct SessionData {
     session_id: String,
-    _app_id: String,
-    _app_name: String,
-    _credential: Option<String>,
     /// Mutable status field - directly mutated, not via snapshot getter
     status: SessionStatus,
     connected_sockets: HashSet<u32>,
@@ -191,9 +188,6 @@ impl ReceiverSession {
 
         self.session = Some(SessionData {
             session_id: session_id.clone(),
-            _app_id: app_id,
-            _app_name: app_name,
-            _credential: credential,
             status: SessionStatus::Active,
             connected_sockets: sockets,
         });

@@ -86,11 +86,14 @@ impl MdnsAdvertiser {
         Ok(())
     }
 
-    /// Stop advertising. Sends goodbye packet (TTL=0) via unregister.
+    /// Stop advertising. Queues the goodbye packet (TTL=0) via unregister.
     pub fn stop(&mut self) {
         if let Some(fullname) = self.registered_fullname.take() {
-            // unregister() sends goodbye synchronously before returning
-            let _ = self.daemon.unregister(&fullname);
+            // `unregister` only queues the goodbye: the daemon thread sends it, or `Exit` does
+            // for a service still registered
+            if let Err(e) = self.daemon.unregister(&fullname) {
+                crate::vprintln!("[connect::mdns] Goodbye not queued: {e}");
+            }
             crate::vprintln!("[connect::mdns] Stopped advertising");
         }
     }

@@ -1,12 +1,11 @@
 //! Structured task management for the connect module.
 //!
 //! `TaskGroup` owns every async task spawned on behalf of the module and
-//! reports a classified outcome for each one at shutdown: completed, aborted,
-//! panicked, or still running past its deadline (for unabortable blocking
-//! work). A group dropped without `shutdown`, its owner aborted or unwound by
-//! a panic, cancels its token and aborts its tasks, as a `JoinSet` does: a
-//! crash in one subsystem cannot leave orphan tasks holding network sockets
-//! or locks.
+//! reports a classified outcome for each one at shutdown: completed, panicked,
+//! or aborted when still running past its deadline. A group dropped without
+//! `shutdown`, its owner aborted or unwound by a panic, cancels its token and
+//! aborts its tasks, as a `JoinSet` does: a crash in one subsystem cannot
+//! leave orphan tasks holding network sockets or locks.
 
 // Panic reporting via JoinError::into_panic only works when the binary is
 // compiled with panic = "unwind"; panic = "abort" terminates the process
