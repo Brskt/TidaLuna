@@ -16,7 +16,7 @@ impl AudioCache {
 
         fs::create_dir_all(&audio_dir).ok();
 
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
 
         // WAL mode for concurrent reads
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -52,7 +52,7 @@ impl AudioCache {
 
         // Last: SQLite's own checkpoint serves the writes above, and goes off only once the
         // thread that replaces it runs.
-        let checkpointer = Checkpointer::start(&conn, &db_path);
+        let checkpointer = Checkpointer::start(&mut conn, &db_path);
 
         // No eviction here: a cache over its cap (the cap lowered by a session that ended before
         // its own pass did) is trimmed by [`settle_after_open`] once the cache is shared. The init

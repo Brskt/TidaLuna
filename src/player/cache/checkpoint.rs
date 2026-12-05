@@ -1,8 +1,9 @@
 //! The checkpoint of the cache index's write-ahead log, run by a thread of its own on a second
 //! connection, keeping its cost out of every commit made under the cache lock.
 
-use rusqlite::{Connection, ffi};
-use std::ffi::{c_char, c_int, c_void};
+use rusqlite::Connection;
+use rusqlite::hooks::Wal;
+use std::ffi::c_int;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -36,36 +37,34 @@ impl Shared {
     }
 }
 
-/// Runs on the writer's thread and only rings the bell. Always answers OK: an error would surface
-/// as the failure of a statement whose commit has happened.
-unsafe extern "C" fn on_commit(
-    shared: *mut c_void,
-    _db: *mut ffi::sqlite3,
-    _schema: *const c_char,
-    pages: c_int,
-) -> c_int {
-    if pages >= WAL_PAGES {
-        // SAFETY: `shared` is the pointer `Checkpointer::start` registered with this hook, from
-        // an `Arc` the registration owns a count of; `stop` unregisters the hook before that
-        // count is released, and the hook only runs inside a statement of the connection.
-        unsafe { &*shared.cast::<Shared>() }.ring();
+/// SQLite's own checkpoint back on `conn`, for a start that turned it off and then failed: without
+/// it nothing would checkpoint the log until the index closes.
+fn restore_auto_checkpoint(conn: &Connection) {
+    if let Err(e) = conn.pragma_update(None, "wal_autocheckpoint", WAL_PAGES) {
+        crate::verr!("[CACHE]  Automatic checkpoint left off, the log grows until close: {e}");
     }
-    ffi::SQLITE_OK
 }
 
+/// Stop the thread and wait for it; a checkpoint under way finishes first.
+fn halt(shared: &Shared, thread: JoinHandle<()>) {
+    shared.mailbox().stop = true;
+    shared.bell.notify_one();
+    let _ = thread.join();
+}
+
+/// Only ever built hooked: `stop` ends the thread, and the hook goes with the connection.
 pub(super) struct Checkpointer {
     shared: Arc<Shared>,
-    hooked: bool,
-    thread: Option<JoinHandle<()>>,
+    thread: JoinHandle<()>,
 }
 
 impl Checkpointer {
     /// Take the checkpoint off `conn`: a thread with a connection of its own to `db_path`, woken
     /// by `conn`'s commit hook once the log is [`WAL_PAGES`] long. `None` when it cannot start,
     /// and then `conn` keeps SQLite's automatic checkpoint, which only this success turns off.
-    pub(super) fn start(conn: &Connection, db_path: &Path) -> Option<Self> {
+    pub(super) fn start(conn: &mut Connection, db_path: &Path) -> Option<Self> {
         let side = Connection::open(db_path)
-            .map_err(|e| crate::vprintln!("[CACHE]  No checkpoint connection: {e}"))
+            .inspect_err(|e| crate::vprintln!("[CACHE]  No checkpoint connection: {e}"))
             .ok()?;
         let shared = Arc::new(Shared::default());
         let thread = std::thread::Builder::new()
@@ -74,53 +73,45 @@ impl Checkpointer {
                 let shared = Arc::clone(&shared);
                 move || run(&side, &shared)
             })
-            .map_err(|e| crate::vprintln!("[CACHE]  No checkpoint thread: {e}"))
+            .inspect_err(|e| crate::vprintln!("[CACHE]  No checkpoint thread: {e}"))
             .ok()?;
-        let mut checkpointer = Self {
-            shared,
-            hooked: false,
-            thread: Some(thread),
-        };
         let armed = conn
             .pragma_update(None, "wal_autocheckpoint", 0)
             .and_then(|()| conn.pragma_update(None, "journal_size_limit", WAL_FILE_LIMIT));
         if let Err(e) = armed {
             crate::vprintln!("[CACHE]  Checkpoint pragmas refused: {e}");
-            checkpointer.stop(Some(conn));
+            halt(&shared, thread);
+            restore_auto_checkpoint(conn);
             return None;
         }
-        // SAFETY: `conn` stays open for as long as the hook is registered (`stop` takes it down
-        // first); the context is the `Shared` of the `Arc` this count is leaked from, handed back
-        // by `stop`; the hook only reads it through a shared reference.
-        unsafe {
-            let context = Arc::into_raw(Arc::clone(&checkpointer.shared)).cast_mut();
-            ffi::sqlite3_wal_hook(conn.handle(), Some(on_commit), context.cast());
+        // After the pragma, which would replace it. Runs on the writer's thread and only rings the
+        // bell; it owns a count of `shared`, freed by SQLite with the connection: no commit can
+        // reach a `Shared` that is gone. Always OK: an error would fail a committed statement.
+        let hooked = conn.wal_hook(Some({
+            let shared = Arc::clone(&shared);
+            move |_: &mut Wal, pages: c_int| {
+                if pages >= WAL_PAGES {
+                    shared.ring();
+                }
+                Ok(())
+            }
+        }));
+        if let Err(e) = hooked {
+            crate::vprintln!("[CACHE]  Checkpoint hook refused: {e}");
+            halt(&shared, thread);
+            restore_auto_checkpoint(conn);
+            return None;
         }
-        checkpointer.hooked = true;
         // The log a previous session left, checkpointed without waiting for the first writes.
-        checkpointer.shared.ring();
-        Some(checkpointer)
+        shared.ring();
+        Some(Self { shared, thread })
     }
 
-    /// End the hook, then the thread (the caller takes `conn` down after this returns): a
-    /// checkpoint cannot be running on a connection that is being closed.
-    pub(super) fn stop(&mut self, conn: Option<&Connection>) {
-        if self.hooked
-            && let Some(conn) = conn
-        {
-            // SAFETY: the hook registered by `start` is replaced by none, after which no commit
-            // runs it; the count `start` leaked is then handed back, once (`hooked` is cleared).
-            unsafe {
-                ffi::sqlite3_wal_hook(conn.handle(), None, std::ptr::null_mut());
-                Arc::decrement_strong_count(Arc::as_ptr(&self.shared));
-            }
-            self.hooked = false;
-        }
-        self.shared.mailbox().stop = true;
-        self.shared.bell.notify_one();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+    /// End the thread (the caller takes the connection down after this returns): a checkpoint
+    /// cannot be running on a connection that is being closed. The hook stays until then, ringing
+    /// a bell nobody answers.
+    pub(super) fn stop(self) {
+        halt(&self.shared, self.thread);
     }
 }
 

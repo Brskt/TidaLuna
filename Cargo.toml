@@ -121,7 +121,7 @@ reqwest = { workspace = true, features = [
 ] }
 rtrb = "0.4.1"
 rubato = "5.1.0"
-rusqlite = { version = "0.43.0", features = ["backup", "bundled"] }
+rusqlite = { version = "0.43.0", features = ["backup", "bundled", "hooks"] }
 
 rusty-leveldb = "4.0.2"
 semver = { workspace = true }

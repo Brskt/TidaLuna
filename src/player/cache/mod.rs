@@ -214,14 +214,15 @@ impl AudioCache {
     /// End the checkpoint thread, then close the index. The order matters (only the last connection
     /// to close deletes the `-wal` and `-shm`), and the thread holds the other one.
     pub(crate) fn close(&mut self) {
-        if let Some(mut checkpointer) = self.checkpointer.take() {
-            checkpointer.stop(self.conn.as_ref());
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if let Some(checkpointer) = self.checkpointer.take() {
+            checkpointer.stop();
         }
-        if let Some(conn) = self.conn.take() {
-            self.closed = true;
-            if let Err((_, e)) = conn.close() {
-                crate::verr!("[CACHE]  Index not closed, its log stays for the next launch: {e}");
-            }
+        self.closed = true;
+        if let Err((_, e)) = conn.close() {
+            crate::verr!("[CACHE]  Index not closed, its log stays for the next launch: {e}");
         }
     }
 }
