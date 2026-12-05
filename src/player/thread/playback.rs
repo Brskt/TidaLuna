@@ -4,6 +4,23 @@ use super::output::{
 };
 use super::{DecodeEvent, PlayerThread};
 use crate::player::{DeviceErrorKind, MediaErrorCode, PlaybackState, PlayerEvent, format_ms};
+use std::sync::mpsc;
+
+/// What the control thread reads for a decode thread that hung up before it was retired.
+const DECODER_LOST: &str = "the decoder stopped unexpectedly";
+
+/// The next report of a decode thread. A hung-up channel while `commands_open` is its last
+/// report: every typed exit sends an event first, and only a panic leaves none.
+fn next_decode_event(rx: &mpsc::Receiver<DecodeEvent>, commands_open: bool) -> Option<DecodeEvent> {
+    match rx.try_recv() {
+        Ok(event) => Some(event),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) if commands_open => {
+            Some(DecodeEvent::Error(DECODER_LOST.to_string()))
+        }
+        Err(mpsc::TryRecvError::Disconnected) => None,
+    }
+}
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Whether a fatal `DecodeEvent::Error` must be settled in place: the drain path
@@ -179,7 +196,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // will produce nothing more, and without this the fade would never conclude.
         let mut outgoing_reached_end = false;
         if let Some(ref rx) = self.decode_event_rx {
-            while let Ok(event) = rx.try_recv() {
+            while let Some(event) = next_decode_event(rx, self.decode_cmd_tx.is_some()) {
                 match event {
                     DecodeEvent::Finished => {
                         outgoing_reached_end = true;
@@ -364,7 +381,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let mut incoming_failed: Option<IncomingFailure> = None;
         let mut incoming_finished = false;
         if let Some(ref pending) = self.pending_crossfade {
-            while let Ok(event) = pending.event_rx.try_recv() {
+            // The record owns the command side until it is taken: a hang-up here is a death.
+            while let Some(event) = next_decode_event(&pending.event_rx, true) {
                 match event {
                     DecodeEvent::Error(e) => {
                         incoming_failed = Some(IncomingFailure::Decode(e));
@@ -382,10 +400,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // still has to happen, and the completion it implies belongs
                     // after the promotion, not to the track still playing.
                     DecodeEvent::Finished => incoming_finished = true,
-                    // Asked for by the very caller that is tearing this fade down, and not a
-                    // failure. Recorded as one it would discard the staged bytes, which are
-                    // still good, and cancel a fade whose cancellation is already under way.
-                    DecodeEvent::Stopped => {}
+                    // Only the reader sends this, a teardown taking the record before its Stop:
+                    // the staged download was cancelled without un-naming it (a stale load's
+                    // cleanup). The next tick reads the dropped channel as a lost decoder.
+                    DecodeEvent::Stopped => break,
                     // Nothing seeks the incoming track: it has no public identity
                     // until promotion; no command can name it.
                     DecodeEvent::SeekComplete { .. } => {}

@@ -2,6 +2,7 @@ use super::output::AudioPipeline;
 use super::seek_epoch::SeekEpoch;
 use super::{DecodeCommand, DecodeEvent};
 use crate::player::buffer::{RamBuffer, ReadStop};
+use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
@@ -681,23 +682,16 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                     let _ = event_tx.send(DecodeEvent::Stopped);
                     return;
                 }
-                // A dead network says so two ways: the READER gave up after thirty seconds
-                // (`TimedOut`), or the WRITER gave up first and stored its failure
-                // (`ConnectionAborted`). On a pulled cable the writer always wins that race,
-                // eight reconnects with backoff against thirty seconds, so listening for the
-                // timeout alone surfaced a cut network as "unexpected error (NPO03)".
-                if let symphonia::core::errors::Error::IoError(ref io) = e
-                    && matches!(
-                        io.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionAborted
-                    )
-                {
-                    crate::vprintln!("[DECODE] Network stalled: {e}");
-                    let _ = event_tx.send(DecodeEvent::NetworkStalled);
-                    return;
+                match classify_packet_failure(&e) {
+                    PacketFailure::Network => {
+                        crate::vprintln!("[DECODE] Network stalled: {e}");
+                        let _ = event_tx.send(DecodeEvent::NetworkStalled);
+                    }
+                    PacketFailure::Source => {
+                        let _ = event_tx.send(DecodeEvent::Error(format!("packet error: {e}")));
+                        let _ = event_tx.send(DecodeEvent::Finished);
+                    }
                 }
-                let _ = event_tx.send(DecodeEvent::Error(format!("packet error: {e}")));
-                let _ = event_tx.send(DecodeEvent::Finished);
                 return;
             }
         };

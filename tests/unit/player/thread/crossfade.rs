@@ -2,8 +2,8 @@
 //! test comes from the `harness` fixture the sidecars of `thread/` share.
 
 use super::IncomingFailure;
-use crate::player::thread::DecodeCommand;
 use crate::player::thread::harness::{Harness, fault_flag, harness};
+use crate::player::thread::{DecodeCommand, DecodeEvent};
 use crate::player::{LoadRequest, PlaybackState, PlayerEvent, ResumePolicy};
 use crate::state::current_track_fixture::CurrentTrackSlot;
 use std::sync::atomic::AtomicBool;
@@ -15,10 +15,14 @@ use std::sync::{Arc, Mutex};
 const SIX_SECONDS: u64 = 44_100 * 2 * 6;
 
 /// A player mid-fade: the outgoing track is playing and the incoming one is armed.
-/// The returned receiver keeps the incoming decoder's command channel alive.
-fn arm_for_promotion(h: &mut Harness, incoming_secs: f64) -> mpsc::Receiver<DecodeCommand> {
+/// The returned pair keeps the incoming decoder's two channels alive: a hung-up event channel
+/// reads as the decoder's death.
+fn arm_for_promotion(
+    h: &mut Harness,
+    incoming_secs: f64,
+) -> (mpsc::Receiver<DecodeCommand>, mpsc::Sender<DecodeEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
-    let (_event_tx, event_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
     h.player.current_duration = 200.0;
     h.player.sample_rate = 44_100;
     h.player.channels = 2;
@@ -51,7 +55,7 @@ fn arm_for_promotion(h: &mut Harness, incoming_secs: f64) -> mpsc::Receiver<Deco
         media_format: None,
         incoming_finished: false,
     });
-    cmd_rx
+    (cmd_rx, event_tx)
 }
 
 /// A promotion is not a load: it publishes the generation its fade was ARMED under, carried on
@@ -249,7 +253,7 @@ async fn a_cancelled_fade_leaves_the_next_track_staged_and_a_promotion_spends_it
 fn a_teardown_waits_out_a_swap_in_progress_and_promotes_it() {
     let _slot = CurrentTrackSlot::clear();
     let mut h = harness();
-    let incoming_cmds = arm_for_promotion(&mut h, 246.0);
+    let (incoming_cmds, _incoming_events) = arm_for_promotion(&mut h, 246.0);
     let link = crate::player::thread::output::CrossfadeLink {
         attach: Arc::new(Mutex::new(None)),
         cancel: Arc::new(AtomicBool::new(false)),
@@ -459,7 +463,7 @@ fn a_lost_output_cancels_the_fade_it_carried() {
         (STREAM_ERR_DEFAULT_GONE, || true),
     ] {
         let mut h = harness();
-        let incoming = arm_for_promotion(&mut h, 246.0);
+        let (incoming, _incoming_events) = arm_for_promotion(&mut h, 246.0);
         // The harness holds no buffer and the device is named and absent: nothing opens one.
         h.player.current_device_id = Some("Speakers (Gone DAC)".to_string());
         h.player.output_is_default = false;
@@ -883,7 +887,9 @@ fn mint_a_load_on_the_ipc_thread() -> (u32, u32) {
 
 /// A track playing under the seq its own load minted, with a fade to B finished by the callback
 /// and not yet adopted.
-fn a_finished_fade_out_of_a_loaded_track(h: &mut Harness) -> mpsc::Receiver<DecodeCommand> {
+fn a_finished_fade_out_of_a_loaded_track(
+    h: &mut Harness,
+) -> (mpsc::Receiver<DecodeCommand>, mpsc::Sender<DecodeEvent>) {
     let (gen_a, seq_a) = mint_a_load_on_the_ipc_thread();
     publish_source(
         gen_a,

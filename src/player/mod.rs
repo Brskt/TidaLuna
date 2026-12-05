@@ -17,9 +17,6 @@ pub(crate) use length::dash_fixture;
 mod load;
 mod load_state;
 pub(crate) mod normalization;
-// Compiled where it serves and where it is tested: only the two Windows engines consult it,
-// but the classification is pure and its tests earn their place on every host.
-#[cfg(any(target_os = "windows", test))]
 mod packet_failure;
 mod protocol;
 mod resume;
