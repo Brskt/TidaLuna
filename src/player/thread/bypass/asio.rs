@@ -313,9 +313,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         crate::vprintln!(
                             "[ASIO] No ASIO driver found, falling back to shared mode"
                         );
-                        if let Some(cancel) = self.asio_stream_cancel.take() {
-                            cancel.store(true, Relaxed);
-                        }
+                        super::super::retire_reader(
+                            &mut self.asio_stream_cancel,
+                            self.current_buffer.as_ref(),
+                        );
                         self.is_asio_mode = false;
                         let kind = DeviceErrorKind::AsioDriverNotFound;
                         (self.callback)(PlayerEvent::DeviceError(kind));
@@ -330,9 +331,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             crate::vprintln!(
                                 "[ASIO] Driver rejects the track format, falling back to shared"
                             );
-                            if let Some(cancel) = self.asio_stream_cancel.take() {
-                                cancel.store(true, Relaxed);
-                            }
+                            super::super::retire_reader(
+                                &mut self.asio_stream_cancel,
+                                self.current_buffer.as_ref(),
+                            );
                             self.is_asio_mode = false;
                             let kind = DeviceErrorKind::AsioFormatUnsupported;
                             (self.callback)(PlayerEvent::DeviceError(kind));
@@ -351,9 +353,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         // a superseded verdict would cancel a live decoder and demote a track
                         // the driver never refused.
                         if verdict_names_current_stream(self.current_asio_stream_id, stream_id) {
-                            if let Some(cancel) = self.asio_stream_cancel.take() {
-                                cancel.store(true, Relaxed);
-                            }
+                            super::super::retire_reader(
+                                &mut self.asio_stream_cancel,
+                                self.current_buffer.as_ref(),
+                            );
                             // Per-track skip: remember this track; its shared re-arm must NOT
                             // re-engage ASIO (loop), but keep ASIO on globally (no sticky clear:
                             // `AsioRateUnsupported` is not in the frontend's disable list).
@@ -374,9 +377,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     }
                     AsioEvent::InitFailed(e) => {
                         crate::vprintln!("[ASIO] Init failed, falling back to shared mode: {e}");
-                        if let Some(cancel) = self.asio_stream_cancel.take() {
-                            cancel.store(true, Relaxed);
-                        }
+                        super::super::retire_reader(
+                            &mut self.asio_stream_cancel,
+                            self.current_buffer.as_ref(),
+                        );
                         self.is_asio_mode = false;
                         let kind = DeviceErrorKind::AsioInitFailed;
                         (self.callback)(PlayerEvent::DeviceError(kind));
@@ -421,9 +425,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             crate::vprintln!(
                 "[ASIO] watchdog: no playback progress for 2s; this track plays shared (ASIO stays on)"
             );
-            if let Some(cancel) = self.asio_stream_cancel.take() {
-                cancel.store(true, Relaxed);
-            }
+            super::super::retire_reader(&mut self.asio_stream_cancel, self.current_buffer.as_ref());
             // Mirror the RateUnsupported exit: remember the track; its shared re-arm must not
             // loop back into ASIO, and emit AsioRateUnsupported (not in the frontend's disable
             // list) to keep ASIO enabled.

@@ -288,9 +288,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             crate::vprintln!(
                                 "[WASAPI] Init failed, falling back to shared mode: {e}"
                             );
-                            if let Some(cancel) = self.exclusive_stream_cancel.take() {
-                                cancel.store(true, Relaxed);
-                            }
+                            super::super::retire_reader(
+                                &mut self.exclusive_stream_cancel,
+                                self.current_buffer.as_ref(),
+                            );
                             self.is_exclusive_mode = false;
                             let kind = DeviceErrorKind::ExclusiveModeNotAllowed;
                             (self.callback)(PlayerEvent::DeviceError(kind));
@@ -298,18 +299,20 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         }
                         ExclusiveEvent::DeviceLocked(e) => {
                             crate::vprintln!("[WASAPI] Device locked by another process: {e}");
-                            if let Some(cancel) = self.exclusive_stream_cancel.take() {
-                                cancel.store(true, Relaxed);
-                            }
+                            super::super::retire_reader(
+                                &mut self.exclusive_stream_cancel,
+                                self.current_buffer.as_ref(),
+                            );
                             self.is_exclusive_mode = false;
                             let kind = DeviceErrorKind::Locked;
                             (self.callback)(PlayerEvent::DeviceError(kind));
                             self.rearm_shared_after_exclusive_failure(kind);
                         }
                         ExclusiveEvent::FormatUnsupported { stream_id } => {
-                            if let Some(cancel) = self.exclusive_stream_cancel.take() {
-                                cancel.store(true, Relaxed);
-                            }
+                            super::super::retire_reader(
+                                &mut self.exclusive_stream_cancel,
+                                self.current_buffer.as_ref(),
+                            );
                             // Per-track skip: remember this track; its shared re-arm must not
                             // loop back into exclusive, but keep exclusive on globally
                             // (ExclusiveFormatUnsupported is not in the frontend disable list).
