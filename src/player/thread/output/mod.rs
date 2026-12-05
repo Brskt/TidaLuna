@@ -85,15 +85,12 @@ pub(super) fn probe_audio_format(
         })
         .ok_or_else(|| "No audio track found".to_string())?;
 
-    let sample_rate = params.sample_rate.unwrap_or(44100);
+    let source_format =
+        crate::player::source_format::SourceFormat::of(params).map_err(|e| e.to_string())?;
     Ok(ProbeInfo {
-        sample_rate,
-        channels: params
-            .channels
-            .as_ref()
-            .map(|c| c.count() as u16)
-            .unwrap_or(2),
-        duration: crate::player::length::track_secs(track, sample_rate, buffer),
+        sample_rate: source_format.sample_rate,
+        channels: source_format.channels,
+        duration: crate::player::length::track_secs(track, source_format.sample_rate, buffer),
         bit_depth: params.bits_per_sample,
         codec: codec_name(params.codec),
     })

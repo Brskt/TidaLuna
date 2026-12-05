@@ -3,6 +3,7 @@ use super::seek_epoch::SeekEpoch;
 use super::{DecodeCommand, DecodeEvent};
 use crate::player::buffer::{RamBuffer, ReadStop};
 use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
+use crate::player::source_format::SourceFormat;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
@@ -363,30 +364,25 @@ fn decode_loop(cfg: DecodeThreadConfig) {
             }
         };
 
-    let track = match format
-        .tracks()
-        .iter()
-        .find(|t| matches!(&t.codec_params, Some(CodecParameters::Audio(_))))
-    {
-        Some(t) => t.clone(),
-        None => {
-            let _ = event_tx.send(DecodeEvent::Error("no audio track found".into()));
-            return;
-        }
+    let Some((track, audio_params)) = format.tracks().iter().find_map(|t| match &t.codec_params {
+        Some(CodecParameters::Audio(p)) => Some((t, p)),
+        _ => None,
+    }) else {
+        let _ = event_tx.send(DecodeEvent::Error("no audio track found".into()));
+        return;
     };
 
     let track_id = track.id;
-    let audio_params = match &track.codec_params {
-        Some(CodecParameters::Audio(p)) => p,
-        _ => unreachable!("track was selected as audio"),
-    };
     let codec_id = audio_params.codec;
-    let source_rate = audio_params.sample_rate.unwrap_or(44100);
-    let source_channels = audio_params
-        .channels
-        .as_ref()
-        .map(|c| c.count())
-        .unwrap_or(2);
+    let source_format = match SourceFormat::of(audio_params) {
+        Ok(source_format) => source_format,
+        Err(e) => {
+            let _ = event_tx.send(DecodeEvent::Error(format!("unusable source format: {e}")));
+            return;
+        }
+    };
+    let source_rate = source_format.sample_rate;
+    let source_channels = usize::from(source_format.channels);
 
     let mut decoder =
         match symphonia::default::get_codecs().make_audio_decoder(audio_params, &decoder_opts) {
