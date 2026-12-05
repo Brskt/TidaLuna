@@ -218,6 +218,11 @@ async fn routing_loop(
                                 None // Sessions have their own notification protocol
                             }
                             DispatchedCommand::Playback { command, payload } => {
+                                // A stop also drops a track waiting on a token: a late
+                                // `updateServerInfo` would otherwise play it again.
+                                if command == "stop" {
+                                    queue_mgr.cancel_pending_media();
+                                }
                                 dispatch_playback(&mut playback_ctrl, &command, &payload);
                                 Some(RequestResult::Done)
                             }
@@ -388,6 +393,8 @@ async fn settle(
                 end,
             ))) => {
                 playback_ctrl.reset();
+                // A suspended session keeps its queue, never a track waiting on its token.
+                queue_mgr.cancel_pending_media();
                 // The page restores its own shuffle and repeat as it takes the player back.
                 crate::connect::ipc::post_emit("connect.receiver.modes_released");
                 match end {
@@ -440,6 +447,7 @@ async fn apply_queue_effect(
         }
         QueueNotifyEvent::SetMedia {
             media_info,
+            source,
             media_seq_no,
         } => {
             crate::vprintln!(
@@ -447,7 +455,7 @@ async fn apply_queue_effect(
                 media_info.item_id,
                 media_seq_no
             );
-            playback_ctrl.set_media(media_info.clone(), media_seq_no);
+            playback_ctrl.set_media(media_info.clone(), source, media_seq_no);
             emit_receiver_metadata(&media_info);
         }
         QueueNotifyEvent::SetNextMedia {

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// A track as a controller or the queue server names it: identity, display data, and its
@@ -19,13 +21,38 @@ pub(crate) struct NamedMedia {
 }
 
 /// Where this receiver loads a track it resolved. Kept beside the `MediaInfo`, never in it: the
+/// track goes on the wire and to the page, the signed urls and the key go to the player alone.
+pub(crate) enum LoadSource {
+    /// One stream (BTS), its key empty when the stream is clear.
+    Direct(crate::state::StreamSource),
+    /// The init segment, then every media segment, in the codec `format` names.
+    Dash {
+        init_url: String,
+        segments: Vec<String>,
+        format: String,
+    },
+}
+
+impl From<NamedMedia> for MediaInfo {
+    fn from(named: NamedMedia) -> Self {
+        Self {
+            item_id: named.item_id,
+            media_id: named.media_id,
+            stream_type: None,
+            metadata: named.metadata,
+            custom_data: named.custom_data,
+            media_type: named.media_type,
+            policy: named.policy,
+            stream: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MediaInfo {
     pub item_id: String,
     pub media_id: String,
-    #[serde(default)]
-    pub src_url: Option<String>,
     #[serde(default)]
     pub stream_type: Option<String>,
     #[serde(default)]
@@ -69,13 +96,86 @@ impl ResolvedStream {
             sample_rate: number("sampleRate"),
         }
     }
+
+/// A track as `notifyMediaChanged` announces it: what the controller named, `srcUrl` always empty.
+/// Listed field by field, which keeps anything unwritten off the wire.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Announced<'a> {
+    item_id: &'a str,
+    media_id: &'a str,
+    src_url: &'static str,
+    stream_type: Option<&'a str>,
+    /// Never null: TIDAL's page reads the length off it and throws on a null one.
+    metadata: Cow<'a, MediaMetadata>,
+    /// JSON text: TIDAL's controller parses it without a guard.
+    custom_data: String,
+    media_type: i32,
+    policy: &'a serde_json::Value,
+}
+
+/// A peer's `customData` as JSON text. Text that does not parse is announced as `{}`, since the
+/// controller would throw on it; an empty one goes as is, read as absent.
+fn announced_custom_data(custom_data: Option<&serde_json::Value>) -> String {
+    match custom_data {
+        Some(serde_json::Value::String(text))
+            if text.is_empty() || serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok() =>
+        {
+            text.clone()
+        }
+        Some(serde_json::Value::String(_)) | None => "{}".to_string(),
+        Some(value) => value.to_string(),
+    }
+}
+
+/// A peer's `customData` with the format of the stream that plays written over it: TIDAL's page
+/// shows a cast track's quality from these fields alone, and LOW when they are missing. What the
+/// peer sent besides is kept when it is an object; anything else has no field to keep.
+fn announced_with_stream(
+    custom_data: Option<&serde_json::Value>,
+    stream: &ResolvedStream,
+) -> String {
+    let mut fields = match custom_data {
+        Some(serde_json::Value::Object(fields)) => fields.clone(),
+        Some(serde_json::Value::String(text)) => serde_json::from_str(text).unwrap_or_default(),
+        _ => serde_json::Map::new(),
+    };
+    if let Ok(serde_json::Value::Object(format)) = serde_json::to_value(stream) {
+        fields.extend(format.into_iter().filter(|(_, value)| !value.is_null()));
+    }
+    serde_json::Value::Object(fields).to_string()
 }
 
 impl MediaInfo {
+    pub(crate) fn announcement(&self) -> Announced<'_> {
+        let metadata = match &self.metadata {
+            Some(metadata) => Cow::Borrowed(metadata),
+            None => Cow::Owned(MediaMetadata {
+                title: Some("Unknown".to_string()),
+                album_title: None,
+                artists: None,
+                duration: None,
+                images: None,
+            }),
+        };
+        Announced {
+            item_id: &self.item_id,
+            media_id: &self.media_id,
+            src_url: "",
+            stream_type: self.stream_type.as_deref(),
+            metadata,
+            custom_data: match &self.stream {
+                Some(stream) => announced_with_stream(self.custom_data.as_ref(), stream),
+                None => announced_custom_data(self.custom_data.as_ref()),
+            },
+            media_type: self.media_type,
+            policy: &self.policy,
+        }
+    }
+
     /// The announcement the local page receives: the track as the controller sees it, plus the
-    /// stream resolved for it (`null` when none was, for a source the controller supplied or a
-    /// resolution that failed). Both travel in one payload. A format cannot then be matched to
-    /// another track than the one it was resolved for.
+    /// stream resolved for it (`null` when the resolution failed). Both travel in one payload.
+    /// A format cannot then be matched to another track than the one it was resolved for.
     pub(crate) fn page_payload(&self) -> serde_json::Value {
         let mut payload = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
         if let Some(object) = payload.as_object_mut() {

@@ -1,5 +1,15 @@
 use crate::app_state::with_state;
-use crate::connect::types::{MediaInfo, PlayerState};
+use crate::connect::types::{LoadSource, MediaInfo, PlayerState};
+use crate::player::SegmentListFault;
+
+/// The first of a manifest's media URLs this receiver will not fetch: the track's own and every
+/// DASH segment must be HTTPS on a TIDAL media host. The media client reaches any host, as
+/// plugins may, and only TIDAL's answer vouches for these URLs.
+fn first_refused<'a>(src_url: &'a str, segments: &'a [String]) -> Option<&'a str> {
+    std::iter::once(src_url)
+        .chain(segments.iter().map(String::as_str))
+        .find(|url| !url::Url::parse(url).is_ok_and(|parsed| crate::state::media_class(&parsed)))
+}
 
 /// Which load a player event comes from, as the bridge hands it over.
 ///
@@ -93,80 +103,82 @@ impl SpeakerBridge {
         Self
     }
 
-    /// Load and play a track. Extracts url/format/key from MediaInfo.
-    /// Supports both direct streams (BTS/FLAC) and DASH (AAC).
+    /// Load and play `media_info` from `source`, a direct stream (BTS/FLAC) or DASH (AAC).
     ///
     /// The event generation the load's events start at, `None` when the track never reached
     /// the player. No `PlayerEvent` follows a refusal; the caller's `Preparing` would stand
     /// forever unless it answers for the failure itself.
-    pub fn prepare(&self, media_info: &MediaInfo) -> Option<u32> {
-        let url = match &media_info.src_url {
-            Some(url) => url.clone(),
-            None => {
-                crate::verr!("[connect::bridge] MediaInfo without srcUrl - cannot load");
+    pub fn prepare(&self, media_info: &MediaInfo, source: Option<LoadSource>) -> Option<u32> {
+        let Some(source) = source else {
+            crate::verr!("[connect::bridge] MediaInfo with no resolved stream, cannot load");
+            return None;
+        };
+        // Named in Connect's space from end to end, never compared against the frontend's: the
+        // receiver's metadata task records this same id.
+        let media_id = media_info.track_id();
+
+        let (url, segments) = match &source {
+            LoadSource::Direct(stream) => (stream.url.as_str(), &[][..]),
+            LoadSource::Dash {
+                init_url, segments, ..
+            } => (init_url.as_str(), segments.as_slice()),
+        };
+        if let Some(refused) = first_refused(url, segments) {
+            crate::verr!(
+                "[connect::bridge] Refused a media url outside the TIDAL media hosts: {}",
+                crate::util::refused_host(refused)
+            );
+            return None;
+        }
+
+        let stream = match source {
+            LoadSource::Direct(stream) => stream,
+            LoadSource::Dash {
+                init_url,
+                segments,
+                format,
+            } => return Self::load_dash(init_url, segments, format, media_id),
+        };
+        with_state(|state| {
+            state
+                .player
+                .load_and_play(stream, media_id, crate::player::LoadOrigin::Connect)
+        })
+    }
+
+    fn load_dash(
+        init_url: String,
+        segments: Vec<String>,
+        format: String,
+        media_id: Option<String>,
+    ) -> Option<u32> {
+        crate::vprintln!(
+            "[connect::bridge] Loading DASH: {} segments, codec={}",
+            segments.len(),
+            format
+        );
+        let segments = match crate::player::SegmentUrls::new(segments) {
+            Ok(segments) => segments,
+            Err(SegmentListFault::Empty) => {
+                crate::verr!("[connect::bridge] Player DASH load error: empty segment list");
+                return None;
+            }
+            Err(SegmentListFault::TooMany(count)) => {
+                crate::verr!(
+                    "[connect::bridge] Player DASH load error: {} segments, past what a manifest may expand to",
+                    count
+                );
                 return None;
             }
         };
-
-        let format = media_info
-            .stream_type
-            .clone()
-            .unwrap_or_else(|| "progressive".to_string());
-
-        // DASH path: init_url in src_url, segment URLs in custom_data
-        let dash_segments = media_info
-            .custom_data
-            .as_ref()
-            .and_then(|cd| cd.get("dashSegmentUrls"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>()
-            });
-
-        if let Some(segments) = dash_segments {
-            crate::vprintln!(
-                "[connect::bridge] Loading DASH: {} segments, codec={}",
-                segments.len(),
-                format
-            );
-            // Named in Connect's space from end to end, never compared against the
-            // frontend's: the receiver's metadata task records this same id.
-            let media_id = media_info.track_id();
-            let Some(segments) = crate::player::SegmentUrls::new(segments) else {
-                crate::verr!("[connect::bridge] Player DASH load error: empty segment list");
-                return None;
-            };
-            return with_state(|state| {
-                state.player.load_dash(
-                    url,
-                    segments,
-                    format,
-                    media_id,
-                    // A controller's track: not one the page's normalization names.
-                    crate::player::normalization::TrackGains::UNITY,
-                    crate::player::LoadOrigin::Connect,
-                )
-            });
-        }
-
-        // Direct stream path (BTS/FLAC)
-        let key = media_info
-            .custom_data
-            .as_ref()
-            .and_then(|cd| cd.get("encryptionKey"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let media_id = media_info.track_id();
         with_state(|state| {
-            state.player.load_and_play(
-                url,
+            state.player.load_dash(
+                init_url,
+                segments,
                 format,
-                key,
                 media_id,
+                // A controller's track: not one the page's normalization names.
+                crate::player::normalization::TrackGains::UNITY,
                 crate::player::LoadOrigin::Connect,
             )
         })

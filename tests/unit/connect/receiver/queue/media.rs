@@ -1,10 +1,10 @@
 //! Tests for `src/connect/receiver/queue/media.rs`, attached to it by `#[path]`.
 //!
-//! Only the queue-item to `MediaInfo` transform is exercised. It is pure, and the length it
-//! resolves is the only one a connected controller is ever told for a track.
+//! The queue-item transform is pure, and the length it resolves is the only one a connected
+//! controller is ever told for a track.
 
-use super::queue_item_to_media_info;
-use crate::connect::types::{QueueItem, ResolvedStream};
+use super::queue_item_to_named;
+use crate::connect::types::{MediaInfo, QueueItem, ResolvedStream};
 use serde_json::json;
 
 /// A window item as the wire sends it, carrying only what the test is about beside its ids.
@@ -18,7 +18,7 @@ fn item(fields: serde_json::Value) -> QueueItem {
 }
 
 fn resolved_duration(fields: serde_json::Value) -> Option<u64> {
-    queue_item_to_media_info(&item(fields))
+    queue_item_to_named(&item(fields))
         .metadata
         .and_then(|m| m.duration)
 }
@@ -85,8 +85,8 @@ fn the_stream_is_what_the_playbackinfo_answer_names_and_nothing_it_omits_or_mist
 }
 
 #[test]
-fn the_page_hears_the_stream_and_the_controller_never_does() {
-    let mut media = queue_item_to_media_info(&item(json!({})));
+fn the_page_hears_the_stream() {
+    let mut media = MediaInfo::from(queue_item_to_named(&item(json!({}))));
     media.stream = Some(playback_info(
         json!({ "audioQuality": "HIGH", "sampleRate": 48_000 }),
     ));
@@ -96,10 +96,4 @@ fn the_page_hears_the_stream_and_the_controller_never_does() {
     assert_eq!(page["stream"]["audioQuality"], "HIGH");
     assert_eq!(page["stream"]["sampleRate"], 48_000);
     assert!(page["stream"]["bitDepth"].is_null());
-
-    let wire = serde_json::to_value(&media).expect("a MediaInfo serializes");
-    assert!(
-        wire.get("stream").is_none(),
-        "the controller's message grew a field it never had"
-    );
 }

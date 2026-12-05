@@ -33,7 +33,7 @@ fn media_the_bridge_cannot_load_does_not_strand_the_state() {
     let to_session = Outbox::default();
     let mut controller = PlaybackController::new(SpeakerBridge::new(), to_session.clone());
 
-    controller.set_media(media("88264189", None), 1);
+    controller.set_media(media("88264189", None), None, 1);
 
     assert_eq!(
         controller.state,

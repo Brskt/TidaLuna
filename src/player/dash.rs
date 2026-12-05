@@ -23,7 +23,7 @@ pub struct DashManifest {
 /// unbounded value space: `mediaPresentationDuration="P100Y"` over one-tick segments is a
 /// schema-valid manifest that demands more allocations than the process can survive. Neither
 /// ingress is ours. `player.parse_dash` is reachable from any script in the TIDAL frame, which
-/// is where plugin code runs. `apply_dash_manifest` parses what the Connect receiver fetched
+/// is where plugin code runs. `parse_dash_manifest` parses what the Connect receiver fetched
 /// over HTTPS from a `*.tidal.com` host for a media id a LAN peer chose; those bytes are
 /// TIDAL's answer rather than the peer's, a weaker path this parser still cannot tell apart.
 ///

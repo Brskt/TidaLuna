@@ -179,13 +179,10 @@ pub(crate) enum QueueChangeReason {
 pub(crate) struct QueueItem {
     #[serde(default)]
     pub active: Option<bool>,
-    #[serde(default, rename = "src_url")]
-    pub src_url: Option<String>,
     #[serde(default, rename = "duration_ms")]
     pub duration_ms: Option<u64>,
-    #[serde(alias = "item_id", alias = "id")]
+    #[serde(alias = "id")]
     pub item_id: String,
-    #[serde(alias = "media_id")]
     pub media_id: String,
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,

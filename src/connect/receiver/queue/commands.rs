@@ -14,8 +14,6 @@ use serde::Deserialize;
 
 use super::http::{ConnectRoot, PutReply};
 use super::parse_fault;
-use super::media::resolve_media_url;
-use super::next_media_seq;
 use super::{
     NamedMedia, PendingChange, QueueChange, QueueChangeReason, QueueInfo, QueueManager,
     QueueNotification, QueueNotifyEvent, QueueState, RequestResult, http,
@@ -81,70 +79,52 @@ impl QueueManager {
             );
         }
 
-        // If a currentMediaInfo is provided, send it to PlaybackController directly.
-        if let Some(current) = payload.get("currentMediaInfo") {
-            crate::vprintln!("[connect::queue] currentMediaInfo raw: {}", current);
-            match serde_json::from_value::<MediaInfo>(current.clone()) {
-                Ok(mut media) => {
-                    crate::vprintln!(
-                        "[connect::queue] currentMediaInfo parsed: id={} media={}",
-                        media.item_id,
-                        media.media_id
-                    );
-                    self.current_media_id_hint = Some(media.media_id.clone());
-                    self.current_item_id_hint = Some(media.item_id.clone());
-                    resolve_media_url(&self.http, self.content_server.as_ref(), &mut media).await;
-                    let seq = next_media_seq();
-                    self.outbox.push(QueueNotifyEvent::SetMedia {
-                        media_info: media,
-                        media_seq_no: seq,
-                    });
-                }
-                Err(e) => {
-                    crate::vprintln!("[connect::queue] currentMediaInfo parse FAILED: {}", e);
-                }
-            }
+        if let Some(named) = current {
+            self.play(named).await;
         }
     }
 
     pub(super) async fn proc_load_media(&mut self, payload: &serde_json::Value) {
-        crate::vprintln!(
-            "[connect::queue] loadMedia: hasMediaInfo={}",
-            payload.get("mediaInfo").is_some()
-        );
-        self.state = QueueState::Loading;
+        let Some(named) = Self::named_media_of(payload, "loadMedia") else {
+            return;
+        };
         self.bump_queue_gen();
-
-        if let Some(mi) = payload.get("mediaInfo")
-            && let Ok(mut media) = serde_json::from_value::<MediaInfo>(mi.clone())
-        {
-            resolve_media_url(&self.http, self.content_server.as_ref(), &mut media).await;
-            let seq = next_media_seq();
-            self.state = QueueState::Loaded;
-            self.outbox.push(QueueNotifyEvent::SetMedia {
-                media_info: media,
-                media_seq_no: seq,
-            });
-        }
+        self.state = QueueState::Loaded;
+        self.play(named).await;
     }
 
     /// The controller's pick in its queue, which may lie past the window: the reload then centres
     /// on the picked track, the window found around it giving its place.
     pub(super) async fn proc_select_queue_item(&mut self, payload: &serde_json::Value) {
+        let Some(named) = Self::named_media_of(payload, "selectQueueItem") else {
+            return;
+        };
         self.state = QueueState::Moving;
         self.bump_queue_gen();
         self.point_cursor_at(&named);
 
+        self.state = QueueState::Loaded;
+        self.play(named).await;
 
-            resolve_media_url(&self.http, self.content_server.as_ref(), &mut media).await;
-            let seq = next_media_seq();
-            self.state = QueueState::Loaded;
-            self.outbox.push(QueueNotifyEvent::SetMedia {
-                media_info: media,
-                media_seq_no: seq,
-            });
+        self.reload_queue_window_around_current().await;
+    }
 
-            self.reload_queue_window_around_current().await;
+    /// The track a command's `mediaInfo` names. One absent or not parsing leaves the queue as it
+    /// was.
+    fn named_media_of(payload: &serde_json::Value, command: &str) -> Option<NamedMedia> {
+        match payload.get("mediaInfo").map(NamedMedia::deserialize) {
+            Some(Ok(media)) => Some(media),
+            Some(Err(e)) => {
+                crate::verr!(
+                    "[connect::queue] {command}: mediaInfo refused: {}",
+                    parse_fault(&e)
+                );
+                None
+            }
+            None => {
+                crate::verr!("[connect::queue] {command} without a mediaInfo");
+                None
+            }
         }
     }
 
@@ -293,7 +273,15 @@ impl QueueManager {
         );
         let pushed = self.adopt_server_infos(payload);
 
+        // A track a 401 kept is played again once a content server info arrives, and only then.
+        if pushed.content
+            && let Some(named) = self.pending_media.take()
         {
+            crate::vprintln!(
+                "[connect::queue] updateServerInfo: replaying {}",
+                named.item_id
+            );
+            self.play(named).await;
         }
 
         // A change refused with a 401 is not sent again: TIDAL's receiver reloads the window

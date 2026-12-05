@@ -10,7 +10,7 @@ pub(crate) use error::QueueError;
 pub(crate) use http::ConnectHttp;
 
 use change::QueueChange;
-use media::{queue_item_to_media_info, resolve_media_url};
+use media::{Resolution, queue_item_to_named, resolve_media_url};
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -43,8 +43,10 @@ pub(crate) enum QueueNotifyEvent {
         socket_id: u32,
         message: serde_json::Value,
     },
+    /// A track to play, with where to load it from: `None` when it did not resolve.
     SetMedia {
         media_info: MediaInfo,
+        source: Option<LoadSource>,
         media_seq_no: u32,
     },
     SetNextMedia {
@@ -414,14 +416,45 @@ impl QueueManager {
         if let Some(item) = self.queue_items.get(idx) {
             self.current_media_id_hint = Some(item.media_id.clone());
             self.current_item_id_hint = Some(item.item_id.clone());
-            let mut media = queue_item_to_media_info(item);
-            resolve_media_url(&self.http, self.content_server.as_ref(), &mut media).await;
-            let seq = next_media_seq();
-            self.outbox.push(QueueNotifyEvent::SetMedia {
-                media_info: media,
-                media_seq_no: seq,
-            });
+            let named = queue_item_to_named(item);
+            self.play(named).await;
         }
+    }
+
+    /// Every track this receiver plays goes through here: resolved, then announced.
+    async fn play(&mut self, named: NamedMedia) {
+        let resolution = resolve_media_url(&self.http, self.content_server.as_ref(), &named).await;
+        self.announce(named, resolution);
+    }
+
+    /// Hands the playback a resolved track, or a refused one for it to fail. A 401 also tells
+    /// the session's phones, which renew the token, and keeps the track for that token. Any
+    /// newer track supplants the one kept.
+    fn announce(&mut self, named: NamedMedia, resolution: Resolution) {
+        self.pending_media = None;
+        let (media_info, source) = match resolution {
+            Resolution::Resolved { media, source } => (media, Some(source)),
+            Resolution::Refused(media) => (media, None),
+            Resolution::TokenExpired { media, body } => {
+                self.outbox
+                    .push(QueueNotifyEvent::ToSession(Self::content_server_refusal(
+                        401, &body,
+                    )));
+                self.pending_media = Some(named);
+                (media, None)
+            }
+        };
+        self.outbox.push(QueueNotifyEvent::SetMedia {
+            media_info,
+            source,
+            media_seq_no: next_media_seq(),
+        });
+    }
+
+    /// A stop or an ended session drops the track a 401 kept: a late token must not bring it
+    /// back.
+    pub fn cancel_pending_media(&mut self) {
+        self.pending_media = None;
     }
 
     /// Controller sends "previous" - skip to previous track.
@@ -449,7 +482,7 @@ impl QueueManager {
         if let Some(idx) = self.current_index {
             let next_idx = idx + 1;
             if next_idx < self.queue_items.len() {
-                let media = queue_item_to_media_info(&self.queue_items[next_idx]);
+                let media = MediaInfo::from(queue_item_to_named(&self.queue_items[next_idx]));
                 let seq = next_media_seq();
                 self.outbox.push(QueueNotifyEvent::SetNextMedia {
                     media_info: media,
@@ -551,6 +584,10 @@ impl QueueManager {
         ));
         serde_json::to_value(&notification).unwrap_or_default()
     }
+
+    fn content_server_refusal(status: u16, body: &str) -> serde_json::Value {
+        let notification =
+            QueueNotification::NotifyContentServerError(HttpFailure::new(status, body));
         serde_json::to_value(&notification).unwrap_or_default()
     }
 

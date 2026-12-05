@@ -1,11 +1,11 @@
 use super::outbox::Outbox;
 use crate::connect::receiver::speaker_bridge::{EventStamp, SpeakerBridge};
 use crate::connect::types::{
-    MediaInfo, MediaMetadata, PbPlayState, PbState, PlaybackNotification, PlayerState,
+    LoadSource, MediaInfo, MediaMetadata, PbPlayState, PbState, PlaybackNotification, PlayerState,
 };
 
 pub(crate) enum PlaybackNotifyEvent {
-    /// For the live session's phones alone: the track it plays carries the stream's own URL and key.
+    /// For the live session's phones alone.
     ToSession(serde_json::Value),
     Internal(PlaybackInternalEvent),
 }
@@ -66,8 +66,14 @@ impl PlaybackController {
         }
     }
 
-    /// Load a media item for playback.
-    pub fn set_media(&mut self, media_info: MediaInfo, media_seq_no: u32) {
+    /// Load a media item for playback, from `source`: `None` when it did not resolve, which fails
+    /// it. The source is handed to the player and kept nowhere.
+    pub fn set_media(
+        &mut self,
+        media_info: MediaInfo,
+        source: Option<LoadSource>,
+        media_seq_no: u32,
+    ) {
         if media_seq_no < self.media_seq_no {
             crate::vprintln!(
                 "[connect::playback] Stale media seq: now={}, recv={}",
@@ -102,7 +108,7 @@ impl PlaybackController {
         self.state = PbState::Preparing;
         self.play_state = PbPlayState::Playing; // Default intent: autoplay
 
-        let handed_to_player = self.bridge.prepare(&media_info);
+        let handed_to_player = self.bridge.prepare(&media_info, source);
         if let Some(seq) = handed_to_player {
             self.load_seq = seq;
         }
@@ -284,10 +290,9 @@ impl PlaybackController {
         }
     }
 
-    /// The local decoder measured the track's real length. `NotifyMediaChanged` is the only
-    /// message carrying a length: correcting one means sending it a second time.
-    /// It is sent only when the figure actually changes: a repeat the controller did not need
-    /// is a repeat it might render.
+    /// The local decoder measured the track's real length. `notifyMediaChanged` is the only
+    /// message carrying one; correcting it means resending, and only when the figure changes:
+    /// a repeat the controller did not need is one it might render.
     pub fn on_duration_measured(
         &mut self,
         duration_ms: u64,
@@ -338,8 +343,8 @@ impl PlaybackController {
         // Check if gapless next media is valid
         if let Some(next) = self.next_media.take() {
             if next.queue_gen == self.queue_gen {
-                // Queue unchanged - use preloaded next
-                self.set_media(next.media, next.media_seq_no);
+                // Queue unchanged: play the preloaded next, which never resolved and fails as such.
+                self.set_media(next.media, None, next.media_seq_no);
                 return;
             }
             crate::vprintln!("[connect::playback] Next media invalidated: queue changed");
@@ -407,37 +412,14 @@ impl PlaybackController {
     }
 
     fn notify_media_changed(&self) {
-        if let Some(ref media) = self.current_media {
-            // The native parser takes all 7 fields as fixed types: a null srcUrl or
-            // customData fails it.
-            let mut announced_media = media.clone();
-            if announced_media.src_url.is_none() {
-                announced_media.src_url = Some(String::new());
-            }
-            match &announced_media.custom_data {
-                Some(serde_json::Value::String(_)) => {}
-                Some(v) => {
-                    announced_media.custom_data = Some(serde_json::Value::String(v.to_string()));
-                }
-                None => {
-                    announced_media.custom_data = Some(serde_json::Value::String("{}".to_string()));
-                }
-            }
-            if announced_media.metadata.is_none() {
-                announced_media.metadata = Some(MediaMetadata {
-                    title: Some("Unknown".to_string()),
-                    album_title: None,
-                    artists: None,
-                    duration: None,
-                    images: None,
-                });
-            }
-            let notification = PlaybackNotification::NotifyMediaChanged {
-                media_info: Box::new(announced_media),
-            };
-            if let Ok(msg) = serde_json::to_value(&notification) {
-                self.outbox.push(PlaybackNotifyEvent::ToSession(msg));
-            }
+        if let Some(ref media) = self.current_media
+            && let Ok(media_info) = serde_json::to_value(media.announcement())
+        {
+            let msg = serde_json::json!({
+                "command": "notifyMediaChanged",
+                "mediaInfo": media_info,
+            });
+            self.outbox.push(PlaybackNotifyEvent::ToSession(msg));
         }
     }
 }
