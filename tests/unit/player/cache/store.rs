@@ -177,3 +177,28 @@ fn a_verdict_taken_before_a_clear_and_a_store_leaves_the_new_entry() {
     assert!(cache.lookup_path("t").is_some());
     assert_eq!(fs::read(&path).unwrap(), [b'C'; 20]);
 }
+
+// A TIDAL track and a plugin-chosen id that a 64-bit FNV-1a gave one file.
+const VICTIM: &str = "https://sp-ad-fa.audio.tidal.com/mediatracks/CAEaKQoh/0.flac";
+const CLASH: &str = "https://evil.example/Gy4tRFMRJ6BOO05-etUdMA";
+
+/// A plugin picks an id that names another track's file; each id keeps its own file and bytes.
+#[test]
+fn two_ids_the_old_hash_could_not_tell_apart_each_keep_their_own_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cache = AudioCache::open_with_capacity(tmp.path(), 1000).unwrap();
+    assert_eq!(
+        store_again(&mut cache, VICTIM, &[b'A'; 40]),
+        StoreOutcome::Kept
+    );
+    assert_eq!(
+        store_again(&mut cache, CLASH, &[b'B'; 30]),
+        StoreOutcome::Kept
+    );
+
+    let victim = cache.lookup_path(VICTIM).expect("the victim keeps its row");
+    let clash = cache.lookup_path(CLASH).expect("the second id has a row");
+    assert_ne!(victim, clash);
+    assert_eq!(fs::read(&victim).unwrap(), [b'A'; 40]);
+    assert_eq!(fs::read(&clash).unwrap(), [b'B'; 30]);
+}

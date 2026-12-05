@@ -204,8 +204,10 @@ impl AudioCache {
             };
             for file in files.flatten() {
                 let name = file.file_name().to_string_lossy().into_owned();
-                let is_entry = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
-                if is_entry && !known.contains(&name) && fs::remove_file(file.path()).is_ok() {
+                if is_entry_name(&name)
+                    && !known.contains(&name)
+                    && fs::remove_file(file.path()).is_ok()
+                {
                     removed += 1;
                 }
             }

@@ -39,10 +39,10 @@ fn serialize_size<S: serde::Serializer>(bytes: &u64, serializer: S) -> Result<S:
     serializer.serialize_str(&format_size(*bytes))
 }
 
-/// What the cached files contain: v1 is TIDAL's ciphertext as fetched, v0 was
-/// decrypted audio. Bump on any change to the contents - AES-CTR carries no auth
-/// tag: a stale entry decodes to noise instead of failing. Wipe, never guess.
-const CACHE_FORMAT_VERSION: i64 = 1;
+/// What the cached files contain and how they are named: v2 names them by SHA-256, v1 by a hash
+/// two ids could share, v0 held decrypted audio. Bump on any change to either. AES-CTR carries no
+/// auth tag: a stale entry decodes to noise instead of failing. Wipe, never guess.
+const CACHE_FORMAT_VERSION: i64 = 2;
 
 /// Eviction hysteresis: evict until total_size < max_bytes * 0.9.
 const EVICTION_FACTOR: f64 = 0.9;
@@ -139,15 +139,16 @@ fn next_access_stamp(conn: &Connection, now: i64) -> i64 {
     now.max(max_seen + 1)
 }
 
-/// Hash a track_id to a hex string for filesystem storage.
+/// The file name of a track_id's entry: its SHA-256 in lowercase hex. A plugin picks the ids it
+/// loads, and a weaker hash let one id name another's file; the name must resist a second preimage.
 fn track_hash(track_id: &str) -> String {
-    // Simple FNV-1a hash for fast, well-distributed sharding
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in track_id.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{:016x}", hash)
+    use sha2::{Digest, Sha256};
+    base16ct::lower::encode_string(&Sha256::digest(track_id.as_bytes()))
+}
+
+/// Whether a file in a shard has the shape [`track_hash`] gives an entry's name.
+fn is_entry_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn shard_prefix(hash: &str) -> &str {
