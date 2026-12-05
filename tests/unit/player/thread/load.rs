@@ -271,7 +271,10 @@ fn playing_a(
     h.player.current_duration = 214.0;
     h.player.current_product_id = Some("a-product".to_string());
     h.player
-        .set_committed_track(Some((A_ID.to_string(), "flac".to_string())));
+        .set_committed_track(Some(crate::player::track_identity::CommittedTrack {
+            id: A_ID.to_string(),
+            format: "flac".to_string(),
+        }));
     slot
 }
 

@@ -23,7 +23,7 @@ pub(crate) use paths::{InstallDir, install_dir};
 pub(crate) use paths::{data_dir, home_folder};
 pub use track::{
     CURRENT_METADATA, CURRENT_TRACK, PreloadedTrack, PromotionVerdict, Publication, RetainedTrack,
-    TrackInfo, TrackMetadata,
+    StreamSource, TrackInfo, TrackMetadata,
 };
 
 /// One directory per test process, `<temp>/tidalunar-test-<pid>-<nonce>`, swept by the next

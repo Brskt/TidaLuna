@@ -56,7 +56,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
     const MAX_RECONNECTS: u32 = 8;
     // The ciphertext staging copy follows the head, not the stream: frozen while a restart
     // fills a window, resumed when the stream comes back to the head's end.
-    let mut cipher_sink = open_cipher_sink(&task_canonical_id);
+    let mut cipher_sink = open_cipher_sink(task_canonical_id);
     // Whether the stream being read extends the head, the only one the sink may take.
     let mut streaming_head = true;
 
@@ -94,7 +94,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
             // it carries have to come from the same owner, and adoption can land between
             // two reads of it.
             let owner = writer.owner();
-            let Some(fetch_url) = owner.fetch_url(&task_canonical_id, &url) else {
+            let Some(fetch_url) = owner.fetch_url(task_canonical_id, &url) else {
                 // The retained track is no longer ours: this task is stale.
                 return;
             };
@@ -147,7 +147,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                     // Resumed only where it matches the head byte for byte; a copy that drifted
                     // from it would be stored as the track.
                     cipher_sink = if target == 0 {
-                        open_cipher_sink(&task_canonical_id)
+                        open_cipher_sink(task_canonical_id)
                     } else {
                         cipher_sink
                             .take()
@@ -164,7 +164,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                 // Server ignored Range, restart from beginning
                 crate::vprintln2!("[STREAM] Server ignored Range header, restarting from byte 0");
                 streaming_head = writer.reset_for_range(0);
-                cipher_sink = open_cipher_sink(&task_canonical_id);
+                cipher_sink = open_cipher_sink(task_canonical_id);
                 (range_resp, 0u64)
             } else {
                 crate::vprintln3!(
@@ -317,7 +317,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                         }
                         // One read, for the same reason as the restart path above.
                         let owner = writer.owner();
-                        let Some(fetch_url) = owner.fetch_url(&task_canonical_id, &url) else {
+                        let Some(fetch_url) = owner.fetch_url(task_canonical_id, &url) else {
                             // The retained track is no longer ours. This task is stale.
                             return;
                         };

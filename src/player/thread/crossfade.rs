@@ -1,6 +1,7 @@
 use super::decode::{DecodeThreadConfig, spawn_decode_thread};
 use super::output::CrossfadeSlot;
 use super::{CrossfadeState, DecodeCommand, PlayerThread};
+use crate::player::track_identity::CommittedTrack;
 use crate::player::{MediaErrorCode, MediaFormatSnapshot, PlayerEvent};
 use std::sync::atomic::{
     AtomicU64,
@@ -62,7 +63,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let path = crate::state::AUDIO_CACHE
             .try_lock()
             .ok()
-            .and_then(|cache| cache.lookup_path(&id))?;
+            .and_then(|cache| cache.lookup_path(id))?;
         match crate::player::read_cache_entry(&path, &track.key) {
             Ok(data) => {
                 crate::vprintln!(
@@ -431,7 +432,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         // The canonical id is derived from the url, the same way every load does it;
         // `TrackInfo` carries no id of its own.
-        let track_id = crate::player::canonical_track_id(&state.next.track.url);
+        let track_id = crate::player::canonical_track_id(&state.next.track.url).to_string();
         self.current_track_id = Some(track_id.clone());
         self.current_product_id = state.next.track.product_id.clone();
         // The callback already plays the promoted ring at these; a stream reopened later must too.
@@ -441,7 +442,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // outgoing track. The frontend re-issuing load() for the track we just
         // faded into then reads as a different track and forces a full rebuild, audibly
         // undoing the fade.
-        self.set_committed_track(Some((track_id, state.next.track.format.clone())));
+        self.set_committed_track(Some(CommittedTrack {
+            id: track_id,
+            format: state.next.track.format.clone(),
+        }));
         // A preloaded track is a fresh network fetch, never a disk-cache hit. None
         // is the safe direction: it lets the completion path store it, which is
         // idempotent, rather than skip a track that was never cached.

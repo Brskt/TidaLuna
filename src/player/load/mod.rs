@@ -37,6 +37,15 @@ impl IntoIterator for SegmentUrls {
     }
 }
 
+/// What the SDK asked of a load: two independent flags, not outcomes of one decision.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LoadIntent {
+    /// TIDAL minted a new play instance: a same-track load restarts at 0 instead of resuming.
+    pub restart: bool,
+    /// A select wants the loaded track to play; folded in rather than a separate Play.
+    pub want_play: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ResumePolicy {
     Disabled,

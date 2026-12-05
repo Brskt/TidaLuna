@@ -170,7 +170,7 @@ impl PreloadState {
             track: track.clone(),
             load_gen,
         });
-        self.staging_id = Some(id);
+        self.staging_id = Some(id.to_string());
         Some(self.attempt)
     }
 
@@ -264,7 +264,7 @@ impl PreloadState {
             && let Some((file, len)) = staged.buffer.take_ciphertext()
         {
             crate::player::cache::AudioCache::store_ciphertext_detached(
-                crate::player::canonical_track_id(&staged.track.url),
+                crate::player::canonical_track_id(&staged.track.url).to_string(),
                 staged.track.format.clone(),
                 file,
                 len,
@@ -718,7 +718,7 @@ pub fn start_preload(rt: &tokio::runtime::Handle, track: TrackInfo, governor: Go
         // it would spend network and a staged copy on bytes nothing reads. next_track
         // stays set: the ordinary load path serves this one from disk.
         let already_cached = crate::state::AUDIO_CACHE.lock().ok().is_some_and(|c| {
-            c.lookup_path(&crate::player::canonical_track_id(&track.url))
+            c.lookup_path(crate::player::canonical_track_id(&track.url))
                 .is_some()
         });
         if already_cached {

@@ -26,6 +26,32 @@ impl PartialEq for TrackInfo {
 
 impl Eq for TrackInfo {}
 
+/// What the SDK delegate hands over for a track: where it is, how it is encoded, how to open it.
+/// Kept apart from `TrackInfo`, whose equality ignores the id: a command holding these compares
+/// field by field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamSource {
+    pub url: String,
+    pub format: String,
+    pub key: String,
+}
+
+impl StreamSource {
+    pub fn into_track(
+        self,
+        product_id: Option<String>,
+        gains: crate::player::normalization::TrackGains,
+    ) -> TrackInfo {
+        TrackInfo {
+            url: self.url,
+            key: self.key,
+            format: self.format,
+            product_id,
+            gains,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TrackMetadata {
     pub title: String,

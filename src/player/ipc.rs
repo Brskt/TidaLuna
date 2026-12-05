@@ -1,19 +1,17 @@
 use serde_json::Value;
 
 use super::normalization::{NormalizationMode, TrackGains};
-use super::{OutputMode, SegmentUrls};
+use super::{LoadIntent, OutputMode, SegmentUrls};
+use crate::state::StreamSource;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum PlayerIpc {
     Load {
-        url: String,
-        format: String,
-        key: String,
+        source: StreamSource,
         /// The frontend's own id for this track. Empty is read as absent: a blank id would
         /// compare equal to another blank one and lend a length across tracks.
         product_id: Option<String>,
-        restart: bool,
-        want_play: bool,
+        intent: LoadIntent,
         /// The SDK delegate's own number for this load, which an answer to it names. Absent
         /// from the self-loads, which no SDK load waits on.
         load_id: Option<u64>,
@@ -23,9 +21,7 @@ pub(crate) enum PlayerIpc {
         gains: TrackGains,
     },
     Recover {
-        url: String,
-        format: String,
-        key: String,
+        source: StreamSource,
         target_time: Option<f64>,
     },
     LoadDash {
@@ -36,9 +32,7 @@ pub(crate) enum PlayerIpc {
         gains: TrackGains,
     },
     Preload {
-        url: String,
-        format: String,
-        key: String,
+        source: StreamSource,
         /// The track this preload is for, read off the play queue by the renderer. The
         /// gapless advance is driven in Rust, so this is the only chance to name it.
         product_id: Option<String>,
@@ -198,7 +192,7 @@ fn optional_id(arg: Option<&Value>) -> Option<String> {
     arg.and_then(crate::util::metadata::value_track_id)
 }
 
-fn parse_player_recover_args(args: &[Value]) -> Option<(String, String, String, Option<f64>)> {
+fn parse_player_recover_args(args: &[Value]) -> Option<(StreamSource, Option<f64>)> {
     fn parse_num(v: &Value) -> Option<f64> {
         v.as_f64()
             .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
@@ -273,7 +267,7 @@ fn parse_player_recover_args(args: &[Value]) -> Option<(String, String, String, 
         .or(numeric_arg)
         .filter(|t| t.is_finite() && *t > 0.0);
 
-    Some((url, format, key, target_time))
+    Some((StreamSource { url, format, key }, target_time))
 }
 
 pub(crate) fn parse_player_ipc(
@@ -288,17 +282,21 @@ pub(crate) fn parse_player_ipc(
             args.get(2).and_then(|v| v.as_str()),
         ) {
             (Some(url), Some(format), Some(key)) => Ok(PlayerIpc::Load {
-                url: url.to_string(),
-                format: format.to_string(),
-                key: key.to_string(),
-                // 4th arg (optional): the renderer sets it when TIDAL minted a new
-                // mediaProduct.referenceId for this play instance: a same-track
-                // re-load must restart at 0 rather than resume in place.
-                restart: args.get(3).and_then(|v| v.as_bool()).unwrap_or(false),
-                // 5th arg (optional): a track/list SELECT wants the loaded track to
-                // auto-play; folded here instead of a separate player.play that would
-                // resume the old committed track. Applies only to a different-track load.
-                want_play: args.get(4).and_then(|v| v.as_bool()).unwrap_or(false),
+                source: StreamSource {
+                    url: url.to_string(),
+                    format: format.to_string(),
+                    key: key.to_string(),
+                },
+                intent: LoadIntent {
+                    // 4th arg (optional): the renderer sets it when TIDAL minted a new
+                    // mediaProduct.referenceId for this play instance: a same-track
+                    // re-load must restart at 0 rather than resume in place.
+                    restart: args.get(3).and_then(|v| v.as_bool()).unwrap_or(false),
+                    // 5th arg (optional): a track/list SELECT wants the loaded track to
+                    // auto-play; folded here instead of a separate player.play that would
+                    // resume the old committed track. Applies only to a different-track load.
+                    want_play: args.get(4).and_then(|v| v.as_bool()).unwrap_or(false),
+                },
                 // 6th arg (optional): the track this load is for. A length measured here
                 // can be published under that track and no other.
                 product_id: optional_id(args.get(5)),
@@ -331,10 +329,8 @@ pub(crate) fn parse_player_ipc(
             }
         }
         "player.recover" => parse_player_recover_args(args)
-            .map(|(url, format, key, target_time)| PlayerIpc::Recover {
-                url,
-                format,
-                key,
+            .map(|(source, target_time)| PlayerIpc::Recover {
+                source,
                 target_time,
             })
             .ok_or(PlayerIpcParseError::InvalidArgs("player.recover")),
@@ -344,9 +340,11 @@ pub(crate) fn parse_player_ipc(
             args.get(2).and_then(|v| v.as_str()),
         ) {
             (Some(url), Some(format), Some(key)) => Ok(PlayerIpc::Preload {
-                url: url.to_string(),
-                format: format.to_string(),
-                key: key.to_string(),
+                source: StreamSource {
+                    url: url.to_string(),
+                    format: format.to_string(),
+                    key: key.to_string(),
+                },
                 // 4th arg (optional): older renderers send three. An absent id lands the
                 // track untagged, which is what this channel did for every preload before.
                 product_id: optional_id(args.get(3)),

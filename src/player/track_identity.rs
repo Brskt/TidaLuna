@@ -1,7 +1,7 @@
 use crate::state::{CURRENT_METADATA, CURRENT_TRACK};
 
-pub(crate) fn canonical_track_id(url: &str) -> String {
-    url.split('?').next().unwrap_or(url).to_string()
+pub(crate) fn canonical_track_id(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(id, _)| id)
 }
 
 /// Refreshes the retained credential only if the retained track is still the one
@@ -65,16 +65,20 @@ pub(crate) fn refreshed_fetch_url(
         .map(|track| track.url.clone())
 }
 
-/// True when a `load` targets the already-committed track: same canonical id
-/// (query stripped, since each load re-signs the CDN URL) and format. Re-loading
-/// would rebuild an identical pipeline: the caller resumes instead. Both ids
-/// are canonical (caller strips the URL; `committed.0` is set at commit time).
-pub(super) fn is_same_active_track(
-    committed: Option<&(String, String)>,
-    canonical_url_id: &str,
-    format: &str,
-) -> bool {
-    committed.is_some_and(|(id, fmt)| fmt == format && id == canonical_url_id)
+/// The track the pipeline holds: its canonical id (query stripped, since each load re-signs the
+/// CDN URL) and the format it was opened in.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CommittedTrack {
+    pub(super) id: String,
+    pub(super) format: String,
+}
+
+impl CommittedTrack {
+    /// A load of the same canonical id in the same format would rebuild an identical pipeline:
+    /// the caller resumes instead.
+    pub(super) fn names(&self, canonical_url_id: &str, format: &str) -> bool {
+        self.id == canonical_url_id && self.format == format
+    }
 }
 
 /// Whether the announced metadata describes a track other than this load's. The slot answers

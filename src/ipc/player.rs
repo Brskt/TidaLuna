@@ -2,7 +2,6 @@ use crate::app_state::{IpcMessage, with_state};
 use crate::ipc::plugin::handle_jsrt_fire_and_forget;
 use crate::ipc::window::handle_window_ipc;
 use crate::player::ipc::{CastGate, CastLoad, PlayerIpc, parse_player_ipc};
-use crate::state::TrackInfo;
 use crate::ui::flush::{FlushBatch, run_flush_batch, take_flush_batch};
 
 /// Channels whose args may carry secrets - logged by name only. Default-redacts every
@@ -136,25 +135,17 @@ fn handle_player_ipc(msg: &IpcMessage) {
             }
             Ok((CastGate::Pass, player_ipc)) => match player_ipc {
                 PlayerIpc::Load {
-                    url,
-                    format,
-                    key,
+                    source,
                     product_id,
-                    restart,
-                    want_play,
+                    intent,
                     gains,
                     load_id,
                     ..
                 } => {
-                    let track = TrackInfo {
-                        url,
-                        format,
-                        key,
-                        product_id,
-                        gains,
-                    };
                     let opening = crate::player::ResumePolicy::for_page_load(load_id);
-                    state.player.load(track, restart, want_play, opening);
+                    state
+                        .player
+                        .load(source.into_track(product_id, gains), intent, opening);
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::LoadDash {
@@ -175,18 +166,14 @@ fn handle_player_ipc(msg: &IpcMessage) {
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::Recover {
-                    url,
-                    format,
-                    key,
+                    source,
                     target_time,
                 } => {
-                    state.player.recover(url, format, key, target_time);
+                    state.player.recover(source, target_time);
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::Preload {
-                    url,
-                    format,
-                    key,
+                    source,
                     product_id,
                     gains,
                 } => {
@@ -195,13 +182,7 @@ fn handle_player_ipc(msg: &IpcMessage) {
                     // An absent tag publishes nothing, but a tag naming ANOTHER track does
                     // not fail closed: `same_track` compares ids; that track's own
                     // announcement is given this one's length.
-                    let track = TrackInfo {
-                        url,
-                        format,
-                        key,
-                        product_id,
-                        gains,
-                    };
+                    let track = source.into_track(product_id, gains);
                     let governor = state.player.governor().clone();
                     // Claimed here, in arrival order: spawned, a cancel the page sent first
                     // could land after it and retire it. Only the fetch is spawned.

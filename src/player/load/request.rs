@@ -1,15 +1,17 @@
 use super::sources::{start_stream_load, try_cache_hit, try_preload_hit};
-use super::{LoadContext, LoadRequest, LoadSettleGuard, LoadStep, ResumePolicy, SegmentUrls};
+use super::{
+    LoadContext, LoadIntent, LoadRequest, LoadSettleGuard, LoadStep, ResumePolicy, SegmentUrls,
+};
 use crate::player::buffer::RamBuffer;
 use crate::player::normalization::TrackGains;
 use crate::player::resume;
-use crate::player::track_identity::{is_same_active_track, print_track_banner, retained_identity};
+use crate::player::track_identity::{print_track_banner, retained_identity};
 use crate::player::{
     Continuation, LoadOrigin, MediaErrorCode, Player, PlayerCommand, begin_load,
     canonical_track_id, continue_load, current_gen, format_bytes, next_event_seq,
     refresh_retained_credential, short_id,
 };
-use crate::state::{CURRENT_TRACK, HTTP_CLIENT_PLAYBACK, TrackInfo};
+use crate::state::{CURRENT_TRACK, HTTP_CLIENT_PLAYBACK, StreamSource, TrackInfo};
 use futures_util::stream::{self, StreamExt};
 use tokio_util::sync::CancellationToken;
 
@@ -24,19 +26,12 @@ impl Player {
         auto_play: bool,
         load_gen: u32,
     ) -> u32 {
-        let TrackInfo {
-            url,
-            format,
-            key,
-            product_id,
-            gains,
-        } = track;
         let _ = self.cmd_tx.send(PlayerCommand::LoadStarted {
             generation: load_gen,
         });
         let event_seq = next_event_seq();
         crate::vprintln!("[LOAD #{load_gen}] start");
-        print_track_banner(&format, product_id.as_deref());
+        print_track_banner(&track.format, track.product_id.as_deref());
 
         if let Some(prev) = self
             .load_handle
@@ -68,16 +63,8 @@ impl Player {
             // Stamped with the generation the caller minted, well before this write: a reader
             // sampling the generation apart could see it while the slot still held the previous
             // track.
-            lock.publish_load(
-                load_gen,
-                Some(TrackInfo {
-                    url: url.clone(),
-                    format: format.clone(),
-                    key: key.clone(),
-                    product_id: product_id.clone(),
-                    gains,
-                }),
-            );
+            // The slot retains its own copy of the track.
+            lock.publish_load(load_gen, Some(track.clone()));
         }
 
         let ctx = LoadContext {
@@ -87,9 +74,9 @@ impl Player {
             resume_policy,
             auto_play,
             cmd_tx: self.cmd_tx.clone(),
-            format: format.clone(),
-            product_id,
-            gains,
+            format: track.format.clone(),
+            product_id: track.product_id.clone(),
+            gains: track.gains,
             cancel_token,
             governor: self.governor.clone(),
         };
@@ -99,33 +86,26 @@ impl Player {
                 cmd_tx: ctx.cmd_tx.clone(),
                 generation: ctx.load_gen,
             };
-            let track = TrackInfo {
-                url: url.clone(),
-                format: format.clone(),
-                key: key.clone(),
-                product_id: ctx.product_id.clone(),
-                gains: ctx.gains,
-            };
-            let track_id = canonical_track_id(&url);
+            let track_id = canonical_track_id(&track.url);
 
             // The track being loaded stops being the "next" one here, whichever of
             // the three branches below serves it. Only the preload-hit branch used
             // to clear the staged record. A cache hit (which returns first, and
             // is what a preload deliberately skips fetching for) left it naming the
             // track that is now playing.
-            crate::audio::preload::clear_next_track_if_match(&track_id).await;
+            crate::audio::preload::clear_next_track_if_match(track_id).await;
 
-            if let LoadStep::Handled = try_cache_hit(&ctx, &track_id, &key).await {
-                crate::audio::preload::release_unserved_staging(&track_id).await;
+            if let LoadStep::Handled = try_cache_hit(&ctx, track_id, &track.key).await {
+                crate::audio::preload::release_unserved_staging(track_id).await;
                 return;
             }
-            if let LoadStep::Handled = try_preload_hit(&ctx, &track, &track_id).await {
+            if let LoadStep::Handled = try_preload_hit(&ctx, &track, track_id).await {
                 return;
             }
             // After the take, never before: a staging whose bytes the take could still adopt
             // belongs to this load until it has asked.
-            crate::audio::preload::release_unserved_staging(&track_id).await;
-            start_stream_load(&ctx, &url, &key, &track_id).await;
+            crate::audio::preload::release_unserved_staging(track_id).await;
+            start_stream_load(&ctx, &track.url, &track.key, track_id).await;
         });
 
         *self.load_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -135,7 +115,8 @@ impl Player {
 
     /// `opening` applies only when the load changes track: a same-track load restarts or
     /// re-asserts in place.
-    pub fn load(&self, track: TrackInfo, restart: bool, want_play: bool, opening: ResumePolicy) {
+    pub fn load(&self, track: TrackInfo, intent: LoadIntent, opening: ResumePolicy) {
+        let LoadIntent { restart, want_play } = intent;
         let TrackInfo {
             url,
             format,
@@ -160,7 +141,9 @@ impl Player {
                 .committed_track
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            is_same_active_track(committed.as_ref(), &canonical_url_id, &format)
+            committed
+                .as_ref()
+                .is_some_and(|c| c.names(canonical_url_id, &format))
         };
         if same_committed {
             if restart {
@@ -172,7 +155,7 @@ impl Player {
                 crate::vprintln!(
                     "[LOAD]   same track, fresh play instance -> restart at 0 (want_play={}): {}",
                     want_play,
-                    short_id(&canonical_url_id, 60)
+                    short_id(canonical_url_id, 60)
                 );
                 self.load_with_policy(
                     TrackInfo {
@@ -201,7 +184,7 @@ impl Player {
                     .unwrap_or_else(|e| e.into_inner());
                 refresh_retained_credential(
                     retained.retained_mut(),
-                    &canonical_url_id,
+                    canonical_url_id,
                     &url,
                     &key,
                     product_id.as_deref(),
@@ -214,7 +197,7 @@ impl Player {
             crate::vprintln!(
                 "[LOAD]   idempotent reload skipped (same committed track, want_play={}): {}",
                 want_play,
-                short_id(&canonical_url_id, 60)
+                short_id(canonical_url_id, 60)
             );
             // The id travels with the re-assert: this branch never reaches `handle_load`, which
             // is the only other place the thread learns which track it is measuring. Dropping
@@ -222,7 +205,7 @@ impl Player {
             let _ = self.send_cmd(PlayerCommand::ReassertResume {
                 want_play,
                 product_id,
-                track_id: canonical_url_id,
+                track_id: canonical_url_id.to_string(),
                 read_gen,
             });
             return;
@@ -249,21 +232,13 @@ impl Player {
     /// ([`Player::advance`]). Answers the event generation every event of the load carries.
     pub fn load_and_play(
         &self,
-        url: String,
-        format: String,
-        key: String,
+        source: StreamSource,
         product_id: Option<String>,
         origin: LoadOrigin,
     ) -> u32 {
         // Unity by construction: the controller's track is not one the page's normalization names.
         self.load_with_policy(
-            TrackInfo {
-                url,
-                format,
-                key,
-                product_id,
-                gains: TrackGains::UNITY,
-            },
+            source.into_track(product_id, TrackGains::UNITY),
             ResumePolicy::Disabled,
             true,
             begin_load(origin),
@@ -470,19 +445,13 @@ impl Player {
         }
     }
 
-    pub fn recover(&self, url: String, format: String, key: String, target_time: Option<f64>) {
+    pub fn recover(&self, source: StreamSource, target_time: Option<f64>) {
         // The SDK's `recover` delegate carries only a url and a key: the id comes from the
         // retained source instead. A recover re-fetches the track already playing, never
         // another; the retained id is that track's own.
-        let (product_id, gains) = retained_identity(&canonical_track_id(&url));
+        let (product_id, gains) = retained_identity(canonical_track_id(&source.url));
         self.load_with_policy(
-            TrackInfo {
-                url,
-                format,
-                key,
-                product_id,
-                gains,
-            },
+            source.into_track(product_id, gains),
             Self::resume_policy_for(target_time),
             false,
             begin_load(LoadOrigin::Local),

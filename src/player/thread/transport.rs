@@ -133,7 +133,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // and starts at 0; the mode's own live position is the floor-free
         // fast-path.
         let replayed = crate::player::canonical_track_id(&track.url);
-        let position = self.resume_store.get(&replayed);
+        let position = self.resume_store.get(replayed);
         #[cfg(target_os = "windows")]
         let position = if self.is_asio_mode {
             self.last_asio_pos.or(position)

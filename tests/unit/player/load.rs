@@ -282,9 +282,11 @@ async fn a_rate_limited_stream_settles_the_load_it_refused() {
     let port = rate_limited_port().await;
 
     let seq = player.load_and_play(
-        format!("http://127.0.0.1:{port}/track.flac"),
-        "flac".to_string(),
-        String::new(),
+        crate::state::StreamSource {
+            url: format!("http://127.0.0.1:{port}/track.flac"),
+            format: "flac".to_string(),
+            key: String::new(),
+        },
         Some("120002099".to_string()),
         LoadOrigin::Local,
     );

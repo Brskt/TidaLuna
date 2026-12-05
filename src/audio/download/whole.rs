@@ -40,7 +40,7 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
     const MAX_PRELOAD_RECONNECTS: u32 = 8;
     // A reconnect resumes at `offset` and appends; the staged bytes stay linear
     // from zero - no equivalent of download_stream's Range restart exists here.
-    let mut cipher_sink = open_cipher_sink(&crate::player::canonical_track_id(url));
+    let mut cipher_sink = open_cipher_sink(crate::player::canonical_track_id(url));
 
     'download: loop {
         let item = match stream.next().await {

@@ -1,12 +1,15 @@
 //! Tests for `src/player/track_identity.rs`, attached to it by `#[path]`.
 
 use super::{
-    announcement_is_stale, is_same_active_track, refresh_retained_credential, refreshed_fetch_url,
+    CommittedTrack, announcement_is_stale, refresh_retained_credential, refreshed_fetch_url,
 };
 use crate::state::TrackInfo;
 
-fn committed(canonical_id: &str, format: &str) -> (String, String) {
-    (canonical_id.to_string(), format.to_string())
+fn committed(canonical_id: &str, format: &str) -> CommittedTrack {
+    CommittedTrack {
+        id: canonical_id.to_string(),
+        format: format.to_string(),
+    }
 }
 
 #[test]
@@ -22,7 +25,7 @@ fn only_the_same_track_in_the_same_format_is_kept_and_anything_else_rebuilds() {
     ];
     for (current, id, format, same) in table {
         assert_eq!(
-            is_same_active_track(current, id, format),
+            current.is_some_and(|c| c.names(id, format)),
             same,
             "{current:?} against {id} as {format}"
         );

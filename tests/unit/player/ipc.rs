@@ -4,9 +4,18 @@ use super::{
     CastGate, CastLoad, ListenerAct, OutputMode, PlayerIpc, PlayerIpcParseError, SegmentUrls,
     parse_player_ipc,
 };
-use crate::player::LoadOrigin;
 use crate::player::normalization::{NormalizationMode, TrackGains};
+use crate::player::{LoadIntent, LoadOrigin};
+use crate::state::StreamSource;
 use serde_json::json;
+
+fn source(url: &str, format: &str, key: &str) -> StreamSource {
+    StreamSource {
+        url: url.to_string(),
+        format: format.to_string(),
+        key: key.to_string(),
+    }
+}
 
 #[test]
 fn parses_recover_object_and_positional_shapes() {
@@ -19,18 +28,14 @@ fn parses_recover_object_and_positional_shapes() {
                 "currentTime": 12.5
             })],
             PlayerIpc::Recover {
-                url: "https://a".to_string(),
-                format: "flac".to_string(),
-                key: "k".to_string(),
+                source: source("https://a", "flac", "k"),
                 target_time: Some(12.5),
             },
         ),
         (
             vec![json!("https://a"), json!("aac"), json!("k"), json!(33.0)],
             PlayerIpc::Recover {
-                url: "https://a".to_string(),
-                format: "aac".to_string(),
-                key: "k".to_string(),
+                source: source("https://a", "aac", "k"),
                 target_time: Some(33.0),
             },
         ),
@@ -58,9 +63,7 @@ fn a_preload_carries_the_track_it_is_for() {
         assert_eq!(
             parse_player_ipc("player.preload", &args, None).unwrap(),
             PlayerIpc::Preload {
-                url: "https://a".to_string(),
-                format: "flac".to_string(),
-                key: "k".to_string(),
+                source: source("https://a", "flac", "k"),
                 product_id: expected.map(ToString::to_string),
                 gains: TrackGains::UNITY,
             },
@@ -251,12 +254,12 @@ fn a_delegate_load_carries_its_number_and_names_the_listeners_act_it_answers() {
 
 fn load() -> PlayerIpc {
     PlayerIpc::Load {
-        url: "https://cdn/mediatracks/local.mp4?token=SECRET".to_string(),
-        format: "mp4a".to_string(),
-        key: String::new(),
+        source: source("https://cdn/mediatracks/local.mp4?token=SECRET", "mp4a", ""),
         product_id: Some("2".to_string()),
-        restart: false,
-        want_play: true,
+        intent: LoadIntent {
+            restart: false,
+            want_play: true,
+        },
         load_id: None,
         act: None,
         gains: TrackGains::UNITY,
@@ -275,9 +278,7 @@ fn load_dash() -> PlayerIpc {
 
 fn recover() -> PlayerIpc {
     PlayerIpc::Recover {
-        url: "https://cdn/mediatracks/local.flac".to_string(),
-        format: "flac".to_string(),
-        key: String::new(),
+        source: source("https://cdn/mediatracks/local.flac", "flac", ""),
         target_time: Some(12.0),
     }
 }
@@ -301,9 +302,7 @@ fn takeovers() -> Vec<PlayerIpc> {
 fn passthroughs() -> Vec<PlayerIpc> {
     vec![
         PlayerIpc::Preload {
-            url: "https://cdn/next.flac".to_string(),
-            format: "flac".to_string(),
-            key: String::new(),
+            source: source("https://cdn/next.flac", "flac", ""),
             product_id: Some("3".to_string()),
             gains: TrackGains::UNITY,
         },
@@ -337,12 +336,12 @@ fn every_command() -> Vec<PlayerIpc> {
 #[test]
 fn a_cast_holds_back_only_the_commands_that_replace_its_track() {
     let numbered = |act: Option<ListenerAct>| PlayerIpc::Load {
-        url: "https://cdn/mediatracks/cast.flac".to_string(),
-        format: "flac".to_string(),
-        key: String::new(),
+        source: source("https://cdn/mediatracks/cast.flac", "flac", ""),
         product_id: Some("2".to_string()),
-        restart: true,
-        want_play: act.is_some(),
+        intent: LoadIntent {
+            restart: true,
+            want_play: act.is_some(),
+        },
         load_id: Some(7),
         act,
         gains: TrackGains::UNITY,
@@ -413,12 +412,12 @@ fn a_cast_holds_back_only_the_commands_that_replace_its_track() {
 /// A load of the SDK delegate's: numbered, and a pick when TIDAL's "play this" preceded it.
 fn sdk_load(product_id: Option<&str>, pick: bool) -> PlayerIpc {
     PlayerIpc::Load {
-        url: "https://cdn/mediatracks/pick.flac".to_string(),
-        format: "flac".to_string(),
-        key: String::new(),
+        source: source("https://cdn/mediatracks/pick.flac", "flac", ""),
         product_id: product_id.map(ToOwned::to_owned),
-        restart: true,
-        want_play: pick,
+        intent: LoadIntent {
+            restart: true,
+            want_play: pick,
+        },
         load_id: Some(7),
         act: pick.then_some(ListenerAct::Pick),
         gains: TrackGains::UNITY,

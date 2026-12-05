@@ -750,7 +750,10 @@ fn release_frees_the_track_and_emits_stopped() {
     let mut h = harness();
     // What the load behind the harness's track committed.
     h.player
-        .set_committed_track(Some(("track-1".to_string(), "flac".to_string())));
+        .set_committed_track(Some(crate::player::track_identity::CommittedTrack {
+            id: "track-1".to_string(),
+            format: "flac".to_string(),
+        }));
 
     h.player.handle_release(5);
 

@@ -259,7 +259,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         live.or_else(|| {
             retained.and_then(|r| {
                 self.resume_store
-                    .get(&crate::player::canonical_track_id(&r.track.url))
+                    .get(crate::player::canonical_track_id(&r.track.url))
             })
         })
     }

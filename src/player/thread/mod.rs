@@ -12,6 +12,7 @@ mod volume;
 
 use super::buffer::RamBuffer;
 use super::resume::ResumeStore;
+use super::track_identity::CommittedTrack;
 use super::{MediaFormatSnapshot, PlayerCommand, PlayerEvent};
 use output::CrossfadeLink;
 use std::collections::VecDeque;
@@ -373,12 +374,11 @@ pub(super) struct PlayerThread<F> {
     // Buffering state
     buffer_stalled: bool,
     pending_complete: bool,
-    // Shared with `Player` (IPC thread): the committed track as
-    // `(canonical_id, format)`, or `None` when nothing is loaded. Set in
-    // `handle_load`, cleared on every track-end path. Lets `Player::load` resume
+    // Shared with `Player` (IPC thread): the committed track, or `None` when nothing is
+    // loaded. Set in `handle_load`, cleared on every track-end path. Lets `Player::load` resume
     // a same-track re-assert instead of rebuilding (the reconcile idempotency
     // signal), keyed on the committed track rather than the requested one.
-    committed_track: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    committed_track: Arc<std::sync::Mutex<Option<CommittedTrack>>>,
     last_played_snapshot: u64,
     version_emitted: bool,
     // Received commands not yet handled, in arrival order. Only the seek fold pushes during a
@@ -398,7 +398,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         callback: F,
         #[cfg_attr(not(target_os = "windows"), expect(unused_variables))] volume_sync_enabled: bool,
         restored_level: Option<crate::player::Volume>,
-        committed_track: Arc<std::sync::Mutex<Option<(String, String)>>>,
+        committed_track: Arc<std::sync::Mutex<Option<CommittedTrack>>>,
         governor: crate::audio::bandwidth::GovernorHandle,
         normalization: crate::player::normalization::Normalization,
     ) -> Option<Self> {
@@ -597,8 +597,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     /// Update the committed-track reconcile signal shared with the IPC thread:
-    /// `Some((canonical_id, format))` on commit, `None` on every track-end path.
-    pub(super) fn set_committed_track(&self, track: Option<(String, String)>) {
+    /// `Some` on commit, `None` on every track-end path.
+    pub(super) fn set_committed_track(&self, track: Option<CommittedTrack>) {
         *self
             .committed_track
             .lock()

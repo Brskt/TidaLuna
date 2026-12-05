@@ -35,12 +35,12 @@ fn a_staged_download_keeps_its_own_url_while_another_track_plays() {
     );
 
     assert_eq!(
-        DownloadOwner::Preload.fetch_url(&staged_id, staged_url),
+        DownloadOwner::Preload.fetch_url(staged_id, staged_url),
         Some(staged_url.to_string()),
         "a staged download gave up reconnecting because the listener was on another track"
     );
     assert_eq!(
-        DownloadOwner::Playback.fetch_url(&staged_id, staged_url),
+        DownloadOwner::Playback.fetch_url(staged_id, staged_url),
         None,
         "a playback download must still stop once the track it fetches is not current"
     );

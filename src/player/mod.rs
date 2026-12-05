@@ -42,7 +42,9 @@ use tokio_util::sync::CancellationToken;
 use volume::LevelStore;
 
 use load::{CacheReadError, LoadRequest, read_cache_entry};
-pub(crate) use load::{ResumePolicy, SegmentUrls, cdn_cache_status, log_response_headers};
+pub(crate) use load::{
+    LoadIntent, ResumePolicy, SegmentListFault, SegmentUrls, cdn_cache_status, log_response_headers,
+};
 pub(crate) use load_state::{
     Continuation, LoadOrigin, OriginCell, StopOwners, StopScope, begin_load, begin_load_over,
     continue_load, current_gen, current_load, next_event_seq,
@@ -68,15 +70,14 @@ pub struct Player {
     load_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Current download's cancellation token; cancelled on a new load or stop.
     download_cancel: std::sync::Mutex<Option<CancellationToken>>,
-    /// The track currently committed in the pipeline, as `(canonical_id, format)`,
-    /// or `None` when nothing is loaded. The player thread sets it in `handle_load`
-    /// (commit time, alongside `current_track_id`) and clears it on every track-end
-    /// path; `load` reads it on the IPC thread to resume a same-track re-assert
-    /// instead of rebuilding. It tracks the *committed* track, not the *requested*
-    /// one; a duplicate load racing a still-in-flight load of a different track
-    /// cannot falsely match and resume a stale pipeline. stop() is pause-retain, and
-    /// this survives a stop and the following play() resumes it in place.
-    committed_track: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// The track currently committed in the pipeline, or `None` when nothing is loaded. The player
+    /// thread sets it in `handle_load` (commit time, alongside `current_track_id`) and clears it on
+    /// every track-end path; `load` reads it on the IPC thread to resume a same-track re-assert
+    /// instead of rebuilding. It tracks the *committed* track, not the *requested* one; a duplicate
+    /// load racing a still-in-flight load of a different track cannot falsely match and resume a
+    /// stale pipeline. stop() is pause-retain, and this survives a stop and the following play()
+    /// resumes it in place.
+    committed_track: std::sync::Arc<std::sync::Mutex<Option<track_identity::CommittedTrack>>>,
     /// Every level the output plays, recorded in the order it was set. An unmute restores from
     /// here, because this handle is the one place all writers pass through: the frontend's
     /// `player.volume`, a Connect receiver, and the OS mixer's reports.
@@ -152,7 +153,9 @@ impl Player {
                 OutputLevel::restored(Volume::from_percent(volume), Volume::from_percent(audible))
             });
 
-        let committed_track = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String)>));
+        let committed_track = std::sync::Arc::new(std::sync::Mutex::new(
+            None::<track_identity::CommittedTrack>,
+        ));
         let thread_committed = committed_track.clone();
         let thread_level = restored.map(OutputLevel::volume);
         // On the runtime this player spawns its loads on, where the governor's task runs.
