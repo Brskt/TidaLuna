@@ -498,10 +498,10 @@ impl ControlCtx {
             // drained (local_flush_gen == flush_gen), keeping the new track's head.
             self.flush_gen.fetch_add(1, Ordering::Relaxed);
             // Same-format reuse keeps the clock; clear any unfinished resync silence / fade-in
-            // left from a just-prior rate change, keeping it from clipping the head of this same-rate track.
+            // left from a just-prior rate change (it would delay this same-rate track's start).
             if !self.ctx_ptr.is_null() {
-                // SAFETY: ctx_ptr is the live leaked StreamCtx; Relaxed stores of these
-                // standalone counters race-free with the RT's Relaxed reads.
+                // SAFETY: ctx_ptr is the live leaked StreamCtx; the RT decrements these counters
+                // with compare_exchange: a stale value never overwrites this store of 0.
                 unsafe {
                     let c = &*self.ctx_ptr;
                     c.intro_silence.store(0, Ordering::Relaxed);

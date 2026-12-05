@@ -246,8 +246,14 @@ unsafe extern "system" fn stream_buffer_switch(
             *s = 0;
         }
         let rem = ctx.intro_silence.load(Ordering::Relaxed);
-        ctx.intro_silence
-            .store(rem.saturating_sub(frames), Ordering::Relaxed);
+        // Not a store: a control-thread clear between the load and here must stay cleared,
+        // and a failed exchange means exactly that.
+        let _ = ctx.intro_silence.compare_exchange(
+            rem,
+            rem.saturating_sub(frames),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     } else {
         let to_read = consumer.slots().min(n);
         if to_read > 0
@@ -277,8 +283,12 @@ unsafe extern "system" fn stream_buffer_switch(
                     scratch[i] = fade_scale(scratch[i], env);
                 }
             }
-            ctx.intro_fade
-                .store(fin.saturating_sub(frames), Ordering::Relaxed);
+            let _ = ctx.intro_fade.compare_exchange(
+                fin,
+                fin.saturating_sub(frames),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
         // Count only the real frames consumed (not the underrun zero-fill), keeping the
         // control thread's position reporting tracks audible audio.
