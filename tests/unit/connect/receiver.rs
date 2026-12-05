@@ -330,7 +330,7 @@ async fn heard_on(
         .collect()
 }
 
-/// A queue fetch's clients, the service one resolving to a server that never answers.
+/// A queue fetch's client, resolving to a server that never answers.
 fn stalled_http(stall: &Stall) -> ConnectHttp {
     let service = crate::state::host_checked_builder(
         crate::state::service_class,
@@ -340,7 +340,7 @@ fn stalled_http(stall: &Stall) -> ConnectHttp {
     .resolve("api.tidal.com", ([127, 0, 0, 1], stall.port).into())
     .build()
     .unwrap();
-    ConnectHttp::new(crate::state::AUTH_CLIENT.clone(), service)
+    ConnectHttp::new(service)
 }
 
 /// What a socket outside any session sends besides the session commands. The queue comes last:

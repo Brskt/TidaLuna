@@ -1,7 +1,6 @@
 use super::{QueueError, QueueManager, QueueNotifyEvent, QueueState, cursor_in, http};
+use crate::connect::types::{QueueItem, QueueNotification, RepeatMode, ServerFailure};
 use super::http::{ConnectRoot, RootKind, RootedUrl};
-use super::{PendingRetry, QueueError, QueueManager, QueueNotifyEvent, QueueState, http};
-use crate::connect::types::{QueueItem, QueueNotification, RepeatMode};
 
 impl QueueManager {
     /// Clamp a peer-requested queue-window size; a malicious controller could
@@ -16,6 +15,8 @@ impl QueueManager {
     ) {
         let before_size = before_size.min(Self::MAX_QUEUE_WINDOW);
         let after_size = after_size.min(Self::MAX_QUEUE_WINDOW);
+        // A newer load supplants the window an earlier 401 left waiting.
+        self.window_awaits_token = false;
         let qs = match &self.queue_server {
             Some(qs) => qs.clone(),
             None => {
@@ -45,8 +46,7 @@ impl QueueManager {
             Ok(url) => url,
             Err(e) => {
                 crate::verr!("[connect::queue] Queue window refused: {e}");
-                self.state = QueueState::Idle;
-                self.notify_queue_server_error(0, &format!("{e}"));
+                self.window_failed(&e);
                 return;
             }
         };
@@ -57,79 +57,20 @@ impl QueueManager {
                 crate::vprintln!("[connect::queue] Queue window response OK");
                 self.process_queue_window_response(response).await;
             }
-            Err(QueueError::TokenExpired) => {
-                crate::vprintln!("[connect::queue] Queue window 401 - refreshing token");
-                self.pending_retry = Some(PendingRetry { url });
-                match self.refresh_token().await {
-                    Ok(()) => {
-                        // Token refreshed; retry the pending request immediately.
-                        if let Some(pending) = self.pending_retry.take() {
-                            match self.retry_pending(&pending.url).await {
-                                Ok(()) => {}
-                                Err(QueueError::TokenExpired) => {
-                                    // A 401 on a request made with the freshly-
-                                    // minted access token means the server has
-                                    // revoked the grant out-of-band. Mark the
-                                    // generation Terminated(Revoked); further
-                                    // refresh attempts against this snapshot are
-                                    // rejected by `AuthStore::compare_and_swap`,
-                                    // and notify the client exactly once.
-                                    crate::vprintln!(
-                                        "[connect::queue] 401 post-refresh: generation revoked"
-                                    );
-                                    self.mark_generation_revoked();
-                                    self.state = QueueState::Idle;
-                                    if !self.terminal_notified {
-                                        self.terminal_notified = true;
-                                        self.notify_queue_server_error(401, "revoked");
-                                    }
-                                }
-                                Err(e) => {
-                                    crate::vprintln!(
-                                        "[connect::queue] Retry after refresh failed: {e}"
-                                    );
-                                    self.state = QueueState::Idle;
-                                }
-                            }
-                        }
-                    }
-                    Err(QueueError::AuthTerminated { provider_error }) => {
-                        crate::vprintln!(
-                            "[connect::queue] Auth terminated (invalid_grant): {provider_error}"
-                        );
-                        self.pending_retry = None;
-                        self.state = QueueState::Idle;
-                        // Exactly-once per terminal transition. `terminal_notified`
-                        // is re-armed by `sync_auth_from_server_info` whenever a
-                        // fresh generation arrives from the wire.
-                        if !self.terminal_notified {
-                            self.terminal_notified = true;
-                            self.notify_queue_server_error(
-                                401,
-                                &format!("invalid_grant: {provider_error}"),
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        crate::vprintln!("[connect::queue] Token refresh failed: {e}");
-                        self.pending_retry = None;
-                        self.state = QueueState::Idle;
-                        self.notify_queue_server_error(401, &format!("{e}"));
-                    }
-                }
-            }
             Err(e) => {
                 crate::vprintln!("[connect::queue] Queue window fetch failed: {e}");
-                self.state = QueueState::Idle;
-                self.notify_queue_server_error(0, &format!("{e}"));
+                self.window_failed(&e);
             }
         }
     }
 
-    pub(super) async fn retry_pending(&mut self, url: &RootedUrl) -> Result<(), QueueError> {
-        let response = http::get_with_auth(&self.http, self.queue_server.as_ref(), url).await?;
-        self.process_queue_window_response(response).await;
-        Ok(())
+    /// A window that did not come: the controller hears why. A 401 waits for the controller's
+    /// next queue server info, which fetches the window again; TIDAL's receiver never refreshes
+    /// a token itself (`QueueWindowLoader::onReceived`, 2.48.0).
+    pub(super) fn window_failed(&mut self, error: &QueueError) {
+        self.state = QueueState::Idle;
+        self.window_awaits_token = matches!(error, QueueError::TokenExpired { .. });
+        self.notify_queue_server_error(ServerFailure::from(error));
     }
 
     async fn process_queue_window_response(&mut self, response: serde_json::Value) {

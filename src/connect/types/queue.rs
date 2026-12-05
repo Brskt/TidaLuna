@@ -51,7 +51,7 @@ impl RepeatMode {
 }
 
 // Queue notifications (device/receiver -> controller/mobile)
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Debug)]
 #[serde(tag = "command", rename_all = "camelCase")]
 #[expect(clippy::enum_variant_names)]
 pub(crate) enum QueueNotification {
@@ -64,21 +64,104 @@ pub(crate) enum QueueNotification {
     NotifyQueueItemsChanged {
         #[serde(rename = "queueInfo")]
         queue_info: QueueInfo,
-        #[serde(default)]
         reason: Option<QueueChangeReason>,
     },
     #[serde(rename = "notifyContentServerError")]
-    NotifyContentServerError {
-        #[serde(rename = "errorCode")]
-        error_code: u32,
-        details: Option<serde_json::Value>,
-    },
+    NotifyContentServerError(HttpFailure),
     #[serde(rename = "notifyQueueServerError")]
-    NotifyQueueServerError {
-        #[serde(rename = "errorCode")]
-        error_code: u32,
-        details: Option<serde_json::Value>,
-    },
+    NotifyQueueServerError(ServerFailure),
+}
+
+/// TIDAL's receiver codes for a server failure: 1012 when the server answered with a status,
+/// 1011 when no request got an answer.
+const ANSWERED_FAILURE_CODE: u16 = 1012;
+const UNANSWERED_FAILURE_CODE: u16 = 1011;
+
+/// A server body admitted as a `description`. TIDAL's controller `JSON.parse`s that field with no
+/// guard and reads a `subStatus` from it: only a JSON object is ever sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Description(String);
+
+impl Description {
+    pub(crate) fn from_body(body: &str) -> Option<Self> {
+        serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|v| v.is_object())
+            .then(|| Self(body.to_owned()))
+    }
+}
+
+/// A failure the server answered with an HTTP status, sent as TIDAL's receiver sends it: 1012,
+/// `details` with the status as `subCode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "FailureWire")]
+pub(crate) struct HttpFailure {
+    status: u16,
+    description: Option<Description>,
+}
+
+impl HttpFailure {
+    pub(crate) fn new(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            description: Description::from_body(body),
+        }
+    }
+
+    pub(crate) fn without_body(status: u16) -> Self {
+        Self {
+            status,
+            description: None,
+        }
+    }
+}
+
+/// A queue server failure: with the status the server answered, or with none when no request got
+/// an answer, which TIDAL's receiver sends as 1011 without `details`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "FailureWire")]
+pub(crate) enum ServerFailure {
+    Http(HttpFailure),
+    NoStatus,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FailureWire {
+    error_code: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<FailureDetails>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FailureDetails {
+    sub_code: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+impl From<HttpFailure> for FailureWire {
+    fn from(failure: HttpFailure) -> Self {
+        Self {
+            error_code: ANSWERED_FAILURE_CODE,
+            details: Some(FailureDetails {
+                sub_code: failure.status,
+                description: failure.description.map(|d| d.0),
+            }),
+        }
+    }
+}
+
+impl From<ServerFailure> for FailureWire {
+    fn from(failure: ServerFailure) -> Self {
+        match failure {
+            ServerFailure::Http(http) => http.into(),
+            ServerFailure::NoStatus => Self {
+                error_code: UNANSWERED_FAILURE_CODE,
+                details: None,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -20,7 +20,10 @@ pub(crate) use media::{
 };
 pub(crate) use device_frame::{DeviceText, TextField, normalize_device_frame};
 pub(crate) use playback::{PbPlayState, PbState, PlaybackNotification, PlayerState, RequestResult};
-pub(crate) use queue::{QueueChangeReason, QueueInfo, QueueItem, QueueNotification, RepeatMode};
+pub(crate) use queue::{
+    HttpFailure, QueueChangeReason, QueueInfo, QueueItem, QueueNotification, RepeatMode,
+    ServerFailure,
+};
 pub(crate) use session::{SessionCommand, SessionNotification, SessionStatus};
 
 pub(crate) struct ReceiverConfig {

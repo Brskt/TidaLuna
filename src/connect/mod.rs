@@ -8,7 +8,6 @@ pub(crate) mod receiver;
 pub(crate) mod runtime;
 #[cfg(test)]
 pub(crate) mod testing;
-pub(crate) mod token_state;
 pub(crate) mod types;
 pub(crate) mod ws;
 

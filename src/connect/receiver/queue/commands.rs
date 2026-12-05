@@ -40,7 +40,6 @@ impl QueueManager {
                     parse_fault(&e)
                 );
                 None
-        self.sync_auth_from_server_info();
             }
             None => {
                 crate::verr!("[connect::queue] loadCloudQueue without a queueInfo");
@@ -293,22 +292,20 @@ impl QueueManager {
             payload.get("queueServerInfo").is_some()
         );
         let pushed = self.adopt_server_infos(payload);
-        self.sync_auth_from_server_info();
 
-        // Retry pending request if token was refreshed.
-        if let Some(pending) = self.pending_retry.take()
-            && let Err(e) = self.retry_pending(&pending.url).await
         {
-            crate::vprintln!("[connect::queue] Retry after updateServerInfo failed: {e}");
-            self.state = QueueState::Idle;
         }
 
         // A change refused with a 401 is not sent again: TIDAL's receiver reloads the window
-        // with the change applied, then answers it.
+        // with the change applied, then answers it. That reload is also the window a 401 left
+        // waiting, which a queue server info alone fetches again otherwise.
         if let Some(pending) = self.pending_change.take() {
             self.queue_info = Some(pending.target);
             self.reload_queue_window_around_current().await;
             self.answer_after_reload(pending.socket_id, pending.request_id);
+        } else if pushed.queue && self.window_awaits_token {
+            crate::vprintln!("[connect::queue] updateServerInfo: fetching the window again");
+            self.reload_queue_window_around_current().await;
         }
     }
 }

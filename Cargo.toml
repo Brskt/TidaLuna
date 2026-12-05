@@ -160,7 +160,6 @@ openh264-sys2 = { version = "0.9.10", default-features = false, features = [
 shiguredo_mp4 = { workspace = true }
 
 # TIDAL Connect
-arc-swap = "1.9.5"
 async-trait = "0.1.92"
 gethostname = "1.1.0"
 if-addrs = "0.15.0"

@@ -1,14 +1,11 @@
-//! HTTP / OAuth layer for the queue subsystem.
+//! HTTP layer for the queue subsystem.
 //!
-//! Functions here are stateless: they take the `ConnectHttp` clients
-//! and the relevant `ServerInfo` / `OAuthServerInfo` and return a
-//! `Result`. They never touch `QueueState`. The façade (`QueueManager`)
-//! owns all state mutation; on a successful refresh it performs the
-//! `AuthStore` CAS itself and then invokes `update_access_token` to keep
-//! the wire-shaped `ServerInfo` in sync.
+//! Functions here are stateless: they take the `ConnectHttp` client and the relevant `ServerInfo`
+//! and return a `Result`, never touching `QueueState`, which the façade (`QueueManager`) owns.
+//! No token is refreshed here: a 401 waits for the controller's next server info.
 
 use crate::connect::consts;
-use crate::connect::types::{OAuthServerInfo, ServerInfo};
+use crate::connect::types::ServerInfo;
 use crate::ui::hosts::HostShape;
 
 use super::QueueError;
@@ -35,44 +32,6 @@ pub(super) fn resolve_auth_header(server: &ServerInfo) -> String {
         }
     }
     String::new()
-}
-
-/// Read `(access_token, refresh_token, scope)` from the OAuth parameters
-/// buried inside a `ServerInfo`. Returns `None` if the ServerInfo does not
-/// carry OAuth credentials. Prefers the outer `auth_info.oauth_parameters`
-/// and falls back to the nested `oauth_server_info.auth_info.oauth_parameters`.
-pub(super) fn extract_oauth_params(
-    server: Option<&ServerInfo>,
-) -> Option<(String, String, Option<String>)> {
-    let ai = server.and_then(|s| s.auth_info.as_ref())?;
-    let scope = ai
-        .oauth_server_info
-        .as_ref()
-        .and_then(|o| o.form_parameters.as_ref())
-        .map(|f| f.scope.clone());
-
-    if let Some(p) = ai.oauth_parameters.as_ref() {
-        return Some((p.access_token.clone(), p.refresh_token.clone(), scope));
-    }
-    if let Some(p) = ai
-        .oauth_server_info
-        .as_ref()
-        .and_then(|o| o.auth_info.oauth_parameters.as_ref())
-    {
-        return Some((p.access_token.clone(), p.refresh_token.clone(), scope));
-    }
-    None
-}
-
-/// Parse the OAuth `error` field from a refresh-response body. Returns the
-/// error code (e.g. `"invalid_grant"`, `"invalid_request"`) or `None` if
-/// the body is not valid JSON or does not carry an `error` field.
-fn parse_oauth_error_code(body: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    value
-        .get("error")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
 }
 
 /// What the receiver sends to a phone-supplied server: a refresh to the token root, every queue and
@@ -149,14 +108,6 @@ impl ConnectRoot {
         })
     }
 
-    /// The root itself, where a refresh is posted.
-    pub(super) fn here(&self) -> RootedUrl {
-        RootedUrl {
-            url: self.url.clone(),
-            kind: self.kind,
-        }
-    }
-
     /// The root with `segments` appended, each its own path segment whatever it holds, and `query`
     /// set. An id names one resource: a segment that is empty, blank, `.` or `..` is refused, and
     /// the built path must hold exactly the root's segments plus these, each reading back as given.
@@ -217,24 +168,22 @@ pub(super) struct RootedUrl {
     kind: RootKind,
 }
 
-/// The receiver's two clients, built once: a client per request cost a TLS handshake each.
+/// The receiver's client, built once: a client per request cost a TLS handshake each.
 #[derive(Clone)]
 pub(crate) struct ConnectHttp {
-    auth: reqwest::Client,
     service: reqwest::Client,
 }
 
 impl ConnectHttp {
     pub(crate) fn production() -> Self {
         Self {
-            auth: crate::state::AUTH_CLIENT.clone(),
             service: crate::state::SERVICE_CLIENT.clone(),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn new(auth: reqwest::Client, service: reqwest::Client) -> Self {
-        Self { auth, service }
+    pub(crate) fn new(service: reqwest::Client) -> Self {
+        Self { service }
     }
 
     pub(super) fn get(&self, target: &RootedUrl) -> reqwest::RequestBuilder {
@@ -243,12 +192,6 @@ impl ConnectHttp {
 
     fn put(&self, target: &RootedUrl) -> reqwest::RequestBuilder {
         self.client(target.kind).put(target.url.clone())
-    }
-
-    fn post(&self, target: &RootedUrl) -> reqwest::RequestBuilder {
-        self.client(target.kind).post(target.url.clone())
-    }
-
     fn client(&self, kind: RootKind) -> &reqwest::Client {
         match kind {
             RootKind::Token => &self.auth,
@@ -288,7 +231,11 @@ pub(super) async fn get_with_auth(
 
     let status = response.status();
     if status.as_u16() == 401 {
-        return Err(QueueError::TokenExpired);
+        // TIDAL's receiver hands the controller the 401's body, whose `subStatus` is what makes
+        // TIDAL's controller fetch a fresh token and send it back. A body lost in transit leaves
+        // the 401 a 401.
+        let body = response.text().await.unwrap_or_default();
+        return Err(QueueError::TokenExpired { body });
     }
     if !status.is_success() {
         return Err(QueueError::HttpStatus(status.as_u16()));
@@ -350,93 +297,6 @@ pub(super) async fn put_with_auth(
         .await
         .map_err(|e| QueueError::Network(e.to_string()))?;
     Ok(PutReply::sort(status, body))
-}
-
-/// Successful OAuth refresh outcome. The server may rotate the refresh
-/// token (OAuth 2.0 §6): a new one is reported when present.
-pub(super) struct RefreshSuccess {
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-}
-
-/// POST an OAuth `grant_type=refresh_token` request. Stateless: the caller
-/// is responsible for taking the current `refresh_token` from the
-/// `AuthStore` snapshot and for installing the new credentials via a CAS
-/// afterwards.
-///
-/// Classifies server responses:
-/// * 2xx with `access_token` -> `Ok(RefreshSuccess)`
-/// * 4xx/5xx carrying `error: "invalid_grant"` -> `Err(AuthTerminated)`
-/// * Other non-success statuses -> `Err(HttpStatus)`
-/// * Network / transport errors -> `Err(Network)`
-/// * Parse errors -> `Err(InvalidResponse)`
-pub(super) async fn refresh_token(
-    http: &ConnectHttp,
-    oauth: &OAuthServerInfo,
-    current_refresh_token: &str,
-) -> Result<RefreshSuccess, QueueError> {
-    // The phone names where the refresh goes: only TIDAL's token host receives it.
-    let target = ConnectRoot::admit_logged(&oauth.server_url, RootKind::Token)?.here();
-    let auth_header = oauth
-        .auth_info
-        .header_auth
-        .as_deref()
-        .unwrap_or("")
-        .to_string();
-
-    let mut form = std::collections::HashMap::new();
-    if let Some(ref fp) = oauth.form_parameters {
-        form.insert("grant_type".to_string(), fp.grant_type.clone());
-        form.insert("scope".to_string(), fp.scope.clone());
-    }
-    form.insert(
-        "refresh_token".to_string(),
-        current_refresh_token.to_string(),
-    );
-    let resp = http
-        .post(&target)
-        .header("Authorization", &auth_header)
-        .form(&form)
-        .timeout(std::time::Duration::from_secs(consts::HTTP_TIMEOUT_SECS))
-        .send()
-        .await
-        .map_err(send_error)?;
-
-    let status = resp.status();
-    let body_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| QueueError::Network(e.to_string()))?;
-
-    if !status.is_success() {
-        if let Some(err_code) = parse_oauth_error_code(&body_bytes)
-            && err_code == "invalid_grant"
-        {
-            return Err(QueueError::AuthTerminated {
-                provider_error: err_code,
-            });
-        }
-        return Err(QueueError::HttpStatus(status.as_u16()));
-    }
-
-    let body: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| QueueError::InvalidResponse(e.to_string()))?;
-
-    let access_token = body
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or(QueueError::MissingField("access_token"))?
-        .to_string();
-
-    let rotated_refresh = body
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    Ok(RefreshSuccess {
-        access_token,
-        refresh_token: rotated_refresh,
-    })
 }
 
 #[cfg(test)]

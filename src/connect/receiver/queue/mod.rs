@@ -1,4 +1,3 @@
-mod auth;
 mod change;
 mod commands;
 mod error;
@@ -13,11 +12,9 @@ pub(crate) use http::ConnectHttp;
 use change::QueueChange;
 use media::{queue_item_to_media_info, resolve_media_url};
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::outbox::Outbox;
-use crate::connect::token_state::AuthStore;
 use crate::connect::types::{
     HttpFailure, LoadSource, MediaInfo, NamedMedia, QueueChangeReason, QueueInfo, QueueItem,
     QueueNotification, RepeatMode, RequestResult, ServerFailure, ServerInfo,
@@ -133,13 +130,6 @@ pub(crate) struct QueueManager {
     content_server: Option<ServerInfo>,
     queue_server: Option<ServerInfo>,
 
-    /// Linearized auth state. Seeded from the first ServerInfo that carries
-    /// OAuth parameters; mutations during refresh go through RefreshGuard
-    /// which keeps concurrent writers from producing torn state. The ServerInfo
-    /// fields above are kept in sync and remain the source used to build
-    /// outgoing HTTP Authorization headers.
-    auth: Option<Arc<AuthStore>>,
-
     queue_info: Option<QueueInfo>,
     queue_items: Vec<QueueItem>,
     current_index: Option<usize>,
@@ -155,24 +145,15 @@ pub(crate) struct QueueManager {
     /// The queue server turned the window down with a 401. The controller's next queue server
     /// info fetches it again; any newer load or a new queue drops it.
     window_awaits_token: bool,
-    /// Pending request for retry after token refresh (single retry only)
-    pending_retry: Option<PendingRetry>,
-    /// Exactly-once gate for client notifications on terminal auth failure.
-    /// Reset whenever `sync_auth_from_server_info` installs a fresh generation
-    /// (login / relogin): a new generation re-arms the notification.
-    terminal_notified: bool,
 
     /// A shuffle or repeat change the queue server turned down with a 401. It waits for the
     /// controller's next `updateServerInfo`, which reloads the window and answers it, as TIDAL's
     /// receiver does; a newer change cancels it.
     pending_change: Option<PendingChange>,
-}
 
     /// The track `playbackinfo` turned down with a 401. Played again at the controller's next
     /// content server info; any other track, a stop or a new queue drops it.
     pending_media: Option<NamedMedia>,
-struct PendingRetry {
-    url: http::RootedUrl,
 }
 
 struct PendingChange {
@@ -190,7 +171,6 @@ impl QueueManager {
             http,
             content_server: None,
             queue_server: None,
-            auth: None,
             queue_info: None,
             queue_items: Vec::new(),
             current_index: None,
@@ -198,8 +178,6 @@ impl QueueManager {
             current_item_id_hint: None,
             outbox,
             window_awaits_token: false,
-            pending_retry: None,
-            terminal_notified: false,
             pending_change: None,
             pending_media: None,
         }
@@ -567,13 +545,12 @@ impl QueueManager {
         }
     }
 
-    /// The queue server's refusal of a change, worded as TIDAL's receiver words it: error 1012,
-    /// the HTTP status as `subCode`, the server's body untouched as `description`.
     fn queue_server_refusal(status: u16, body: &str) -> serde_json::Value {
-        let notification = QueueNotification::NotifyQueueServerError {
-            error_code: 1012,
-            details: Some(serde_json::json!({ "subCode": status, "description": body })),
-        };
+        let notification = QueueNotification::NotifyQueueServerError(ServerFailure::Http(
+            HttpFailure::new(status, body),
+        ));
+        serde_json::to_value(&notification).unwrap_or_default()
+    }
         serde_json::to_value(&notification).unwrap_or_default()
     }
 
@@ -608,11 +585,8 @@ impl QueueManager {
         self.cancel_pending_change();
     }
 
-    fn notify_queue_server_error(&self, error_code: u32, message: &str) {
-        let notification = QueueNotification::NotifyQueueServerError {
-            error_code,
-            details: Some(serde_json::json!({ "description": message })),
-        };
+    fn notify_queue_server_error(&self, failure: ServerFailure) {
+        let notification = QueueNotification::NotifyQueueServerError(failure);
         if let Ok(msg) = serde_json::to_value(&notification) {
             self.outbox.push(QueueNotifyEvent::ToSession(msg));
         }

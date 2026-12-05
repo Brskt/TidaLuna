@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::connect::types::{
-    AuthInfo, OAuthAuthInfo, OAuthFormParameters, OAuthParameters, OAuthServerInfo, ServerInfo,
+    AuthInfo, OAuthAuthInfo, OAuthParameters, OAuthServerInfo, ServerInfo,
 };
 
 fn empty_server(auth_info: Option<AuthInfo>) -> ServerInfo {
@@ -66,74 +66,6 @@ fn resolve_auth_header_takes_the_first_credential_the_auth_info_carries() {
 }
 
 #[test]
-fn extract_oauth_params_prefers_outer_then_nested_and_none_without_credentials() {
-    let nested = |form_parameters| OAuthServerInfo {
-        server_url: "https://auth".into(),
-        auth_info: OAuthAuthInfo {
-            header_auth: None,
-            oauth_parameters: Some(oauth_params("at-nested", "rt-nested")),
-        },
-        form_parameters,
-        http_header_fields: vec![],
-    };
-    for (what, server, expected) in [
-        (
-            "outer beside nested",
-            Some(empty_server(Some(AuthInfo {
-                header_auth: None,
-                oauth_server_info: Some(nested(Some(OAuthFormParameters {
-                    grant_type: "refresh_token".into(),
-                    scope: "r_usr".into(),
-                }))),
-                oauth_parameters: Some(oauth_params("at-outer", "rt-outer")),
-            }))),
-            Some(("at-outer", "rt-outer", Some("r_usr"))),
-        ),
-        (
-            "nested alone",
-            Some(empty_server(Some(AuthInfo {
-                header_auth: None,
-                oauth_server_info: Some(nested(None)),
-                oauth_parameters: None,
-            }))),
-            Some(("at-nested", "rt-nested", None)),
-        ),
-        ("no auth info", Some(empty_server(None)), None),
-        ("no server", None, None),
-    ] {
-        let found = extract_oauth_params(server.as_ref());
-        assert_eq!(
-            found.as_ref().map(|(access, refresh, scope)| (
-                access.as_str(),
-                refresh.as_str(),
-                scope.as_deref()
-            )),
-            expected,
-            "{what}"
-        );
-    }
-}
-
-#[test]
-fn parse_oauth_error_code_reads_the_error_field_and_nothing_else() {
-    for (body, expected) in [
-        (
-            r#"{"error":"invalid_grant","error_description":"Token revoked"}"#,
-            Some("invalid_grant"),
-        ),
-        (r#"{"error":"invalid_request"}"#, Some("invalid_request")),
-        (r#"{"access_token":"ok"}"#, None),
-        ("not json", None),
-        ("", None),
-    ] {
-        assert_eq!(
-            parse_oauth_error_code(body.as_bytes()).as_deref(),
-            expected,
-            "{body:?}"
-        );
-    }
-}
-
 /// A phone names the servers the receiver sends its token to. A refresh goes to TIDAL's token host
 /// alone, every other request to a service host; a host of the wrong kind, or any URL carrying
 /// more than a root, is refused. A port is admitted: the receiver tests point a root at their own.
