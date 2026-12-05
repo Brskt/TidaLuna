@@ -62,6 +62,22 @@ pub(crate) enum BridgeEvent {
     ModeToggle(crate::connect::receiver::queue::ModeToggle),
 }
 
+impl BridgeEvent {
+    /// The event's name, for a log line that reports it lost.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Prepared { .. } => "Prepared",
+            Self::StatusUpdated { .. } => "StatusUpdated",
+            Self::ProgressUpdated { .. } => "ProgressUpdated",
+            Self::PlaybackCompleted { .. } => "PlaybackCompleted",
+            Self::PlaybackError { .. } => "PlaybackError",
+            Self::DurationMeasured { .. } => "DurationMeasured",
+            Self::LocalLoad(_) => "LocalLoad",
+            Self::ModeToggle(_) => "ModeToggle",
+        }
+    }
+}
+
 /// Bridge between TIDAL Connect receiver and the local Rust player.
 /// Translates Connect commands into Player API calls via `with_state`.
 pub(crate) struct SpeakerBridge;

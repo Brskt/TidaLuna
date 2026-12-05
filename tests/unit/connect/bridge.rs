@@ -22,7 +22,7 @@ pub(crate) fn has_client() -> bool {
 #[tokio::test]
 async fn a_completion_reaches_the_receiver_and_a_promotion_does_not() {
     let _serialised = BRIDGE_TESTS.lock().await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = channel();
     set_active(Some(tx));
     set_client_connected(true);
 
@@ -31,7 +31,7 @@ async fn a_completion_reaches_the_receiver_and_a_promotion_does_not() {
         LoadOrigin::Connect,
     );
     assert!(
-        rx.try_recv().is_err(),
+        rx.events.try_recv().is_err(),
         "a local promotion reached the controller's queue"
     );
 
@@ -39,7 +39,10 @@ async fn a_completion_reaches_the_receiver_and_a_promotion_does_not() {
         &PlayerEvent::StateChange(PlaybackState::Completed, 1),
         LoadOrigin::Connect,
     );
-    let completed = rx.try_recv().expect("a natural end reaches the receiver");
+    let completed = rx
+        .events
+        .try_recv()
+        .expect("a natural end reaches the receiver");
     assert!(
         matches!(completed, BridgeEvent::PlaybackCompleted { .. }),
         "a real completion still has to ask the controller for the next track"
@@ -59,7 +62,7 @@ async fn a_completion_reaches_the_receiver_and_a_promotion_does_not() {
 #[tokio::test]
 async fn a_dead_network_reaches_the_controller() {
     let _serialised = BRIDGE_TESTS.lock().await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = channel();
     set_active(Some(tx));
     set_client_connected(true);
 
@@ -71,7 +74,10 @@ async fn a_dead_network_reaches_the_controller() {
         LoadOrigin::Connect,
     );
 
-    let lost = rx.try_recv().expect("a dead network reaches the receiver");
+    let lost = rx
+        .events
+        .try_recv()
+        .expect("a dead network reaches the receiver");
     assert!(
         matches!(lost, BridgeEvent::PlaybackError { .. }),
         "swallowed, the controller goes on showing a track that will never advance"
@@ -84,7 +90,7 @@ async fn a_dead_network_reaches_the_controller() {
 #[tokio::test]
 async fn no_client_means_no_forwarding() {
     let _serialised = BRIDGE_TESTS.lock().await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = channel();
     set_active(Some(tx));
     set_client_connected(false);
 
@@ -94,7 +100,7 @@ async fn no_client_means_no_forwarding() {
     );
 
     assert!(
-        rx.try_recv().is_err(),
+        rx.events.try_recv().is_err(),
         "forwarded with no controller attached"
     );
     set_active(None);
@@ -116,7 +122,7 @@ fn stamped_seq(event: &BridgeEvent) -> Option<u32> {
 #[tokio::test]
 async fn ready_progress_duration_end_and_failures_reach_the_receiver_with_their_seq() {
     let _serialised = BRIDGE_TESTS.lock().await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = channel();
     set_active(Some(tx));
     set_client_connected(true);
 
@@ -138,9 +144,13 @@ async fn ready_progress_duration_end_and_failures_reach_the_receiver_with_their_
         },
     ] {
         forward(&event, LoadOrigin::Connect);
-        let forwarded = rx.try_recv().expect("the receiver's own load reaches it");
+        // A tick lands in the slot, everything else in the queue.
+        let seq = match rx.events.try_recv() {
+            Ok(forwarded) => stamped_seq(&forwarded),
+            Err(_) => rx.progress.borrow_and_update().map(|tick| tick.from.seq),
+        };
         assert_eq!(
-            stamped_seq(&forwarded),
+            seq,
             Some(7),
             "forwarded without the seq of its load: {event:?}"
         );
@@ -215,14 +225,14 @@ fn events_of_a_track() -> Vec<PlayerEvent> {
 #[tokio::test]
 async fn a_local_load_is_never_the_receivers_to_hear() {
     let _serialised = BRIDGE_TESTS.lock().await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = channel();
     set_active(Some(tx));
     set_client_connected(true);
 
     for event in events_of_a_track() {
         forward(&event, LoadOrigin::Local);
         assert!(
-            rx.try_recv().is_err(),
+            rx.events.try_recv().is_err() && !rx.progress.has_changed().unwrap_or(false),
             "an event of a local load reached the receiver: {event:?}"
         );
     }
@@ -230,7 +240,10 @@ async fn a_local_load_is_never_the_receivers_to_hear() {
     let mut heard = 0;
     for event in events_of_a_track() {
         forward(&event, LoadOrigin::Connect);
-        while rx.try_recv().is_ok() {
+        while rx.events.try_recv().is_ok() {
+            heard += 1;
+        }
+        if rx.progress.has_changed().unwrap_or(false) && rx.progress.borrow_and_update().is_some() {
             heard += 1;
         }
     }
@@ -239,6 +252,35 @@ async fn a_local_load_is_never_the_receivers_to_hear() {
         "the receiver's own load stopped reaching it: every state but seeking, the tick, the \
          length and the two failures"
     );
+
+    set_client_connected(false);
+    set_active(None);
+}
+
+/// A receiver awaiting the network for minutes takes no event meanwhile, and the player goes on
+/// ticking: the ticks filled the queue and the end that followed was dropped, the cast never
+/// advancing past that track.
+#[tokio::test]
+async fn a_stalled_receiver_still_hears_the_end() {
+    let _serialised = BRIDGE_TESTS.lock().await;
+    let (tx, mut rx) = channel();
+    set_active(Some(tx));
+    set_client_connected(true);
+
+    for tick in 0..(2 * BRIDGE_QUEUE) {
+        forward(
+            &PlayerEvent::TimeUpdate(tick as f64, 1),
+            LoadOrigin::Connect,
+        );
+    }
+    forward(
+        &PlayerEvent::StateChange(PlaybackState::Completed, 1),
+        LoadOrigin::Connect,
+    );
+
+    let heard_end = std::iter::from_fn(|| rx.events.try_recv().ok())
+        .any(|event| matches!(event, BridgeEvent::PlaybackCompleted { .. }));
+    assert!(heard_end, "the end was lost behind the ticks");
 
     set_client_connected(false);
     set_active(None);

@@ -19,6 +19,7 @@ use crate::connect::types::{ReceiverConfig, RequestResult};
 use crate::connect::ws::server::{ClientEvent, WsServer};
 use cef::*;
 
+use crate::connect::bridge::{BridgeRx, BridgeTx, Tick};
 use client_comm::{ClientCommunicator, DispatchedCommand, classify_command};
 use outbox::{Effect, Outbox};
 use playback::{PlaybackController, PlaybackInternalEvent, PlaybackNotifyEvent};
@@ -36,9 +37,7 @@ pub(crate) struct ConnectReceiver {
 }
 
 impl ConnectReceiver {
-    pub async fn start(
-        config: ReceiverConfig,
-    ) -> anyhow::Result<(Self, mpsc::Sender<BridgeEvent>)> {
+    pub async fn start(config: ReceiverConfig) -> anyhow::Result<(Self, BridgeTx)> {
         // Channels
         let (client_tx, client_rx) = mpsc::channel::<ClientEvent>(128);
 
@@ -88,11 +87,11 @@ impl ConnectReceiver {
         server: WsServer,
         client_rx: mpsc::Receiver<ClientEvent>,
         http: ConnectHttp,
-    ) -> anyhow::Result<(Self, mpsc::Sender<BridgeEvent>)> {
+    ) -> anyhow::Result<(Self, BridgeTx)> {
         let tasks = Arc::new(TaskGroup::new());
         let cancel = tasks.cancel_token();
 
-        let (bridge_tx, bridge_rx) = mpsc::channel::<BridgeEvent>(128);
+        let (bridge_tx, bridge_rx) = crate::connect::bridge::channel();
 
         // Services
         let outbox = Outbox::default();
@@ -165,7 +164,7 @@ async fn routing_loop(
     mut playback_ctrl: PlaybackController,
     mut queue_mgr: QueueManager,
     outbox: Outbox,
-    mut bridge_rx: mpsc::Receiver<BridgeEvent>,
+    bridge_rx: BridgeRx,
     mut client_rx: mpsc::Receiver<ClientEvent>,
     cancel: CancellationToken,
 ) {
@@ -181,6 +180,10 @@ async fn routing_loop(
     // stale value from a previous receiver session can't leak in.
     let mut connected_sockets: std::collections::HashSet<u32> = std::collections::HashSet::new();
     crate::connect::bridge::set_client_connected(false);
+    let BridgeRx {
+        events: mut bridge_rx,
+        mut progress,
+    } = bridge_rx;
 
     // The token is raced against each turn as a whole, the arm's work included, not read only
     // between turns: an arm awaits the network (queue HTTP, up to HTTP_TIMEOUT_SECS). A turn the
@@ -242,6 +245,15 @@ async fn routing_loop(
                 }
             }
 
+            // The latest progress tick. The bridge empties the slot before it queues any other
+            // event; a tick is never heard after an event the player emitted later.
+            Ok(()) = progress.changed() => {
+                let tick = *progress.borrow_and_update();
+                if let Some(Tick { progress_ms, from }) = tick {
+                    playback_ctrl.on_progress_updated(progress_ms, 0, from);
+                }
+            }
+
             // Bridge events: the local player's, and the loads the SDK asks for during a cast
             Some(event) = bridge_rx.recv() => {
                 match event {
@@ -253,10 +265,8 @@ async fn routing_loop(
                         crate::vprintln!("[connect::bridge] <- StatusUpdated {:?} ({:?})", state, from);
                         playback_ctrl.on_status_updated(*state, from);
                     }
+                    // A load's start position; its ticks come through the slot above.
                     BridgeEvent::ProgressUpdated { progress_ms, duration_ms, from } => {
-                        // Don't log each progress (too noisy); one is logged via flush.rs.
-                        // When idle, bridge::forward short-circuits at the source, so
-                        // no bridge events reach this loop at all.
                         playback_ctrl.on_progress_updated(progress_ms, duration_ms, from);
                     }
                     BridgeEvent::PlaybackCompleted { has_next_media, from } => {
@@ -327,16 +337,8 @@ async fn routing_loop(
         }
     }
 
-    // A load taken into the channel is answered even when the loop ends before serving it: the
-    // SDK waits on it with no timeout. Closed first, so a later one is refused by its sender
-    // instead of landing behind the drain.
-    bridge_rx.close();
-    while let Ok(event) = bridge_rx.try_recv() {
-        if let BridgeEvent::LocalLoad(load) = event {
-            crate::ui::flush::post_player_event(PlayerBridgeEvent::cast_owns_player(Some(
-                load.load_id,
-            )));
-        }
+    for load_id in unserved_loads(&mut bridge_rx) {
+        crate::ui::flush::post_player_event(PlayerBridgeEvent::cast_owns_player(Some(load_id)));
     }
 
     // The phone hears the session end before its socket closes, as TIDAL's own receiver says it
@@ -494,6 +496,19 @@ async fn apply_queue_effect(
             queue_mgr.reload_after_change(socket_id, request_id).await;
         }
     }
+}
+
+/// The loads taken into the channel that the loop ended before serving, each owed an answer: the
+/// SDK waits on a load with no timeout. Closing first makes a later one fail at its sender
+/// instead of landing behind the drain.
+fn unserved_loads(bridge_rx: &mut mpsc::Receiver<BridgeEvent>) -> Vec<u64> {
+    bridge_rx.close();
+    std::iter::from_fn(|| bridge_rx.try_recv().ok())
+        .filter_map(|event| match event {
+            BridgeEvent::LocalLoad(load) => Some(load.load_id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Dispatch a playback command from a mobile client to the PlaybackController.

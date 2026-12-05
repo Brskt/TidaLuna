@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use bridge::BridgeTx;
 use controller::TidalConnectController;
 use mdns::browser::{BrowserEvent, MdnsBrowser};
 use receiver::ConnectReceiver;
-use receiver::speaker_bridge::BridgeEvent;
 use runtime::TaskGroup;
 use types::ReceiverConfig;
 
@@ -36,7 +36,7 @@ pub(crate) struct ConnectManager {
     /// it to.
     session_quality: Option<String>,
     receiver: Option<ConnectReceiver>,
-    bridge_tx: Option<mpsc::Sender<BridgeEvent>>,
+    bridge_tx: Option<BridgeTx>,
     controller_tasks: Arc<TaskGroup>,
 }
 
@@ -133,17 +133,13 @@ impl ConnectManager {
     /// [`install_receiver`]: Self::install_receiver
     pub(crate) async fn build_receiver(
         config: ReceiverConfig,
-    ) -> anyhow::Result<(ConnectReceiver, mpsc::Sender<BridgeEvent>)> {
+    ) -> anyhow::Result<(ConnectReceiver, BridgeTx)> {
         ConnectReceiver::start(config).await
     }
 
     /// Install a freshly built receiver and route bridge events to it.
     /// Synchronous: no await, running entirely under the `AppState` lock.
-    pub(crate) fn install_receiver(
-        &mut self,
-        receiver: ConnectReceiver,
-        bridge_tx: mpsc::Sender<BridgeEvent>,
-    ) {
+    pub(crate) fn install_receiver(&mut self, receiver: ConnectReceiver, bridge_tx: BridgeTx) {
         self.receiver = Some(receiver);
         self.bridge_tx = Some(bridge_tx.clone());
         crate::connect::bridge::set_active(Some(bridge_tx));

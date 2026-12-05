@@ -14,11 +14,62 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::connect::receiver::speaker_bridge::{BridgeEvent, EventStamp};
 use crate::connect::types::PlayerState as ConnectPlayerState;
 use crate::player::{LoadOrigin, PlaybackState, PlayerEvent};
+
+/// How many events the receiver can be behind before the player's next one is refused.
+const BRIDGE_QUEUE: usize = 128;
+
+/// The progress tick the player emits several times a second while it plays: only the latest
+/// one means anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tick {
+    pub(crate) progress_ms: u64,
+    pub(crate) from: EventStamp,
+}
+
+/// The receiver's two inlets: its events, and a slot holding the latest tick. Ticks stay out of
+/// the bounded queue: a receiver stalled on the network never sees an end pushed out by them.
+#[derive(Clone)]
+pub(crate) struct BridgeTx {
+    events: mpsc::Sender<BridgeEvent>,
+    progress: watch::Sender<Option<Tick>>,
+}
+
+/// The receiving ends of a [`BridgeTx`].
+pub(crate) struct BridgeRx {
+    pub(crate) events: mpsc::Receiver<BridgeEvent>,
+    pub(crate) progress: watch::Receiver<Option<Tick>>,
+}
+
+pub(crate) fn channel() -> (BridgeTx, BridgeRx) {
+    let (events_tx, events) = mpsc::channel(BRIDGE_QUEUE);
+    let (progress_tx, progress) = watch::channel(None);
+    (
+        BridgeTx {
+            events: events_tx,
+            progress: progress_tx,
+        },
+        BridgeRx { events, progress },
+    )
+}
+
+/// Where a player event goes on its way to the receiver.
+enum Route {
+    /// A tick: the slot keeps the latest.
+    Slot(Tick),
+    /// Anything else, in order, never coalesced.
+    Queue(BridgeEvent),
+    /// Nothing the controller renders.
+    Unheard,
+}
+
+/// Events the queue refused since it last took one: the first refusal is reported, then the
+/// count once it takes one again. Two lines an episode, whatever its length.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// `PlaybackController`'s generation, stored by its `set_media`, `stop` and `reset` for `forward`
 /// to stamp on each event it sends. The receiver drops an event stamped with another generation;
@@ -38,13 +89,15 @@ static BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BRIDGE_HAS_CLIENT: AtomicBool = AtomicBool::new(false);
 
 /// Sender for Connect bridge events. `Some` iff the receiver is active.
-static BRIDGE_TX: Mutex<Option<mpsc::Sender<BridgeEvent>>> = Mutex::new(None);
+static BRIDGE_TX: Mutex<Option<BridgeTx>> = Mutex::new(None);
 
 /// Install or clear the bridge sender. Called by `ConnectManager` when it
 /// starts or stops the receiver, and by `main` during app shutdown.
-pub(crate) fn set_active(tx: Option<mpsc::Sender<BridgeEvent>>) {
+pub(crate) fn set_active(tx: Option<BridgeTx>) {
     let active = tx.is_some();
     *BRIDGE_TX.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+    // An episode is a receiver's: the next one starts with none.
+    REFUSED.store(0, Ordering::Relaxed);
     BRIDGE_ACTIVE.store(active, Ordering::Release);
     // BRIDGE_HAS_CLIENT is owned solely by the receiver routing loop, which resets
     // it on start and toggles it on client connect/disconnect. set_active must not
@@ -66,19 +119,22 @@ pub(crate) fn set_client_connected(connected: bool) {
 /// Not gated on a connected client as `forward` is: a load reaches here only while a controller
 /// owns the player, and the loop answers it even when the socket has gone.
 pub(crate) fn route_load(load: crate::player::ipc::CastLoad) -> bool {
-    let guard = BRIDGE_TX.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .is_some_and(|tx| tx.try_send(BridgeEvent::LocalLoad(load)).is_ok())
+    route_request(BridgeEvent::LocalLoad(load))
 }
 
 /// Hand a `ModeToggle` to the receiver's routing loop. `false` when no loop can take it: none
 /// runs, it has shut down, or it is too far behind.
 pub(crate) fn route_mode_toggle(toggle: crate::connect::receiver::queue::ModeToggle) -> bool {
+    route_request(BridgeEvent::ModeToggle(toggle))
+}
+
+/// A request takes a place only while half the queue stays free: a burst of them, which a plugin
+/// can send at any rate, always leaves the player's own events room, an end among them.
+fn route_request(request: BridgeEvent) -> bool {
     let guard = BRIDGE_TX.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .is_some_and(|tx| tx.try_send(BridgeEvent::ModeToggle(toggle)).is_ok())
+    guard.as_ref().is_some_and(|tx| {
+        tx.events.capacity() > BRIDGE_QUEUE / 2 && tx.events.try_send(request).is_ok()
+    })
 }
 
 /// Forward a player event to the receiver, if active. Called from `ui::flush`'s per-event
@@ -105,18 +161,54 @@ pub(crate) fn forward(event: &PlayerEvent, owner: LoadOrigin) {
             crate::vprintln!("[connect::bridge] First TimeUpdate forwarded to receiver");
         }
     }
-    let guard = match BRIDGE_TX.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let tx = match guard.as_ref() {
-        Some(tx) => tx,
-        None => return,
-    };
-
     let engine_gen = ENGINE_GEN.load(Ordering::Relaxed);
-    let from = |seq: u32| EventStamp { engine_gen, seq };
+    let route = route(event, |seq| EventStamp { engine_gen, seq });
+    let guard = BRIDGE_TX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(tx) = guard.as_ref() else {
+        return;
+    };
+    let sent = match route {
+        Route::Unheard => return,
+        Route::Slot(tick) => {
+            tx.progress.send_replace(Some(tick));
+            return;
+        }
+        Route::Queue(event) => {
+            // Emptied first: a tick emitted before this event is never read after it. One thread
+            // forwards; nothing can refill the slot in between.
+            tx.progress.send_if_modified(|slot| slot.take().is_some());
+            let kind = event.kind();
+            match tx.events.try_send(event) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => Err(kind),
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+            }
+        }
+    };
+    // Reported once the lock is let go: a report writes to the log.
+    drop(guard);
+    match sent {
+        Ok(()) => {
+            let lost = REFUSED.swap(0, Ordering::Relaxed);
+            if lost > 0 {
+                crate::verr!(
+                    "[connect::bridge] Receiver caught up; {lost} player events were lost"
+                );
+            }
+        }
+        Err(kind) => {
+            if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                crate::verr!(
+                    "[connect::bridge] Receiver {BRIDGE_QUEUE} events behind: {kind} lost, and \
+                     what follows until it catches up"
+                );
+            }
+        }
+    }
+}
 
+/// Where `event` goes, stamped by `from`: the rule `forward` applies.
+fn route(event: &PlayerEvent, from: impl Fn(u32) -> EventStamp) -> Route {
     let bridge_event = match event {
         PlayerEvent::StateChange(state, seq) => match state {
             PlaybackState::Ready => Some(BridgeEvent::Prepared { from: from(*seq) }),
@@ -149,14 +241,19 @@ pub(crate) fn forward(event: &PlayerEvent, owner: LoadOrigin) {
         // controller's queue never moves; adopting the step would pull the receiver's index off
         // the track the cast plays.
         PlayerEvent::CrossfadePromoted(..) => None,
-        PlayerEvent::TimeUpdate(seconds, seq) | PlayerEvent::StartPosition(seconds, seq) => {
-            let ms = (*seconds * 1000.0) as u64;
-            Some(BridgeEvent::ProgressUpdated {
-                progress_ms: ms,
-                duration_ms: 0,
+        PlayerEvent::TimeUpdate(seconds, seq) => {
+            return Route::Slot(Tick {
+                progress_ms: (*seconds * 1000.0) as u64,
                 from: from(*seq),
-            })
+            });
         }
+        // Once per load, and the only position a load opened paused ever sends: never replaced
+        // by a later tick, it goes in order with the rest.
+        PlayerEvent::StartPosition(seconds, seq) => Some(BridgeEvent::ProgressUpdated {
+            progress_ms: (*seconds * 1000.0) as u64,
+            duration_ms: 0,
+            from: from(*seq),
+        }),
         PlayerEvent::MediaError { error, seq, .. } => Some(BridgeEvent::PlaybackError {
             status_code: error.clone(),
             from: from(*seq),
@@ -196,10 +293,7 @@ pub(crate) fn forward(event: &PlayerEvent, owner: LoadOrigin) {
         // controller should hear that one is a question this arm does not answer.
         PlayerEvent::DeviceError(..) => None,
     };
-
-    if let Some(evt) = bridge_event {
-        let _ = tx.try_send(evt);
-    }
+    bridge_event.map_or(Route::Unheard, Route::Queue)
 }
 
 #[cfg(test)]
