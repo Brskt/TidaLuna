@@ -86,6 +86,8 @@ pub(super) struct CrossfadeState {
     /// promotion has to replay what that event would have done: complete the track
     /// and store its ciphertext.
     incoming_finished: bool,
+    /// Raised by the preload record this fade was bound to when the page retires it.
+    name_revoked: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

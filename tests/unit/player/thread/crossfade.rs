@@ -54,6 +54,7 @@ fn arm_for_promotion(
         duration: incoming_secs,
         media_format: None,
         incoming_finished: false,
+        name_revoked: Arc::new(AtomicBool::new(false)),
     });
     (cmd_rx, event_tx)
 }

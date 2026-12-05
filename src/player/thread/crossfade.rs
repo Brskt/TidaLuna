@@ -168,8 +168,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.xfade_refused_url = Some(next.url);
             return;
         };
-        let peek = match crate::audio::preload::peek_preloaded() {
-            Some(peek) => peek,
+        // `staged` says whether the bytes are the preload record's own, which the fade is bound to.
+        let (peek, staged) = match crate::audio::preload::peek_preloaded() {
+            Some(peek) => (peek, true),
             None => {
                 // Read it off disk here rather than teaching the preload to stage
                 // cached tracks: this keeps the bytes off the heap for everyone who
@@ -191,10 +192,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // track that will not work rather than one that is not ready.
                     return;
                 };
-                crate::audio::preload::PeekedTrack {
-                    track: next,
-                    buffer,
-                }
+                (
+                    crate::audio::preload::PeekedTrack {
+                        track: next,
+                        buffer,
+                    },
+                    false,
+                )
             }
         };
         // The incoming decoder always conforms to the stream's rate: the fade
@@ -264,6 +268,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return;
         }
 
+        // Bound before the decoder starts, to the very download it will read: a retire and restage
+        // of the same track since the peek keeps the name and swaps the bytes. Not a recorded
+        // refusal: the record can come back, and the next tick asks again.
+        let Some(name_revoked) =
+            crate::audio::preload::bind_fade(&peek.track, staged.then_some(&peek.buffer))
+        else {
+            return;
+        };
         let buffer = peek.buffer;
         let track = peek.track;
 
@@ -339,6 +351,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             duration,
             media_format,
             incoming_finished: false,
+            name_revoked,
         });
     }
 
@@ -446,8 +459,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // NOW the staged record is spent, because only now has the track it names
         // actually become current. `arm_crossfade` used to do this, and a fade that
         // was cancelled afterwards left the completion path with nothing to advance
-        // to. Both fields clear on identity inside; a preload that staged a
-        // DIFFERENT track during the overlap keeps its bytes.
+        // to. Both fields clear on identity inside; a DIFFERENT track staged during the
+        // overlap keeps its bytes (it revokes the fade; only a swap beating that lands here).
         crate::audio::preload::commit_peeked(&state.next.track);
 
         if let Some(snapshot) = state.media_format {

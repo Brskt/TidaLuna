@@ -2,6 +2,8 @@ use crate::audio::bandwidth::GovernorHandle;
 use crate::audio::download::{fetch_and_decrypt_inner, start_download};
 use crate::player::buffer::{DownloadOwner, HeadStatus};
 use crate::state::{HTTP_CLIENT_PRELOAD, PreloadedTrack, RetainedTrack, TrackInfo};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
 const PRELOAD_MAX_BYTES: usize = 32 * 1024 * 1024; // 32 MB
@@ -25,6 +27,34 @@ const HEAD_WAIT_TIMEOUT_MS: u64 = 8000;
 pub struct StagedNext {
     track: TrackInfo,
     load_gen: u32,
+}
+
+/// What a fade reads: the staged download, or a private copy read off disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FadeSource {
+    Staged,
+    Disk,
+}
+
+/// The fade playing the staged next into the foreground. Held weakly: it expires with the fade's
+/// state, and no promotion or teardown site has to unbind it.
+struct FadeBinding {
+    revoked: Weak<AtomicBool>,
+    source: FadeSource,
+}
+
+impl FadeBinding {
+    fn is_live(&self) -> bool {
+        self.revoked
+            .upgrade()
+            .is_some_and(|revoked| !revoked.load(Ordering::Acquire))
+    }
+
+    /// A fade over a private copy takes nothing from the record but its name; restaging the
+    /// same track would cut it over a download it never reads.
+    fn needs_no_restage(&self) -> bool {
+        self.source == FadeSource::Disk && self.is_live()
+    }
 }
 
 /// Every field is private and every transition is a method below, because every defect this
@@ -52,6 +82,9 @@ pub struct PreloadState {
     /// callers overwrite each other's handles and the survivor can name a different track than
     /// `next`, defeating cancel-on-skip.
     attempt: u64,
+    /// The fade armed over `next`. The record is the page's declaration of what follows and a
+    /// fade only carries it out: retiring the record has to retract the fade.
+    fade: Option<FadeBinding>,
 }
 
 impl PreloadState {
@@ -63,7 +96,42 @@ impl PreloadState {
             download_cancel: None,
             staging_id: None,
             attempt: 0,
+            fade: None,
         }
+    }
+
+    /// Tie a fade to the record naming `track`, or refuse because it no longer does. `bytes` is
+    /// the staged buffer the fade reads, `None` for a track read off disk: a retire and restage
+    /// of the same track keeps the name and swaps the download; the name alone is not enough.
+    fn bind_fade(
+        &mut self,
+        track: &TrackInfo,
+        bytes: Option<&crate::player::buffer::RamBuffer>,
+    ) -> Option<Arc<AtomicBool>> {
+        let id = crate::player::canonical_track_id(&track.url);
+        let names_it = self.next_is_current()
+            && self
+                .next
+                .as_ref()
+                .is_some_and(|next| crate::player::canonical_track_id(&next.track.url) == id);
+        let holds_bytes = bytes.is_none_or(|bytes| {
+            self.data
+                .as_ref()
+                .is_some_and(|staged| staged.buffer.is_same_stream(bytes))
+        });
+        if !(names_it && holds_bytes) {
+            return None;
+        }
+        let revoked = Arc::new(AtomicBool::new(false));
+        self.fade = Some(FadeBinding {
+            revoked: Arc::downgrade(&revoked),
+            source: if bytes.is_some() {
+                FadeSource::Staged
+            } else {
+                FadeSource::Disk
+            },
+        });
+        Some(revoked)
     }
 
     /// Claim the right to stage `track`, or refuse because a live attempt already covers it.
@@ -89,7 +157,12 @@ impl PreloadState {
             .as_ref()
             .is_some_and(|staged| !staged.buffer.has_failed())
             || self.task.as_ref().is_some_and(|task| !task.is_finished());
-        if already_named && still_working {
+        let covered = still_working
+            || self
+                .fade
+                .as_ref()
+                .is_some_and(FadeBinding::needs_no_restage);
+        if already_named && covered {
             if let Some(next) = self.next.as_mut() {
                 next.load_gen = load_gen;
             }
@@ -178,6 +251,11 @@ impl PreloadState {
     /// decrypt, so complete bytes go to the disk cache before the record does; a partial file
     /// indexed as whole would later be served as valid.
     fn retire_attempt(&mut self) {
+        // First, before any handle is stopped: a fade that finds its decoder ended must already
+        // be able to read why.
+        if let Some(revoked) = self.fade.take().and_then(|fade| fade.revoked.upgrade()) {
+            revoked.store(true, Ordering::Release);
+        }
         if let Some(handle) = self.task.take() {
             handle.abort();
         }
@@ -713,6 +791,15 @@ pub fn peek_next_track() -> Option<RetainedTrack> {
 /// leaving the completion path with nothing to advance to.
 pub fn peek_preloaded() -> Option<PeekedTrack> {
     try_preload_state()?.peek_data()
+}
+
+/// Bind a fade to the staged record naming `track` and holding `bytes`. `None` when the record
+/// no longer does, or the lock is busy; arming asks again next tick.
+pub fn bind_fade(
+    track: &TrackInfo,
+    bytes: Option<&crate::player::buffer::RamBuffer>,
+) -> Option<Arc<AtomicBool>> {
+    try_preload_state()?.bind_fade(track, bytes)
 }
 
 /// Consume the track a previous [`peek_preloaded`] inspected, once the caller has

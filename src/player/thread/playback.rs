@@ -4,6 +4,7 @@ use super::output::{
 };
 use super::{DecodeEvent, PlayerThread};
 use crate::player::{DeviceErrorKind, MediaErrorCode, PlaybackState, PlayerEvent, format_ms};
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::mpsc;
 
 /// What the control thread reads for a decode thread that hung up before it was retired.
@@ -21,7 +22,6 @@ fn next_decode_event(rx: &mpsc::Receiver<DecodeEvent>, commands_open: bool) -> O
         Err(mpsc::TryRecvError::Disconnected) => None,
     }
 }
-use std::sync::atomic::Ordering::Relaxed;
 
 /// Whether a fatal `DecodeEvent::Error` must be settled in place: the drain path
 /// only takes over after a trailing `Finished` and with at least one sample
@@ -372,6 +372,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         if outgoing_reached_end && let Some(xfade) = self.cpal_xfade.as_ref() {
             xfade.out_eof.store(true, Relaxed);
+        }
+
+        // Asked before the incoming channel: the retire that revokes the fade stops its download
+        // right after, and the drain below would read that as a failure.
+        if self
+            .pending_crossfade
+            .as_ref()
+            .is_some_and(|pending| pending.name_revoked.load(Acquire))
+        {
+            crate::vprintln!("[XFADE] the page no longer names the incoming track, cancelled");
+            self.cancel_crossfade();
         }
 
         // The INCOMING decoder has its own channel and nothing else reads it while the fade
