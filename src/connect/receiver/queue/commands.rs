@@ -12,8 +12,8 @@
 
 use serde::Deserialize;
 
+use super::http::{ConnectRoot, PutReply};
 use super::parse_fault;
-use super::http::{ConnectRoot, PutReply, RootKind};
 use super::media::resolve_media_url;
 use super::next_media_seq;
 use super::{
@@ -198,7 +198,7 @@ impl QueueManager {
             return Some(RequestResult::Cancelled);
         };
 
-        let url = match ConnectRoot::admit_logged(&server.server_url, RootKind::Service)
+        let url = match ConnectRoot::admit_logged(&server.server_url)
             .and_then(|root| change.url(&root, &current.queue_id))
         {
             Ok(url) => url,

@@ -34,21 +34,12 @@ pub(super) fn resolve_auth_header(server: &ServerInfo) -> String {
     String::new()
 }
 
-/// What the receiver sends to a phone-supplied server: a refresh to the token root, every queue and
-/// content request to a service root. Each kind has its own client and its own hosts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RootKind {
-    Token,
-    Service,
-}
-
-/// A server URL a phone handed the receiver, admitted for one [`RootKind`]: https, no userinfo,
-/// query or fragment, on a host of that kind. A port is admitted. The receiver attaches its token
-/// to whatever it sends here: a host it does not trust never becomes a root.
+/// A server URL a phone handed the receiver, admitted for every queue and content request: https,
+/// no userinfo, query or fragment, on one of TIDAL's service hosts. A port is admitted. The receiver
+/// attaches its token to whatever it sends here: a host it does not trust never becomes a root.
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectRoot {
     url: url::Url,
-    kind: RootKind,
 }
 
 /// Why a phone's server URL is no root, logged beside the host: that pair is what adding a real
@@ -60,7 +51,7 @@ pub(crate) enum RootFault {
     Userinfo,
     Query,
     Fragment,
-    /// No host of the root's kind.
+    /// Not one of TIDAL's service hosts.
     Host,
 }
 
@@ -71,12 +62,8 @@ impl From<RootFault> for QueueError {
 }
 
 impl ConnectRoot {
-    pub(crate) fn admit(raw: &str, kind: RootKind) -> Result<Self, RootFault> {
+    pub(crate) fn admit(raw: &str) -> Result<Self, RootFault> {
         let url = url::Url::parse(raw).map_err(|_| RootFault::Unparseable)?;
-        let host_of_kind = match kind {
-            RootKind::Token => crate::state::is_token_host,
-            RootKind::Service => crate::state::is_service_host,
-        };
         let fault = if url.scheme() != "https" {
             Some(RootFault::NotHttps)
         } else if !url.username().is_empty() || url.password().is_some() {
@@ -85,23 +72,24 @@ impl ConnectRoot {
             Some(RootFault::Query)
         } else if url.fragment().is_some() {
             Some(RootFault::Fragment)
-        } else if !matches!(HostShape::of(&url), HostShape::Name(name) if host_of_kind(name)) {
+        } else if !matches!(HostShape::of(&url), HostShape::Name(name) if crate::state::is_service_host(name))
+        {
             Some(RootFault::Host)
         } else {
             None
         };
         match fault {
             Some(fault) => Err(fault),
-            None => Ok(Self { url, kind }),
+            None => Ok(Self { url }),
         }
     }
 
     /// [`Self::admit`] at a call site: a refusal is logged ungated with the host alone, never the
     /// URL, whose query or userinfo a phone could fill. The phone hears a fixed refusal.
-    pub(super) fn admit_logged(raw: &str, kind: RootKind) -> Result<Self, QueueError> {
-        Self::admit(raw, kind).map_err(|fault| {
+    pub(super) fn admit_logged(raw: &str) -> Result<Self, QueueError> {
+        Self::admit(raw).map_err(|fault| {
             crate::verr!(
-                "[connect::queue] {kind:?} server refused ({fault:?}), host {}",
+                "[connect::queue] Service server refused ({fault:?}), host {}",
                 crate::util::refused_host(raw)
             );
             QueueError::from(fault)
@@ -154,18 +142,14 @@ impl ConnectRoot {
                 return Err(QueueError::RefusedSegment(index));
             }
         }
-        Ok(RootedUrl {
-            url,
-            kind: self.kind,
-        })
+        Ok(RootedUrl { url })
     }
 }
 
-/// A URL built from a [`ConnectRoot`], carrying the kind that picks its client.
+/// A URL built from a [`ConnectRoot`].
 #[derive(Debug, Clone)]
 pub(super) struct RootedUrl {
     pub(super) url: url::Url,
-    kind: RootKind,
 }
 
 /// The receiver's client, built once: a client per request cost a TLS handshake each.
@@ -187,16 +171,11 @@ impl ConnectHttp {
     }
 
     pub(super) fn get(&self, target: &RootedUrl) -> reqwest::RequestBuilder {
-        self.client(target.kind).get(target.url.clone())
+        self.service.get(target.url.clone())
     }
 
     fn put(&self, target: &RootedUrl) -> reqwest::RequestBuilder {
-        self.client(target.kind).put(target.url.clone())
-    fn client(&self, kind: RootKind) -> &reqwest::Client {
-        match kind {
-            RootKind::Token => &self.auth,
-            RootKind::Service => &self.service,
-        }
+        self.service.put(target.url.clone())
     }
 }
 

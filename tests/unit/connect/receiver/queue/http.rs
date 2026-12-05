@@ -65,39 +65,30 @@ fn resolve_auth_header_takes_the_first_credential_the_auth_info_carries() {
     }
 }
 
+/// A phone names the servers the receiver sends its token to: a service host alone. Another
+/// TIDAL host, or any URL carrying more than a root, is refused. A port is admitted: the receiver
+/// tests point a root at their own.
 #[test]
-/// A phone names the servers the receiver sends its token to. A refresh goes to TIDAL's token host
-/// alone, every other request to a service host; a host of the wrong kind, or any URL carrying
-/// more than a root, is refused. A port is admitted: the receiver tests point a root at their own.
-#[test]
-fn a_root_is_admitted_for_its_kind_alone() {
-    use RootKind::{Service, Token};
-    for (raw, service, token) in [
-        ("https://api.tidal.com/x", true, false),
-        ("https://connectqueue.tidal.com/v1/queues", true, false),
-        ("https://api.tidalhifi.com/x", true, false),
-        ("https://API.tidal.com/x", true, false),
-        ("https://api.tidal.com:8443/x", true, false),
-        ("https://auth.tidal.com/oauth", false, true),
-        ("https://auth.tidal.com/v1/oauth2/token", false, true),
-        ("https://desktop.tidal.com", false, false),
-        ("https://login.tidal.com/oauth2/token", false, false),
-        ("http://api.tidal.com", false, false),
-        ("https://evil.com", false, false),
-        ("https://api.tidal.com.evil.com", false, false),
-        ("https://api.tidal.com./x", false, false),
-        ("https://api.tidal.com@evil.com", false, false),
-        ("https://user@api.tidal.com/x", false, false),
-        ("https://api.tidal.com/x?redirect=evil", false, false),
-        ("https://api.tidal.com/x#frag", false, false),
-        ("/relative/path", false, false),
+fn a_root_is_admitted_on_a_service_host_alone() {
+    for (raw, service) in [
+        ("https://api.tidal.com/x", true),
+        ("https://connectqueue.tidal.com/v1/queues", true),
+        ("https://api.tidalhifi.com/x", true),
+        ("https://API.tidal.com/x", true),
+        ("https://api.tidal.com:8443/x", true),
+        ("https://auth.tidal.com/oauth", false),
+        ("https://desktop.tidal.com", false),
+        ("http://api.tidal.com", false),
+        ("https://evil.com", false),
+        ("https://api.tidal.com.evil.com", false),
+        ("https://api.tidal.com./x", false),
+        ("https://api.tidal.com@evil.com", false),
+        ("https://user@api.tidal.com/x", false),
+        ("https://api.tidal.com/x?redirect=evil", false),
+        ("https://api.tidal.com/x#frag", false),
+        ("/relative/path", false),
     ] {
-        assert_eq!(
-            ConnectRoot::admit(raw, Service).is_ok(),
-            service,
-            "service {raw}"
-        );
-        assert_eq!(ConnectRoot::admit(raw, Token).is_ok(), token, "token {raw}");
+        assert_eq!(ConnectRoot::admit(raw).is_ok(), service, "{raw}");
     }
 }
 
@@ -105,7 +96,7 @@ fn a_root_is_admitted_for_its_kind_alone() {
 /// query value stays one value. The root's own trailing slash changes nothing.
 #[test]
 fn a_peer_id_stays_one_segment_and_a_query_value_stays_one_value() {
-    let at = |raw: &str| ConnectRoot::admit(raw, RootKind::Service).unwrap();
+    let at = |raw: &str| ConnectRoot::admit(raw).unwrap();
     let root = at("https://connectqueue.tidal.com/v1/queues");
     let uuid = "3f2a8c1e-9b4d-4e6f-a1b2-c3d4e5f60718";
     for (segments, expected) in [

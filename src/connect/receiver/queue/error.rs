@@ -6,12 +6,12 @@ use crate::connect::types::{HttpFailure, ServerFailure};
 pub(crate) enum QueueError {
     /// No server info configured (content_server/queue_server is None).
     NoServer,
-    /// The peer-supplied server URL is not an https TIDAL host of the kind the request needs; the
-    /// receiver refuses to attach its token to an untrusted destination.
+    /// The peer-supplied server URL is not an https TIDAL service host; the receiver refuses to
+    /// attach its token to an untrusted destination.
     UntrustedServer,
     /// A peer-supplied id would not stay one path segment; the index of the refused segment.
     RefusedSegment(usize),
-    /// A redirect left the hosts of the request's kind.
+    /// A redirect left TIDAL's service hosts.
     RedirectRefused,
     /// HTTP network error (transport failure, timeout, DNS, etc.).
     Network(String),

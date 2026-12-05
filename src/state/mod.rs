@@ -15,7 +15,6 @@ pub(crate) use net::{
 pub use net::{
     AudioFetchError, CORE_CLIENT, HTTP_CLIENT_PLAYBACK, HTTP_CLIENT_PRELOAD, MediaClient,
     MediaResponse,
-    is_token_host,
 };
 #[cfg(test)]
 pub(crate) use net::{HopCap, host_checked_builder, service_class};

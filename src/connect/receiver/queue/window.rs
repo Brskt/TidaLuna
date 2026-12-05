@@ -1,6 +1,6 @@
+use super::http::ConnectRoot;
 use super::{QueueError, QueueManager, QueueNotifyEvent, QueueState, cursor_in, http};
 use crate::connect::types::{QueueItem, QueueNotification, RepeatMode, ServerFailure};
-use super::http::{ConnectRoot, RootKind, RootedUrl};
 
 impl QueueManager {
     /// Clamp a peer-requested queue-window size; a malicious controller could
@@ -40,7 +40,7 @@ impl QueueManager {
         if let Some(id) = item_id {
             query.push(("itemid", id));
         }
-        let url = match ConnectRoot::admit_logged(&qs.server_url, RootKind::Service)
+        let url = match ConnectRoot::admit_logged(&qs.server_url)
             .and_then(|root| root.url(&[queue_id, "window"], &query))
         {
             Ok(url) => url,

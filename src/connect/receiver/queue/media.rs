@@ -16,7 +16,7 @@ use crate::connect::consts;
 use crate::connect::types::{MediaInfo, MediaMetadata, QueueItem, ResolvedStream, ServerInfo};
 
 use super::QueueError;
-use super::http::{ConnectHttp, ConnectRoot, RootKind, resolve_auth_header, send_error};
+use super::http::{ConnectHttp, ConnectRoot, resolve_auth_header, send_error};
 
 /// Build a `MediaInfo` payload from a cloud-queue item. Cloud-queue items
 /// often carry richer data in `display_info` than in `metadata`; we
@@ -115,7 +115,7 @@ pub(super) async fn resolve_media_url(
         ("playbackmode", "STREAM"),
         ("assetpresentation", "FULL"),
     ];
-    let target = match ConnectRoot::admit_logged(&cs.server_url, RootKind::Service)
+    let target = match ConnectRoot::admit_logged(&cs.server_url)
         .and_then(|root| root.url(&["tracks", &media.media_id, "playbackinfo"], &query))
     {
         Ok(target) => target,
