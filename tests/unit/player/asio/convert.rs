@@ -4,51 +4,44 @@ use super::*;
 
 #[test]
 fn samples_are_written_byte_exact_to_every_integer_container() {
-    for (sample, src_bps, container, expected) in [
-        // 16-bit passthrough.
-        (0x1234, 16, AsioSampleType::Int16, &[0x34, 0x12][..]),
-        // Widening shifts a right-justified sample left: 0x1234 << 8, LE.
-        (0x1234, 16, AsioSampleType::Int24, &[0x00, 0x34, 0x12][..]),
-        // And 0x1234 << 16, LE.
+    for (sample, container, expected) in [
+        // Narrowing keeps the top bytes of the full-scale sample: 0x12345678 >> 16, LE.
+        (0x1234_5678, AsioSampleType::Int16, &[0x34, 0x12][..]),
+        // And >> 8, three packed bytes.
+        (0x1234_5678, AsioSampleType::Int24, &[0x56, 0x34, 0x12][..]),
+        // 32-bit passthrough.
         (
-            0x1234,
-            16,
+            0x1234_5678,
             AsioSampleType::Int32,
-            &[0x00, 0x00, 0x34, 0x12][..],
+            &[0x78, 0x56, 0x34, 0x12][..],
         ),
-        // 24-bit source passthrough, three packed bytes.
-        (0x123456, 24, AsioSampleType::Int24, &[0x56, 0x34, 0x12][..]),
-        // Negative 16-bit source widened into 24-bit: -1 << 8 = 0xFFFFFF00.
-        (-1, 16, AsioSampleType::Int24, &[0x00, 0xFF, 0xFF][..]),
+        // A negative sample keeps its sign through the arithmetic shift.
+        (-1, AsioSampleType::Int24, &[0xFF, 0xFF, 0xFF][..]),
     ] {
         let mut out = vec![0u8; expected.len()];
-        write_dst_sample(sample, src_bps, container, &mut out);
-        assert_eq!(
-            out, expected,
-            "{sample:#x} from {src_bps} bits into {container:?}"
-        );
+        write_dst_sample(sample, container, &mut out);
+        assert_eq!(out, expected, "{sample:#x} into {container:?}");
     }
 }
 
 #[test]
 fn float32_normalizes_full_scale_to_unit() {
     let mut out = [0u8; 4];
-    write_dst_sample(32767, 16, AsioSampleType::Float32, &mut out);
+    write_dst_sample(i32::MAX, AsioSampleType::Float32, &mut out);
     let pos = f32::from_le_bytes(out);
-    assert!((pos - 32767.0 / 32768.0).abs() < 1e-6);
+    assert!((pos - 1.0).abs() < 1e-6);
 
-    write_dst_sample(-32768, 16, AsioSampleType::Float32, &mut out);
+    write_dst_sample(i32::MIN, AsioSampleType::Float32, &mut out);
     let neg = f32::from_le_bytes(out);
     assert!((neg + 1.0).abs() < 1e-6);
 }
 
 #[test]
 fn gain_attenuates_below_unity_and_passes_through_at_unity() {
-    // 0.5 gain on full-scale 16-bit positive: 32767 * 0.5 -> 16383 (trunc).
+    // 0.5 gain on 0x7FFF0000: 0x3FFF8000, whose top 16 bits are 16383.
     let mut atten = [0u8; 2];
     write_dst_sample(
-        apply_gain(32767, 0.5),
-        16,
+        apply_gain(0x7FFF_0000, 0.5),
         AsioSampleType::Int16,
         &mut atten,
     );

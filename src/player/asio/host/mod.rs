@@ -311,7 +311,7 @@ unsafe extern "system" fn stream_buffer_switch(
         let out = unsafe { core::slice::from_raw_parts_mut(base, frames * bps) };
         for f in 0..frames {
             let sample = apply_gain(scratch[f * channels + ch], gain);
-            write_dst_sample(sample, 32, ctx.dst, &mut out[f * bps..f * bps + bps]);
+            write_dst_sample(sample, ctx.dst, &mut out[f * bps..f * bps + bps]);
         }
     }
 

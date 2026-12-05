@@ -127,7 +127,7 @@ unsafe extern "system" fn tone_buffer_switch(double_buffer_index: i32, _direct_p
         let out = unsafe { core::slice::from_raw_parts_mut(base, frames * bps) };
         for f in 0..frames {
             let sample = scratch[f * CHANNELS + ch];
-            write_dst_sample(sample, 32, ctx.dst, &mut out[f * bps..f * bps + bps]);
+            write_dst_sample(sample, ctx.dst, &mut out[f * bps..f * bps + bps]);
         }
     }
 
