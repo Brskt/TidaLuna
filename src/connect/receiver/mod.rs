@@ -580,14 +580,17 @@ fn emit_receiver_metadata(media: &crate::connect::types::MediaInfo) {
     } else {
         None
     };
-    // Post to CEF UI thread - OsMediaControls (SMTC) requires UI thread access.
-    let mut task = ReceiverMetadataTask::new(
-        media.track_id(),
-        title.to_string(),
-        artist.to_string(),
-        duration_secs,
-    );
-    post_task(ThreadId::UI, Some(&mut task));
+    // OsMediaControls (SMTC) lives on CEF's UI thread. A receiver started at boot can load a track
+    // before CEF is up, when a post only earns CEF's warning.
+    if crate::app_state::context_ready() {
+        let mut task = ReceiverMetadataTask::new(
+            media.track_id(),
+            title.to_string(),
+            artist.to_string(),
+            duration_secs,
+        );
+        post_task(ThreadId::UI, Some(&mut task));
+    }
 
     // Emit full MediaInfo to frontend for player bar + Redux updates
     crate::connect::ipc::post_emit_with_data(
