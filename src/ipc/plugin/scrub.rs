@@ -21,16 +21,23 @@ fn real_token_pairs(state: &AppState) -> Vec<(String, String)> {
     pairs
 }
 
+/// The token pairs, cloned under the state lock, which is released before any scan: a
+/// plugin-sized payload must not hold every other `with_state` caller.
+fn real_token_snapshot() -> Vec<(String, String)> {
+    with_state(|state| real_token_pairs(state)).unwrap_or_default()
+}
+
 /// True if `url`/`payload` contains any real OAuth token, however the plugin got it.
 pub(super) fn leaks_real_token(url: &str, payload: Option<&str>) -> bool {
-    with_state(|state| {
-        real_token_pairs(state).iter().any(|(real, _)| {
-            !real.is_empty()
-                && (url.contains(real.as_str())
-                    || payload.is_some_and(|p| p.contains(real.as_str())))
-        })
+    leaks_real_token_with(url, payload, &real_token_snapshot())
+}
+
+/// Unlike the scrub, no length floor: a short real token is still a leak to refuse.
+fn leaks_real_token_with(url: &str, payload: Option<&str>, pairs: &[(String, String)]) -> bool {
+    pairs.iter().any(|(real, _)| {
+        !real.is_empty()
+            && (url.contains(real.as_str()) || payload.is_some_and(|p| p.contains(real.as_str())))
     })
-    .unwrap_or(false)
 }
 
 /// Replace any real OAuth token present in `text` with its opaque counterpart.
@@ -54,8 +61,7 @@ fn scrub_real_tokens_with(text: String, pairs: &[(String, String)]) -> String {
 /// Replace any real OAuth token in a plugin-facing response with its opaque nonce. TIDAL APIs
 /// don't echo the bearer: this is normally a no-op.
 pub(crate) fn scrub_real_tokens(text: String) -> String {
-    let pairs = with_state(|state| real_token_pairs(state)).unwrap_or_default();
-    scrub_real_tokens_with(text, &pairs)
+    scrub_real_tokens_with(text, &real_token_snapshot())
 }
 
 #[cfg(test)]
