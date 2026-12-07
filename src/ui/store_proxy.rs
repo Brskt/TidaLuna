@@ -91,10 +91,13 @@ async fn fetch_store(url: &str) -> Option<Vec<u8>> {
     .ok()
     .flatten()?;
 
-    match serde_json::from_slice::<serde_json::Value>(&body) {
-        Ok(v) if v.get("plugins").is_some_and(|p| p.is_array()) => Some(body),
-        _ => None,
-    }
+    is_store_manifest(&body).then_some(body)
+}
+
+/// A JSON object carrying a `plugins` array, judged without building the tree the byte cap does
+/// not bound.
+fn is_store_manifest(body: &[u8]) -> bool {
+    crate::util::json::top_level_is_array(body, "plugins").unwrap_or(false)
 }
 
 // Hands back the body-serving `StoreProxyHandler` for a matched store request.

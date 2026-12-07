@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 pub(crate) mod byte_cap;
 pub(crate) mod fmt;
+pub(crate) mod json;
 pub(crate) mod metadata;
 pub(crate) mod mp4_samples;
 pub(crate) mod one_at_a_time;

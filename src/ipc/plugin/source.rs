@@ -2,6 +2,7 @@ use super::{ipc_callback_err, ipc_callback_ok, take_ipc_callback};
 use crate::app_state::{IpcCallback, IpcMessage, with_state};
 use crate::plugins::store::StoredPlugin;
 use crate::ui::hosts::{EgressRefusal, PermittedUrl};
+use crate::util::json::{Skip, top_level_str};
 use crate::util::byte_cap::bump_capped;
 use std::time::Duration;
 
@@ -168,8 +169,7 @@ fn serves_stored_code(stored_content_hash: &str, fetched_manifest: &str) -> bool
 
 /// A manifest's `hash`, when it is a string: the name a Luna build gives the code beside it.
 fn manifest_hash(manifest: &str) -> Option<String> {
-    let manifest: serde_json::Value = serde_json::from_str(manifest).ok()?;
-    manifest.get("hash")?.as_str().map(str::to_string)
+    top_level_str(manifest, "hash").ok().flatten()
 }
 
 /// Whether a stored manifest has the shape `fetch_plugin_data` makes up for a source with no
@@ -284,7 +284,7 @@ async fn fetch_plugin_package(
     }
     let resp = resp.error_for_status()?;
     let manifest_str = read_body_capped(resp, MAX_MANIFEST_BYTES, "plugin manifest").await?;
-    let _: serde_json::Value = serde_json::from_str(&manifest_str)?;
+    serde_json::from_str::<Skip>(&manifest_str)?;
     Ok(Some(manifest_str))
 }
 
@@ -333,12 +333,9 @@ async fn version_from(
     let base = sanitize_plugin_url(url);
 
     if let Some(manifest_str) = manifest {
-        let manifest: serde_json::Value = serde_json::from_str(&manifest_str)?;
         // No "unknown" stand-in: it made every nameless plugin share one name and its data.
-        let name = manifest["name"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("plugin manifest has no name"))?
-            .to_string();
+        let name = top_level_str(&manifest_str, "name")?
+            .ok_or_else(|| anyhow::anyhow!("plugin manifest has no name"))?;
 
         let code = match stored {
             Some(stored) if serves_stored_code(&stored.content_hash, &manifest_str) => {
