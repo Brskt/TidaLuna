@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+mod grants;
 mod register;
 
 pub(super) use register::handle_register_native;
@@ -36,17 +37,35 @@ const TRUST_ROWS: &[(&str, &[&str])] = &[
     ("worker_threads", &["worker_threads"]),
 ];
 
-/// The row that asks for `dependency`, `fs/promises` answering with `fs` as Bun's gate does.
+/// `fs/promises` answers with `fs`, as Bun's gate does.
+fn fold_alias(name: &str) -> &str {
+    if name == "fs/promises" { "fs" } else { name }
+}
+
+/// The module of `TRUST_ROWS` that `name` is, exactly.
+fn trust_module(name: &str) -> Option<&'static str> {
+    TRUST_ROWS
+        .iter()
+        .flat_map(|(_, modules)| modules.iter())
+        .find(|module| **module == name)
+        .copied()
+}
+
+/// The row that asks for `dependency`. Bun's sentinel and scan name a module without `node:` (a
+/// `node:` name is no row here).
 fn trust_row(dependency: &str) -> Option<&'static str> {
-    let dependency = if dependency == "fs/promises" {
-        "fs"
-    } else {
-        dependency
-    };
+    let dependency = fold_alias(dependency);
     TRUST_ROWS
         .iter()
         .find(|(_, modules)| modules.contains(&dependency))
         .map(|(row, _)| *row)
+}
+
+/// The module a STORED refusal names, one `node:` stripped as Bun's `canonicalize` does: builds
+/// before the closed vocabulary saved a sentinel's own spelling. Only for a refusal, which can only
+/// narrow what Bun is handed; never for a sentinel or the scan.
+fn refused_module(stored: &str) -> Option<&'static str> {
+    trust_module(fold_alias(stored.strip_prefix("node:").unwrap_or(stored)))
 }
 
 /// The modules one answer to `row` decides.

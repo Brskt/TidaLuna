@@ -5,13 +5,11 @@ use crate::native_runtime::NativeRuntime;
 use crate::state::{NATIVE_RUNTIME, NATIVE_RUNTIME_INIT};
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::sync::Arc;
 
+use super::grants::{Sentinel, Standing, TrustGrants, Unanswered, save_answers};
 use super::{
     MAX_MODULES_PER_PLUGIN, PENDING_TRUST, PendingRegistration, TRUST_ROWS,
-    clear_pending_trust_for_module, native_data_dirs, prompt_ended_unanswered, refuse_whole_rows,
-    row_modules, trust_row,
+    clear_pending_trust_for_module, native_data_dirs, prompt_ended_unanswered, trust_row,
 };
 
 fn compute_code_hash(code: &str) -> String {
@@ -251,11 +249,8 @@ pub(in crate::ipc::plugin) fn handle_register_native(
                 return;
             }
         };
-        let mut trust_grants: HashMap<String, bool> = decisions
-            .into_iter()
-            .map(|d| (d.module, d.granted))
-            .collect();
-        refuse_whole_rows(&mut trust_grants);
+        let trust_grants =
+            TrustGrants::from_decisions(decisions.into_iter().map(|d| (d.module, d.granted)));
 
         let scanned = scanned_rows(runtime, &code).await;
         if let Some(progress) = &progress {
@@ -275,16 +270,15 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         // One dialog for what the file needs, before it runs, not one per evaluation stopping at
         // the first. Only unanswered rows: a stored refusal is never asked again nor turned into an
         // allow. A denied row does not stop the registration; the gate refuses a module reaching it.
-        let rows: Vec<&'static str> = scanned
+        let rows: Vec<Unanswered> = scanned
             .into_iter()
-            .filter(|row| {
-                row_modules(row)
-                    .iter()
-                    .any(|module| !attempt.trust_grants.contains_key(*module))
+            .filter_map(|row| match attempt.trust_grants.standing(row) {
+                Some(Standing::Unanswered(row)) => Some(row),
+                _ => None,
             })
             .collect();
         if !rows.is_empty() && ask_trust(&mut attempt, &rows).await.is_none() {
-            prompt_ended_unanswered(&callback, attempt.reservation.module(), &rows.join(", "));
+            prompt_ended_unanswered(&callback, attempt.reservation.module(), &row_names(&rows, ", "));
             return;
         }
         do_register(runtime, attempt, callback);
@@ -316,24 +310,32 @@ async fn scanned_rows(runtime: &NativeRuntime, code: &str) -> Vec<&'static str> 
         .collect()
 }
 
-/// Ask the user about `rows`, record the answers, and fold them into the attempt's grants.
-/// `None` when the prompt ended unanswered (closed, abandoned, or never shown): nothing was
-/// recorded, and the next load asks again.
-async fn ask_trust(attempt: &mut RegisterAttempt, rows: &[&'static str]) -> Option<Arc<[bool]>> {
+fn row_names(rows: &[Unanswered], separator: &str) -> String {
+    rows.iter()
+        .map(|row| row.row())
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// Ask the user about `rows`, record the answers and fold them into the attempt's grants. Returns
+/// the answers that hold (an allow the store turned down stays a refusal); `None` when the prompt
+/// ended unanswered (closed, abandoned, never shown): nothing recorded, the next load asks again.
+async fn ask_trust(attempt: &mut RegisterAttempt, rows: &[Unanswered]) -> Option<Vec<bool>> {
     // Until the caller has dispatched what comes next, the ack watchdog waits on the user.
     let _user = attempt.progress.as_ref().map(|progress| progress.wait());
     // Attempts of one load asking the same rows share a dialog. The dialog answers the prompt it
     // was opened for and no other; a prompt of another load is abandoned and re-opened.
     let entered = PENDING_TRUST.enter(
         attempt.reservation.module(),
-        &rows.join(","),
+        &row_names(rows, ","),
         attempt.load_id,
     );
     let mut waiting = entered.waiting;
     if let Some(answerer) = entered.answerer {
+        let names: Vec<&'static str> = rows.iter().map(|row| row.row()).collect();
         let dialog_rx = crate::ui::trust_dialog::show_trust_dialog(
             attempt.reservation.module(),
-            rows,
+            &names,
             &attempt.manifest_json,
         );
         let count = rows.len();
@@ -357,20 +359,17 @@ async fn ask_trust(attempt: &mut RegisterAttempt, rows: &[&'static str]) -> Opti
         crate::vprintln!(
             "[NATIVE] Trust prompt for '{}' -> {} ended unanswered",
             attempt.reservation.module(),
-            rows.join(", ")
+            row_names(rows, ", ")
         );
         return None;
     };
 
     // Recorded in one closure: a reinstall lands before every row of the answer or after all of them.
-    {
+    let held = {
         let hash = attempt.code_hash.clone();
         let plugin = attempt.reservation.module().to_string();
-        let decided: Vec<(&'static str, bool)> = rows
-            .iter()
-            .zip(answers.iter())
-            .flat_map(|(row, &granted)| row_modules(row).iter().map(move |m| (*m, granted)))
-            .collect();
+        let asked = rows.to_vec();
+        let clicked = answers.to_vec();
         let gate = waiting.gate();
         // Awaited rather than posted: the dedup key below may only go once this write is
         // committed, or a caller after it would find neither the key nor the row and prompt
@@ -381,37 +380,46 @@ async fn ask_trust(attempt: &mut RegisterAttempt, rows: &[&'static str]) -> Opti
                 // abandoned the prompt first or clears the rows after. On the waiter's side, a
                 // grant read before it would be written after it.
                 if !gate.is_open() {
-                    return;
+                    return None;
                 }
-                // A save that fails still lets the answer apply below, for this session only: the
-                // next load asks again. Logged ungated, as nothing else would tell.
-                if let Err(e) =
-                    crate::native_runtime::trust::save_trust_answers(conn, &hash, &plugin, &decided)
-                {
-                    crate::verr!("[NATIVE] Failed to save the trust answer of {plugin}: {e}");
-                }
+                // Unreadable, the store is not written: the answer applies for this session only and
+                // the next load asks again, as for a save that fails.
+                Some(
+                    save_answers(conn, &hash, &plugin, &asked, &clicked).unwrap_or_else(|e| {
+                        crate::verr!(
+                            "[NATIVE] Could not read the trust of {plugin} to save it: {e}"
+                        );
+                        clicked
+                    }),
+                )
             })
         })
         .await;
-        if let Err(e) = written {
-            // The key still goes below. A decision that never reached the disk must re-prompt,
-            // which is what losing the key produces; keeping it would dedup a later caller
-            // against a grant nothing recorded.
-            crate::verr!("[NATIVE] Trust write did not run: {e}");
+        match written {
+            Ok(held) => held,
+            Err(e) => {
+                // The key still goes below. A decision that never reached the disk must re-prompt,
+                // which is what losing the key produces; keeping it would dedup a later caller
+                // against a grant nothing recorded.
+                crate::verr!("[NATIVE] Trust write did not run: {e}");
+                Some(answers.to_vec())
+            }
         }
-    }
+    };
     PENDING_TRUST.finish(&waiting);
     // Abandoned between the answer and the write: nothing was recorded.
-    if !waiting.gate().is_open() {
-        return None;
-    }
-
-    for (row, &granted) in rows.iter().zip(answers.iter()) {
-        for module in row_modules(row) {
-            attempt.trust_grants.insert(module.to_string(), granted);
+    let held = held.filter(|_| waiting.gate().is_open())?;
+    for (row, (&clicked, &kept)) in rows.iter().zip(answers.iter().zip(&held)) {
+        if clicked && !kept {
+            crate::verr!(
+                "[NATIVE] Kept the stored refusal of '{}' -> {}: an allow from an older dialog",
+                attempt.reservation.module(),
+                row.row()
+            );
         }
     }
-    Some(answers)
+    attempt.trust_grants.record(rows, &held);
+    Some(held)
 }
 
 /// Why a registration is refused before any trust dialog: its data dir cannot be handed out, or
@@ -428,7 +436,7 @@ enum StateRefusal {
 struct RegisterAttempt {
     code: String,
     code_hash: String,
-    trust_grants: HashMap<String, bool>,
+    trust_grants: TrustGrants,
     manifest_json: String,
     data_dir: String,
     /// The plugin this attempt was admitted for, and which load of it. Re-read at the mint, since
@@ -448,11 +456,7 @@ fn do_register(
     mut attempt: RegisterAttempt,
     callback: IpcCallback,
 ) {
-    let trust_json: serde_json::Value = if attempt.trust_grants.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::json!(attempt.trust_grants)
-    };
+    let trust_json = attempt.trust_grants.to_json();
     // Carried per registration rather than in the child's environment: the sandbox can
     // withhold a register field from an untrusted plugin, and cannot withhold an env var
     // from anyone. The host decides who receives it; no predicate lives in two places.
@@ -535,35 +539,31 @@ fn do_register(
                     // Trim stack trace - only keep the module name (first line, no whitespace)
                     let module = raw.lines().next().unwrap_or(raw).trim().to_string();
 
-                    if attempt.trust_grants.get(&module) == Some(&false) {
-                        crate::vprintln!(
-                            "[NATIVE] Trust previously denied for '{}' -> module '{}'",
-                            attempt.reservation.module(),
-                            module
-                        );
-                        ipc_callback_err(
-                            &callback,
-                            403,
-                            &format!(
-                                "Plugin '{}' denied access to module '{}' (persisted)",
+                    let row = match attempt.trust_grants.judge(&module) {
+                        Sentinel::Refused => {
+                            crate::vprintln!(
+                                "[NATIVE] Trust previously denied for '{}' -> module '{}'",
                                 attempt.reservation.module(),
                                 module
-                            ),
-                        );
-                        return;
-                    }
-
-                    // The gate never throws for a module it was handed: a sentinel for an allowed
-                    // one is the plugin's own, and answering it would re-ask in a loop.
-                    if attempt.trust_grants.get(&module) == Some(&true) {
-                        ipc_callback_err(&callback, 500, &e);
-                        return;
-                    }
-                    // The sentinel only ever names a module the gate holds back; anything else is
-                    // no row of ours and is answered as the failure it is.
-                    let Some(row) = trust_row(&module) else {
-                        ipc_callback_err(&callback, 500, &e);
-                        return;
+                            );
+                            ipc_callback_err(
+                                &callback,
+                                403,
+                                &format!(
+                                    "Plugin '{}' denied access to module '{}' (persisted)",
+                                    attempt.reservation.module(),
+                                    module
+                                ),
+                            );
+                            return;
+                        }
+                        // Answering a sentinel for an allowed module would re-ask in a loop; one
+                        // for no row of ours is the failure it is.
+                        Sentinel::Granted | Sentinel::NotARow => {
+                            ipc_callback_err(&callback, 500, &e);
+                            return;
+                        }
+                        Sentinel::Ask(row) => row,
                     };
 
                     crate::vprintln!(
