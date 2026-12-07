@@ -158,6 +158,19 @@ fn the_same_headers_make_the_same_request_and_none_forges_the_host_or_the_framin
     }
 }
 
+/// A `plugin.fetch` body is held by every request a plugin parks: past the cap it is refused before
+/// it is copied.
+#[test]
+fn a_plugin_fetch_body_past_the_cap_is_refused() {
+    let at_cap = "A".repeat(MAX_BODY_BYTES);
+    assert!(object(json!({ "method": "POST", "body": at_cap })).is_ok());
+    let past = "A".repeat(MAX_BODY_BYTES + 1);
+    assert_eq!(
+        object(json!({ "method": "POST", "body": past })).map(|r| r.method()),
+        Err(Refusal::Shape(ShapeError::Body("exceeds the limit")))
+    );
+}
+
 /// A `net.fetch` body arrives in base64: over the cap or not base64, it is refused before it is
 /// admitted, as is a header pair missing its value.
 #[test]

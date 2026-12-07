@@ -130,7 +130,8 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Max request body a native plugin may send, checked on its base64 length before any decode.
+/// Max request body a plugin may send: a `plugin.fetch` string by its length before the copy, a
+/// native plugin's base64 by its length before any decode.
 pub(crate) const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 
 /// A request a plugin may send: its URL judged, its shape whole.
@@ -160,7 +161,12 @@ impl OutboundRequest {
             }
             let body = match opts.get("body") {
                 None | Some(Value::Null) => FetchBody::Absent,
-                Some(Value::String(text)) => FetchBody::Present(text.as_bytes().to_vec()),
+                Some(Value::String(text)) => {
+                    if text.len() > MAX_BODY_BYTES {
+                        return Err(ShapeError::Body("exceeds the limit"));
+                    }
+                    FetchBody::Present(text.as_bytes().to_vec())
+                }
                 Some(_) => return Err(ShapeError::Options("body is not a string")),
             };
             Ok((opts.get("method"), body))
