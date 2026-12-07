@@ -182,7 +182,7 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             native::handle_native_call(&msg, callback);
         }
         "plugin.fetch_package" => {
-            source::handle_plugin_fetch_package(&msg, callback);
+            source::handle_plugin_fetch_package(&msg, query_id, callback);
         }
         "plugin.install" => {
             install::handle_plugin_install(&msg, callback);

@@ -26,20 +26,36 @@ static INSTALLED_SOURCE_FETCHES: LazyLock<Pool> =
 /// How many installed plugins fetch their source at once.
 pub(super) const INSTALLED_FETCHES_AT_ONCE: usize = 4;
 
-pub(super) fn handle_plugin_fetch_package(msg: &IpcMessage, callback: IpcCallback) {
+pub(super) fn handle_plugin_fetch_package(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
     let url = msg.arg(0).to_string();
     if let Err(e) = judged(&url) {
         ipc_callback_err(&callback, 500, &e);
         return;
     }
+    let Some(cancel) = park_query(query_id, callback) else {
+        return;
+    };
     crate::state::rt_handle().spawn(async move {
-        let client = &*crate::state::HTTP_CLIENT_SOURCE;
-        match within_fetch_timeout(fetch_plugin_package(client, &url)).await {
-            Ok(Some(manifest)) => ipc_callback_ok(&callback, &manifest),
-            Ok(None) => ipc_callback_err(&callback, 500, "plugin manifest not found"),
-            Err(e) => ipc_callback_err(&callback, 500, &e),
+        tokio::select! {
+            biased;
+            // A read: the page that left loses nothing, and the permit goes back at once.
+            _ = cancel.cancelled() => {}
+            _ = fetch_package_and_answer(&url, query_id) => {}
         }
     });
+}
+
+async fn fetch_package_and_answer(url: &str, query_id: i64) {
+    let client = &*crate::state::HTTP_CLIENT_SOURCE;
+    let result = pooled(&FREE_SOURCE_FETCHES, fetch_plugin_package(client, url)).await;
+    let Some(cb) = take_ipc_callback(query_id) else {
+        return;
+    };
+    match result {
+        Ok(Some(manifest)) => ipc_callback_ok(&cb, &manifest),
+        Ok(None) => ipc_callback_err(&cb, 500, "plugin manifest not found"),
+        Err(e) => ipc_callback_err(&cb, 500, &e),
+    }
 }
 
 /// Check for code changes without modifying the DB. Returns `{ hash: "..." }` or error.

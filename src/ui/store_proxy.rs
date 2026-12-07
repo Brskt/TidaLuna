@@ -11,6 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use cef::*;
+use tokio_util::sync::CancellationToken;
 
 use crate::state::Pool;
 use crate::ui::hosts::{HostVerdict, PermittedUrl};
@@ -61,6 +62,8 @@ struct ProxyState {
     /// Set when CEF calls `cancel`; the deferred `cont()` checks it (on the IO thread) and
     /// never resumes a request CEF already aborted.
     cancelled: bool,
+    /// Fired by `cancel`: a fetch the page gave up on stops and gives back its pool permit.
+    abandoned: CancellationToken,
 }
 
 /// Fetch `url` via reqwest (following redirects, size/time capped) and return the body ONLY
@@ -150,8 +153,14 @@ wrap_resource_handler! {
             };
             let callback = callback.clone(); // refcounted: stays alive across the await + hand-off
             let state = self.state.clone();
+            let abandoned = state.lock().unwrap_or_else(|e| e.into_inner()).abandoned.clone();
             crate::state::rt_handle().spawn(async move {
-                let body = fetch_store(&url).await;
+                let body = tokio::select! {
+                    biased;
+                    // CEF already aborted the request: nothing to serve, nobody to resume.
+                    _ = abandoned.cancelled() => return,
+                    body = fetch_store(&url) => body,
+                };
                 match &body {
                     Some(b) => crate::vprintln!(
                         "[STORE]  served {} ({} bytes)",
@@ -248,6 +257,7 @@ wrap_resource_handler! {
             // Mark cancelled for the deferred `cont()` task (also on the IO thread) to skip a
             // request CEF has already aborted.
             st.cancelled = true;
+            st.abandoned.cancel();
             st.body = Vec::new();
             st.offset = 0;
         }
