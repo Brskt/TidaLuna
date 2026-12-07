@@ -212,6 +212,9 @@ async fn fetch_and_answer(
             crate::verr!("[PLUGIN:FETCH] '{plugin_id}' reply {e}");
             ipc_callback_err(&cb, 502, &format!("{channel} {e}"))
         }
+        Err(e @ PluginFetchError::TimedOut) => {
+            ipc_callback_err(&cb, 504, &format!("{channel} {e}"))
+        }
         Err(e) => ipc_callback_err(&cb, 500, &format!("{channel} {e}")),
     }
 }

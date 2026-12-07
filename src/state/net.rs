@@ -337,9 +337,9 @@ impl std::fmt::Display for AudioFetchError {
 
 impl std::error::Error for AudioFetchError {}
 
-/// The client for plugin sources, in the plugin class. Its `read_timeout` ends a source that stops
-/// sending, a bound [`PluginClient`] cannot take since it also carries `plugin.fetch`. Its own jar
-/// keeps a source's redirect cookies apart from those of `plugin.fetch`.
+/// The client for plugin sources, in the plugin class. A source may send a version for longer
+/// than a [`PluginClient`] request may last; its `read_timeout` ends one that stops sending. Its
+/// own jar keeps a source's redirect cookies apart from those of `plugin.fetch`.
 fn build_source_client() -> reqwest::Client {
     host_checked_builder(plugin_class, PLUGIN_REDIRECT_REFUSED, HopCap::Error)
         .cookie_store(true)
@@ -477,15 +477,24 @@ pub(crate) fn media_class(url: &url::Url) -> bool {
     https_on(url, is_media_host)
 }
 
+/// A plugin request's whole life, redirects and body included: a source that never finishes
+/// would hold its task and socket for good.
+const PLUGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The client every plugin request goes through: the plugin class at every hop, one shared jar.
 /// It takes only a [`PermittedUrl`]: a plugin's first URL is judged before anything is sent.
 pub(crate) struct PluginClient(reqwest::Client);
 
 impl PluginClient {
     fn build() -> Self {
+        Self::with_timeout(PLUGIN_REQUEST_TIMEOUT)
+    }
+
+    fn with_timeout(timeout: Duration) -> Self {
         Self(
             host_checked_builder(plugin_class, PLUGIN_REDIRECT_REFUSED, HopCap::Error)
                 .cookie_store(true)
+                .timeout(timeout)
                 .build()
                 .expect("failed to build plugin HTTP client"),
         )

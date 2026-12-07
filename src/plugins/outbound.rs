@@ -301,6 +301,8 @@ pub(crate) enum PluginFetchError {
     Refused(EgressRefusal),
     /// The response passed its cap.
     TooLarge(OverCap),
+    /// The request outlived its time, the body's read included.
+    TimedOut,
     Transport(String),
     Body(String),
 }
@@ -315,12 +317,16 @@ impl PluginFetchError {
             }
             source = cause.source();
         }
+        if e.is_timeout() {
+            return Self::TimedOut;
+        }
         Self::Transport(crate::util::network_error_text(e))
     }
 
     pub(crate) fn of_read(fault: ReadFault) -> Self {
         match fault {
             ReadFault::Over(cap) => Self::TooLarge(cap),
+            ReadFault::Transport(e) if e.is_timeout() => Self::TimedOut,
             ReadFault::Transport(e) => Self::Body(crate::util::network_error_text(e)),
         }
     }
@@ -331,6 +337,7 @@ impl std::fmt::Display for PluginFetchError {
         match self {
             Self::Refused(refusal) => write!(f, "refused: {refusal}"),
             Self::TooLarge(cap) => write!(f, "refused: the response {cap}"),
+            Self::TimedOut => f.write_str("failed: the source did not finish in time"),
             Self::Transport(text) => write!(f, "failed: {text}"),
             Self::Body(text) => write!(f, "body read failed: {text}"),
         }

@@ -131,6 +131,26 @@ async fn a_redirect_chain_past_the_cap_fails_as_too_many_redirects() {
     assert_eq!(seen.lock().unwrap().len(), MAX_REDIRECT_HOPS + 1);
 }
 
+// A plugin's server that sends its head and then nothing would hold the request, its task and its
+// socket for good: the request's whole life is bounded, the body's read included.
+#[tokio::test]
+async fn a_plugin_server_that_never_finishes_ends_at_the_timeout() {
+    let url = media_server(Some(SENT)).await;
+    let resp = PluginClient::build()
+        .get(permitted(&url))
+        .await
+        .expect("the fixture answers");
+    // Connected in real time: what remains is the silence, and it elapses in virtual time.
+    tokio::time::pause();
+    let outcome = tokio::time::timeout(PLUGIN_REQUEST_TIMEOUT * 2, resp.body(usize::MAX))
+        .await
+        .expect("the request's own bound ends it first");
+    let Err(crate::state::ReadFault::Transport(e)) = outcome else {
+        panic!("a body that never ends must fail");
+    };
+    assert!(e.is_timeout(), "{e}");
+}
+
 // Plugins keep their cookies across requests, as `plugin.fetch` does.
 #[tokio::test]
 async fn the_plugin_client_keeps_cookies_across_requests() {
