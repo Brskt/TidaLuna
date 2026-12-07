@@ -452,3 +452,19 @@ fn a_logged_line_cannot_carry_a_second_one() {
     }
     assert!(line.contains("\ttab é 日本\n"), "{line:?}");
 }
+
+/// A plugin chooses the channel name `[IPC] Refused {channel}` quotes, up to V8's string limit.
+#[test]
+fn a_plugin_chosen_string_cannot_make_a_line_longer_than_the_bound() {
+    let huge = "日\né".repeat(LINE_MAX);
+    let line = compose_line(
+        OffsetDateTime::UNIX_EPOCH,
+        format_args!("[IPC] Refused {huge}: no plugin"),
+    );
+
+    let marker = format!(" ...(cut at {LINE_MAX} bytes)\n");
+    assert!(line.ends_with(&marker), "{} bytes", line.len());
+    let args = line.len() - "[00:00:00:000] ".len() - marker.len();
+    // An escape or a continuation may overshoot the bound by one `\u{XXXXXX}` at most.
+    assert!(args <= LINE_MAX + 10, "{args} bytes");
+}

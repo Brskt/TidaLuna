@@ -292,17 +292,35 @@ fn compose_line(now: OffsetDateTime, args: std::fmt::Arguments<'_>) -> String {
         now.second(),
         now.millisecond(),
     );
-    // The sink never fails: an `Err` can only come from a broken `Display`, which `format!` also
-    // treats as a bug.
-    std::fmt::Write::write_fmt(&mut LineSink(&mut line), args)
-        .expect("a Display implementation returned an error");
+    let mut sink = LineSink {
+        start: line.len(),
+        out: &mut line,
+        full: false,
+    };
+    let written = std::fmt::Write::write_fmt(&mut sink, args);
+    if sink.full {
+        line.push_str(&format!(" ...(cut at {LINE_MAX} bytes)"));
+    } else {
+        // Short of the bound the sink never fails: an `Err` comes from a broken `Display`, which
+        // `format!` also treats as a bug.
+        written.expect("a Display implementation returned an error");
+    }
     line.push('\n');
     line
 }
 
+/// The most one line's arguments may write, as journald's `LineMax`. A plugin picks many of the
+/// strings logged, and a channel name can be hundreds of megabytes long.
+const LINE_MAX: usize = 48 << 10;
+
 /// Where the arguments of a line are written. A physical line of the log starts with a timestamp
 /// only when `compose_line` made it: a plugin's method, URL or channel name cannot forge one.
-struct LineSink<'a>(&'a mut String);
+struct LineSink<'a> {
+    out: &'a mut String,
+    /// Where the arguments begin, after the timestamp.
+    start: usize,
+    full: bool,
+}
 
 /// Marks the continuation of a value that spans several lines, such as a JS stack.
 const CONTINUATION: &str = "  | ";
@@ -310,15 +328,21 @@ const CONTINUATION: &str = "  | ";
 impl std::fmt::Write for LineSink<'_> {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
         for c in text.chars() {
+            // Failing stops the formatter as well: a `{:?}` of a huge value would otherwise go on
+            // escaping it piece by piece into a line that keeps none of it.
+            if self.out.len() - self.start >= LINE_MAX {
+                self.full = true;
+                return Err(std::fmt::Error);
+            }
             match c {
                 '\n' => {
-                    self.0.push('\n');
-                    self.0.push_str(CONTINUATION);
+                    self.out.push('\n');
+                    self.out.push_str(CONTINUATION);
                 }
-                '\t' => self.0.push('\t'),
-                c if c.is_control() => self.0.extend(c.escape_default()),
-                c if is_invisible_or_bidi(c) => self.0.extend(c.escape_unicode()),
-                c => self.0.push(c),
+                '\t' => self.out.push('\t'),
+                c if c.is_control() => self.out.extend(c.escape_default()),
+                c if is_invisible_or_bidi(c) => self.out.extend(c.escape_unicode()),
+                c => self.out.push(c),
             }
         }
         Ok(())
