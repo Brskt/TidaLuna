@@ -491,17 +491,44 @@ impl PluginClient {
         )
     }
 
-    /// An admitted plugin request, every field as the plugin sent it.
-    pub(crate) fn send(&self, request: OutboundRequest) -> reqwest::RequestBuilder {
-        request.build(&self.0)
+    /// An admitted plugin request, every field as the plugin sent it, plus the session's token
+    /// when `bearer` holds one.
+    pub(crate) async fn send(
+        &self,
+        request: OutboundRequest,
+        bearer: Option<&str>,
+    ) -> Result<PluginResponse, reqwest::Error> {
+        let mut builder = request.build(&self.0);
+        if let Some(token) = bearer {
+            builder = builder.header("Authorization", format!("Bearer {token}"));
+        }
+        builder.send().await.map(PluginResponse)
     }
 
-    pub(crate) fn request(
-        &self,
-        method: reqwest::Method,
-        url: PermittedUrl,
-    ) -> reqwest::RequestBuilder {
-        self.0.request(method, url.into_url())
+    pub(crate) async fn get(&self, url: PermittedUrl) -> Result<PluginResponse, reqwest::Error> {
+        self.0.get(url.into_url()).send().await.map(PluginResponse)
+    }
+
+    pub(crate) async fn head(&self, url: PermittedUrl) -> Result<PluginResponse, reqwest::Error> {
+        self.0.head(url.into_url()).send().await.map(PluginResponse)
+    }
+}
+
+/// A plugin response, its body reached through [`PluginResponse::body`] alone, under a cap: the
+/// consuming reads of `reqwest::Response` cannot be called through `Deref`.
+pub(crate) struct PluginResponse(reqwest::Response);
+
+impl std::ops::Deref for PluginResponse {
+    type Target = reqwest::Response;
+
+    fn deref(&self) -> &reqwest::Response {
+        &self.0
+    }
+}
+
+impl PluginResponse {
+    pub(crate) async fn body(self, max: usize) -> Result<Vec<u8>, super::ReadFault> {
+        super::read_capped(self.0, max).await
     }
 }
 

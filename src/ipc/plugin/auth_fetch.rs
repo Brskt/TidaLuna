@@ -1,6 +1,9 @@
-use super::{ipc_callback_err, ipc_callback_ok, take_ipc_callback};
+use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
 use crate::app_state::{IpcCallback, IpcMessage, PluginCredential, with_state};
 use crate::plugins::outbound::{OutboundRequest, PluginFetchError};
+use crate::state::{NotAdmitted, Pool};
+use std::sync::LazyLock;
+use tokio_util::sync::CancellationToken;
 
 pub(super) fn handle_plugin_fetch(
     msg: &IpcMessage,
@@ -37,6 +40,7 @@ pub(super) fn handle_plugin_fetch(
     // a plugin unloading after a logout is still legitimately itself, which is why the
     // capability outlives the unload at all; what it must not still buy is a live token.
     dispatch_authenticated_fetch(
+        "plugin.fetch",
         plugin_id,
         url,
         &opts_json,
@@ -71,6 +75,7 @@ pub(super) fn handle_tidal_fetch(msg: &IpcMessage, query_id: i64, callback: IpcC
     };
 
     dispatch_authenticated_fetch(
+        "tidal.fetch",
         "@luna/lib".to_string(),
         url,
         &opts_json,
@@ -90,6 +95,7 @@ enum TokenSource<'a> {
 }
 
 fn dispatch_authenticated_fetch(
+    channel: &'static str,
     plugin_id: String,
     url: String,
     opts_json: &str,
@@ -108,10 +114,14 @@ fn dispatch_authenticated_fetch(
             ipc_callback_err(
                 &callback,
                 refusal.status() as i32,
-                &format!("plugin.fetch refused: {refusal}"),
+                &format!("{channel} refused: {refusal}"),
             );
             return;
         }
+    };
+    let pool: &'static Pool = match source {
+        TokenSource::Session(_) => &TIDAL_FETCHES,
+        TokenSource::Capability(_) => &PLUGIN_FETCHES,
     };
     let credential = match source {
         TokenSource::Session(token) => PluginCredential::Credential(token),
@@ -146,21 +156,62 @@ fn dispatch_authenticated_fetch(
             return;
         }
     };
-    with_state(|state| {
-        state.pending_ipc_callbacks.insert(query_id, callback);
-    });
+    let Some(cancel) = park_query(query_id, callback) else {
+        return;
+    };
     crate::state::rt_handle().spawn(async move {
-        let result = crate::plugins::fetch::plugin_fetch(&plugin_id, request, &token).await;
-        let Some(cb) = take_ipc_callback(query_id) else {
-            return;
-        };
-        match result {
-            // Defence-in-depth: scrub any leaked real token before plugin JS sees it.
-            Ok(json) => ipc_callback_ok(&cb, &super::scrub::scrub_real_tokens(json)),
-            Err(e @ PluginFetchError::Refused(_)) => {
-                ipc_callback_err(&cb, 403, &format!("plugin.fetch {e}"))
-            }
-            Err(e) => ipc_callback_err(&cb, 500, &format!("plugin.fetch {e}")),
-        }
+        fetch_and_answer(
+            channel, pool, &plugin_id, request, &token, query_id, &cancel,
+        )
+        .await;
     });
+}
+
+/// How many `plugin.fetch` requests, `proxy.head` included, run at once. The queue clears the
+/// largest burst a store plugin sends, 100 in one `Promise.all`.
+pub(super) static PLUGIN_FETCHES: LazyLock<Pool> = LazyLock::new(|| Pool::with_queue_cap(8, 128));
+
+/// How many `tidal.fetch` requests run at once, apart from `plugin.fetch`'s permits. Plugins reach
+/// it too, with no identity to tell them from the page: this lane is shared, not split. Its queue
+/// holds a whole 30 s TIDAL stall at the pace of the page's `RateGate`, 12 starts a second.
+static TIDAL_FETCHES: LazyLock<Pool> = LazyLock::new(|| Pool::with_queue_cap(16, 512));
+
+async fn fetch_and_answer(
+    channel: &'static str,
+    pool: &'static Pool,
+    plugin_id: &str,
+    request: OutboundRequest,
+    token: &str,
+    query_id: i64,
+    cancel: &CancellationToken,
+) {
+    // Held until the answer is handed over: the reply's copies count against the pool too.
+    let _permit = match pool.admit_unless(cancel).await {
+        Ok(permit) => permit,
+        // The page left while this waited: nothing was sent, and its callback is already gone.
+        Err(NotAdmitted::Cancelled) => return,
+        Err(NotAdmitted::Full(full)) => {
+            if let Some(cb) = take_ipc_callback(query_id) {
+                ipc_callback_err(&cb, 503, &format!("{channel} refused: {full}"));
+            }
+            return;
+        }
+    };
+    let result = crate::plugins::fetch::plugin_fetch(plugin_id, request, token).await;
+    let Some(cb) = take_ipc_callback(query_id) else {
+        return;
+    };
+    match result {
+        // Defence-in-depth: scrub any leaked real token before plugin JS sees it.
+        Ok(json) => ipc_callback_ok(&cb, &super::scrub::scrub_real_tokens(json)),
+        Err(e @ PluginFetchError::Refused(_)) => {
+            ipc_callback_err(&cb, 403, &format!("{channel} {e}"))
+        }
+        Err(e @ PluginFetchError::TooLarge(_)) => {
+            // Never gated: a legitimate plugin cut by the cap leaves a trace.
+            crate::verr!("[PLUGIN:FETCH] '{plugin_id}' reply {e}");
+            ipc_callback_err(&cb, 502, &format!("{channel} {e}"))
+        }
+        Err(e) => ipc_callback_err(&cb, 500, &format!("{channel} {e}")),
+    }
 }

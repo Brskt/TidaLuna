@@ -27,3 +27,23 @@ fn the_real_token_goes_only_to_tidal_https_urls() {
         assert_eq!(is_tidal_api(url), expected, "{url:?}");
     }
 }
+
+/// The reply's cap judges a body by this count before any copy: one short of what serde_json
+/// writes lets a body dense in control characters, or not UTF-8, grow past the cap in memory.
+#[test]
+fn the_escaped_length_is_what_serde_json_writes() {
+    for body in [
+        b"\"\\\x08\t\n\x0c\r".as_slice(),
+        b"\x00\x01\x1f\x7f",
+        "é😀".as_bytes(),
+        b"\xff\xfe cut \xc3",
+    ] {
+        let written = serde_json::to_string(&String::from_utf8_lossy(body)).unwrap();
+        assert_eq!(
+            escaped_len(body),
+            written.len() as u64 - 2,
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}

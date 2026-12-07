@@ -9,6 +9,13 @@ use crate::ui::nav::LoginProof;
 
 pub(crate) type IpcCallback = Arc<Mutex<dyn cef::wrapper::message_router::BrowserSideCallback>>;
 
+/// A query whose work runs off the UI thread: its answer, and the token the page's cancel
+/// fires. A read stops at once; a request that may write stops only while it waits for a permit.
+pub(crate) struct PendingQuery {
+    pub(crate) callback: IpcCallback,
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
+}
+
 #[derive(Deserialize, Debug)]
 pub(crate) struct IpcMessage {
     pub(crate) channel: String,
@@ -99,7 +106,7 @@ pub(crate) struct AppState {
     /// JS counters feed this map (`fetch.__seq` per plugin load, `@luna/lib`'s bundle-wide
     /// one, the early-runtime's page-global one) and all start at 1; a client-chosen key
     /// collides across plugins, across reloads of one plugin, and across channels.
-    pub(crate) pending_ipc_callbacks: HashMap<i64, IpcCallback>,
+    pub(crate) pending_ipc_callbacks: HashMap<i64, PendingQuery>,
     pub(crate) pending_window_save: Option<crate::settings::WindowState>,
     pub(crate) window_save_scheduled: bool,
     pub(crate) close_to_tray: bool,

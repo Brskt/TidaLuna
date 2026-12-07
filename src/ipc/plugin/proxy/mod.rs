@@ -1,5 +1,6 @@
-use super::{ipc_callback_err, ipc_callback_ok, take_ipc_callback};
-use crate::app_state::{IpcCallback, IpcMessage, with_state};
+use super::auth_fetch::PLUGIN_FETCHES;
+use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
+use crate::app_state::{IpcCallback, IpcMessage};
 use crate::ui::hosts::PermittedUrl;
 
 /// Restrict proxy channels to Tidal domains only.
@@ -54,19 +55,30 @@ pub(super) fn handle_proxy_head_dispatch(msg: &IpcMessage, query_id: i64, callba
         }
     };
 
-    with_state(|state| {
-        state.pending_ipc_callbacks.insert(query_id, callback);
-    });
+    let Some(cancel) = park_query(query_id, callback) else {
+        return;
+    };
     crate::state::rt_handle().spawn(async move {
-        handle_proxy_head(query_id, permitted).await;
+        tokio::select! {
+            biased;
+            // A read: the page that left loses nothing, and the permit goes back at once.
+            _ = cancel.cancelled() => {}
+            _ = handle_proxy_head(query_id, permitted) => {}
+        }
     });
 }
 
 async fn handle_proxy_head(query_id: i64, url: PermittedUrl) {
-    let result = crate::state::PLUGIN_CLIENT
-        .request(reqwest::Method::HEAD, url)
-        .send()
-        .await;
+    let _permit = match PLUGIN_FETCHES.admit().await {
+        Ok(permit) => permit,
+        Err(full) => {
+            if let Some(callback) = take_ipc_callback(query_id) {
+                ipc_callback_err(&callback, 503, &format!("proxy.head refused: {full}"));
+            }
+            return;
+        }
+    };
+    let result = crate::state::PLUGIN_CLIENT.head(url).await;
 
     let Some(callback) = take_ipc_callback(query_id) else {
         return;

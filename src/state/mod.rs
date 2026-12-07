@@ -1,6 +1,9 @@
+mod egress;
 mod net;
 mod paths;
 mod track;
+
+pub(crate) use egress::{NotAdmitted, Pool, ReadFault, read_capped};
 
 use paths::APP_DIR;
 use std::sync::{LazyLock, Mutex, TryLockError};

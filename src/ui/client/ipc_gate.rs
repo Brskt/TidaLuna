@@ -179,13 +179,9 @@ impl BrowserSideHandler for IpcQueryHandler {
     /// navigation or a renderer crash, no reference to its callback may be kept and none of
     /// its methods may run.
     ///
-    /// Honoured here only for the five channels that register in `pending_ipc_callbacks`, the
-    /// ones holding a callback across an unbounded `reqwest` call. Every other async handler
-    /// moves its callback into the spawned future or parks it in `plugin_load_waiters`, and
-    /// `connect.*` cannot be reached at all without giving `handle_connect_invoke` the
-    /// `query_id`; those rely on the wrapper's `detach()` plus a `Weak` making a late
-    /// `success`/`failure` a silent no-op. What none of it stops is work nobody awaits still
-    /// running, a download permit among it.
+    /// Honoured for the channels in `pending_ipc_callbacks`: a cancel stops a read outright, and a
+    /// write only while it waits for a permit. Other async handlers rely on the wrapper's `detach()`
+    /// plus a `Weak` (a late answer is a no-op), and their work runs on, a download permit among it.
     fn on_query_canceled(&self, _browser: Option<Browser>, _frame: Option<Frame>, query_id: i64) {
         crate::ipc::plugin::drop_ipc_callback(query_id);
     }

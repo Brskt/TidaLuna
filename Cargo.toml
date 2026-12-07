@@ -265,3 +265,5 @@ winres = "0.1.12"
 [dev-dependencies]
 # Paused virtual time for the codec supervisor's day-long scenarios.
 tokio = { version = "1.54.1", features = ["test-util"] }
+# A gzip reply for the egress cap tests, on every OS; the binary needs it on Linux only.
+flate2 = { workspace = true }

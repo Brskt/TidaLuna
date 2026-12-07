@@ -237,7 +237,7 @@ async fn run_fetch(req: Value, stdin_tx: &mpsc::UnboundedSender<String>) {
         .build(&client)
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
 
-    let mut resp = match builder.send().await {
+    let resp = match builder.send().await {
         Ok(r) => r,
         Err(e) => {
             // The error's text loses the request URL, which would bypass the redaction below.
@@ -271,27 +271,21 @@ async fn run_fetch(req: Value, stdin_tx: &mpsc::UnboundedSender<String>) {
         }
     }
 
-    // Stream the body with a hard cap (fail-closed on oversize).
-    let mut body: Vec<u8> = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-                    let _ = stdin_tx.send(build_error_result(
-                        &parsed.req_id,
-                        "response body exceeds limit",
-                    ));
-                    return;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stdin_tx.send(build_error_result(&parsed.req_id, &e.to_string()));
-                return;
-            }
+    // A hard cap, fail-closed on oversize.
+    let mut body = match crate::state::read_capped(resp, MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(crate::state::ReadFault::Over(_)) => {
+            let _ = stdin_tx.send(build_error_result(
+                &parsed.req_id,
+                "response body exceeds limit",
+            ));
+            return;
         }
-    }
+        Err(crate::state::ReadFault::Transport(e)) => {
+            let _ = stdin_tx.send(build_error_result(&parsed.req_id, &e.to_string()));
+            return;
+        }
+    };
 
     // Defence-in-depth: scrub a leaked real token from a text body before the
     // plugin sees it. A binary body (cover art) can't hold a UTF-8 token.

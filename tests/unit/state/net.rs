@@ -102,12 +102,14 @@ fn load_budget() -> ByteBudget {
 async fn a_plugin_request_never_follows_a_redirect_to_a_sign_in_host() {
     let (base, seen) =
         scripted_server(|_| redirect_to("302 Found", "https://auth.tidal.com/v1/x")).await;
-    let err = PluginClient::build()
-        .request(reqwest::Method::POST, permitted(&format!("{base}/start")))
-        .body("refresh_token=secret")
-        .send()
-        .await
-        .expect_err("the hop is refused");
+    let request = OutboundRequest::from_object(
+        &format!("{base}/start"),
+        r#"{"method":"POST","body":"refresh_token=secret"}"#,
+    )
+    .unwrap();
+    let Err(err) = PluginClient::build().send(request, None).await else {
+        panic!("the hop is refused");
+    };
     assert!(in_chain::<crate::util::Refused>(&err), "{err:?}");
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
@@ -118,11 +120,12 @@ async fn a_plugin_request_never_follows_a_redirect_to_a_sign_in_host() {
 async fn a_redirect_chain_past_the_cap_fails_as_too_many_redirects() {
     let (base, seen) =
         scripted_server(|n| redirect_to("302 Found", &format!("/hop{}", n + 1))).await;
-    let err = PluginClient::build()
-        .request(reqwest::Method::GET, permitted(&format!("{base}/hop0")))
-        .send()
+    let Err(err) = PluginClient::build()
+        .get(permitted(&format!("{base}/hop0")))
         .await
-        .expect_err("an endless chain must fail");
+    else {
+        panic!("an endless chain must fail");
+    };
     assert!(in_chain::<TooManyRedirects>(&err), "{err:?}");
     assert!(!in_chain::<crate::util::Refused>(&err), "{err:?}");
     assert_eq!(seen.lock().unwrap().len(), MAX_REDIRECT_HOPS + 1);
@@ -138,11 +141,7 @@ async fn the_plugin_client_keeps_cookies_across_requests() {
     let (base, seen) = scripted_server(answer).await;
     let plugin = PluginClient::build();
     for _ in 0..2 {
-        plugin
-            .request(reqwest::Method::GET, permitted(&format!("{base}/a")))
-            .send()
-            .await
-            .unwrap();
+        assert!(plugin.get(permitted(&format!("{base}/a"))).await.is_ok());
     }
     assert!(seen.lock().unwrap()[1].contains("cookie: session=kept"));
 }

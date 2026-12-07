@@ -25,8 +25,9 @@ pub(crate) use native::native_data_dirs;
 // Token-scrub for plugin-facing response bodies; reused by the native egress path.
 pub(crate) use scrub::scrub_real_tokens;
 
-use crate::app_state::{IpcCallback, IpcMessage, with_state};
+use crate::app_state::{IpcCallback, IpcMessage, PendingQuery, with_state};
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio_util::sync::CancellationToken;
 
 /// Scrub the PKCE codeVerifier from nativeInterface after successful auth.
 /// Called after each token commit: the page's login (token_filter/response.rs) and the proactive
@@ -49,14 +50,34 @@ pub(crate) fn scrub_pkce_verifier() {
     crate::vprintln!("[AUTH]   PKCE codeVerifier scrub requested");
 }
 
-fn take_ipc_callback(query_id: i64) -> Option<IpcCallback> {
-    with_state(|state| state.pending_ipc_callbacks.remove(&query_id)).flatten()
+/// Keeps `callback` until the work answers it, and hands that work the token a cancel fires.
+/// `None` only before the app state exists, as with every other handler.
+fn park_query(query_id: i64, callback: IpcCallback) -> Option<CancellationToken> {
+    let cancel = CancellationToken::new();
+    let pending = PendingQuery {
+        callback,
+        cancel: cancel.clone(),
+    };
+    with_state(|state| {
+        state.pending_ipc_callbacks.insert(query_id, pending);
+    })?;
+    Some(cancel)
 }
 
-/// Called from `IpcQueryHandler::on_query_canceled`. The in-flight task then finds `None`
-/// and returns instead of touching a callback the router has retired.
+fn take_ipc_callback(query_id: i64) -> Option<IpcCallback> {
+    with_state(|state| state.pending_ipc_callbacks.remove(&query_id))
+        .flatten()
+        .map(|pending| pending.callback)
+}
+
+/// Called from `IpcQueryHandler::on_query_canceled`. A read stops at its next await, its permit
+/// given back; a `plugin.fetch` or `tidal.fetch` already admitted runs on and answers nothing.
 pub(crate) fn drop_ipc_callback(query_id: i64) {
-    with_state(|state| state.pending_ipc_callbacks.remove(&query_id));
+    let pending = with_state(|state| state.pending_ipc_callbacks.remove(&query_id)).flatten();
+    // Outside the state lock: the cancel wakes the task.
+    if let Some(pending) = pending {
+        pending.cancel.cancel();
+    }
 }
 
 pub(crate) fn ipc_callback_ok(cb: &IpcCallback, result: &str) {

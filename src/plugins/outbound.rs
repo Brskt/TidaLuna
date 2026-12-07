@@ -8,7 +8,9 @@ use base64::Engine;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 
+use crate::state::ReadFault;
 use crate::ui::hosts::{EgressRefusal, PermittedUrl};
+use crate::util::byte_cap::OverCap;
 
 /// The verbs a plugin may send, matched without regard to ASCII case and without trimming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +299,8 @@ fn admit<'v>(
 pub(crate) enum PluginFetchError {
     /// A redirect reached a host no plugin request may reach.
     Refused(EgressRefusal),
+    /// The response passed its cap.
+    TooLarge(OverCap),
     Transport(String),
     Body(String),
 }
@@ -313,12 +317,20 @@ impl PluginFetchError {
         }
         Self::Transport(crate::util::network_error_text(e))
     }
+
+    pub(crate) fn of_read(fault: ReadFault) -> Self {
+        match fault {
+            ReadFault::Over(cap) => Self::TooLarge(cap),
+            ReadFault::Transport(e) => Self::Body(crate::util::network_error_text(e)),
+        }
+    }
 }
 
 impl std::fmt::Display for PluginFetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(refusal) => write!(f, "refused: {refusal}"),
+            Self::TooLarge(cap) => write!(f, "refused: the response {cap}"),
             Self::Transport(text) => write!(f, "failed: {text}"),
             Self::Body(text) => write!(f, "body read failed: {text}"),
         }

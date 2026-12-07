@@ -8,6 +8,7 @@ use super::jsrt::PassGuard;
 use super::source::{Manifest, PluginData};
 use crate::app_state::{IpcCallback, IpcMessage, with_state};
 use crate::plugins::store::{StoredPlugin, UpdateOutcome};
+use futures_util::StreamExt as _;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -97,9 +98,9 @@ pub(super) fn handle_plugin_update(msg: &IpcMessage, callback: IpcCallback) {
     });
 }
 
-/// Answers at once: the check runs on its own, each plugin in its own task, and what changes
-/// reaches the page as `jsrt.plugin_updated`. Without a session nothing runs and the launch keeps
-/// its check for the page that follows the login.
+/// Answers at once: the check runs on its own, as many plugins at once as their fetch lane has
+/// permits, and what changes reaches the page as `jsrt.plugin_updated`. Without a session nothing
+/// runs and the launch keeps its check for the page that follows the login.
 pub(super) fn handle_plugin_update_all(callback: IpcCallback) {
     ipc_callback_ok(&callback, "true");
     if !super::jsrt::session_for_plugins() || LAUNCH_CHECK_RAN.swap(true, Ordering::SeqCst) {
@@ -117,10 +118,11 @@ pub(super) fn handle_plugin_update_all(callback: IpcCallback) {
         .await;
         let urls: Vec<String> = read.unwrap_or_default();
         // A plugin served from this machine is one being written: replacing it at each launch
-        // would undo the developer's own reloads.
-        for url in urls.into_iter().filter(|url| !is_loopback(url)) {
-            crate::state::rt_handle().spawn(launch_check(url));
-        }
+        // would undo the developer's own reloads. Only as many checks as the lane has permits hold
+        // a stored version at once, though a manual update's permit can keep one waiting with it.
+        futures_util::stream::iter(urls.into_iter().filter(|url| !is_loopback(url)))
+            .for_each_concurrent(super::source::INSTALLED_FETCHES_AT_ONCE, launch_check)
+            .await;
     });
 }
 
@@ -300,7 +302,7 @@ fn refused_as(hash: String, reason: String) -> Pulled {
 /// The version the source serves. A source that lost its `.json` is an error, not a plugin
 /// without one: `fetch_plugin_data` would make up a manifest and drop the real one.
 async fn fetch(url: &str, stored: &StoredPlugin) -> Result<PluginData, String> {
-    let fetched = super::source::fetch_version(url, Some(stored)).await?;
+    let fetched = super::source::fetch_installed_version(url, stored).await?;
     if !fetched.manifest.replaces(&stored.manifest) {
         return Err("The source no longer serves the plugin's manifest".to_string());
     }

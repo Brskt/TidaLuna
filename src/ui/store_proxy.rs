@@ -7,12 +7,12 @@
 //! request over with a `ResourceHandler` and serve the bytes ourselves, transparent to the
 //! renderer. Non-GitHub store hosts keep going through CEF natively.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use cef::*;
-use futures_util::StreamExt;
 
+use crate::state::Pool;
 use crate::ui::hosts::{HostVerdict, PermittedUrl};
 use crate::ui::token_filter::userfree_to_string;
 
@@ -70,22 +70,11 @@ struct ProxyState {
 /// content check is the only gate; only real store data is served, and nothing is executed.
 async fn fetch_store(url: &str) -> Option<Vec<u8>> {
     let permitted = PermittedUrl::new(url::Url::parse(url).ok()?).ok()?;
+    // Before the timeout: a store waiting behind others still gets its whole budget.
+    let _permit = STORE_FETCHES.admit().await.ok()?;
     let body = tokio::time::timeout(Duration::from_secs(STORE_FETCH_TIMEOUT_SECS), async {
-        let resp = crate::state::PLUGIN_CLIENT
-            .request(reqwest::Method::GET, permitted)
-            .send()
-            .await
-            .ok()?;
-        let mut stream = resp.bytes_stream();
-        let mut buf = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.ok()?;
-            if buf.len() + chunk.len() > MAX_STORE_BYTES {
-                return None;
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        Some(buf)
+        let resp = crate::state::PLUGIN_CLIENT.get(permitted).await.ok()?;
+        resp.body(MAX_STORE_BYTES).await.ok()
     })
     .await
     .ok()
@@ -93,6 +82,11 @@ async fn fetch_store(url: &str) -> Option<Vec<u8>> {
 
     is_store_manifest(&body).then_some(body)
 }
+
+/// How many stores load at once: six, the page's own `MAX_CONCURRENT_STORE_FETCHES` (a page that
+/// keeps to it never queues here). Kept apart from the permits of `plugin.fetch`, which a
+/// plugin can hold; 64 waiting still takes every default store at once.
+static STORE_FETCHES: LazyLock<Pool> = LazyLock::new(|| Pool::with_queue_cap(6, 64));
 
 /// A JSON object carrying a `plugins` array, judged without building the tree the byte cap does
 /// not bound.

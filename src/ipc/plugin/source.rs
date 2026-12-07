@@ -1,9 +1,10 @@
-use super::{ipc_callback_err, ipc_callback_ok, take_ipc_callback};
-use crate::app_state::{IpcCallback, IpcMessage, with_state};
+use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
+use crate::app_state::{IpcCallback, IpcMessage};
 use crate::plugins::store::StoredPlugin;
+use crate::state::{Pool, ReadFault, read_capped};
 use crate::ui::hosts::{EgressRefusal, PermittedUrl};
 use crate::util::json::{Skip, top_level_str};
-use crate::util::byte_cap::bump_capped;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Bounds a version's fetches together. The source client's read timeout ends a stall, not a
@@ -11,8 +12,26 @@ use std::time::Duration;
 /// code cap.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Fetches at a URL a plugin picks freely (`plugin.fetch_package`, `plugin.check_hash`). A store's
+/// first showing opens one per plugin it lists, 96 across the default stores; past five times that
+/// a flood is turned away instead of waiting for good.
+static FREE_SOURCE_FETCHES: LazyLock<Pool> = LazyLock::new(|| Pool::with_queue_cap(16, 512));
+
+/// Fetches for installed plugins (`plugin.update`, the launch check), never behind the other lane.
+/// Their update turn lets one per plugin wait: the installs the user agreed to bound the queue.
+/// An install takes neither: its consent turn already lets one through at a time.
+static INSTALLED_SOURCE_FETCHES: LazyLock<Pool> =
+    LazyLock::new(|| Pool::new(INSTALLED_FETCHES_AT_ONCE));
+
+/// How many installed plugins fetch their source at once.
+pub(super) const INSTALLED_FETCHES_AT_ONCE: usize = 4;
+
 pub(super) fn handle_plugin_fetch_package(msg: &IpcMessage, callback: IpcCallback) {
     let url = msg.arg(0).to_string();
+    if let Err(e) = judged(&url) {
+        ipc_callback_err(&callback, 500, &e);
+        return;
+    }
     crate::state::rt_handle().spawn(async move {
         let client = &*crate::state::HTTP_CLIENT_SOURCE;
         match within_fetch_timeout(fetch_plugin_package(client, &url)).await {
@@ -27,26 +46,54 @@ pub(super) fn handle_plugin_fetch_package(msg: &IpcMessage, callback: IpcCallbac
 /// Used by live reload polling.
 pub(super) fn handle_plugin_check_hash(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
     let url = msg.arg(0).to_string();
-    with_state(|state| {
-        state.pending_ipc_callbacks.insert(query_id, callback);
-    });
+    if let Err(e) = judged(&url) {
+        ipc_callback_err(&callback, 500, &e);
+        return;
+    }
+    let Some(cancel) = park_query(query_id, callback) else {
+        return;
+    };
     crate::state::rt_handle().spawn(async move {
-        let result = served_code_hash(&url).await;
-
-        // After the fetch, not before: a cancellation mid-flight must find the entry still in
-        // the map for `on_query_canceled` to drop, or this task resolves a retired callback.
-        let Some(cb) = take_ipc_callback(query_id) else {
-            return;
-        };
-
-        match result {
-            Ok(hash) => {
-                let json = format!(r#"{{"hash":"{hash}"}}"#);
-                ipc_callback_ok(&cb, &json);
-            }
-            Err(e) => ipc_callback_err(&cb, 500, &e),
+        tokio::select! {
+            biased;
+            // A read: the poll that gave up loses nothing, and the permit goes back at once.
+            _ = cancel.cancelled() => {}
+            _ = check_hash_and_answer(&url, query_id) => {}
         }
     });
+}
+
+async fn check_hash_and_answer(url: &str, query_id: i64) {
+    let result = served_code_hash(url).await;
+    let Some(cb) = take_ipc_callback(query_id) else {
+        return;
+    };
+    match result {
+        Ok(hash) => {
+            let json = format!(r#"{{"hash":"{hash}"}}"#);
+            ipc_callback_ok(&cb, &json);
+        }
+        Err(e) => ipc_callback_err(&cb, 500, &e),
+    }
+}
+
+/// `url` judged as every fetch of it will be, before it waits for a permit: a refused or
+/// malformed one fails at once instead of holding a place in the queue.
+fn judged(url: &str) -> Result<(), String> {
+    let judge = || -> anyhow::Result<()> {
+        PermittedUrl::new(url::Url::parse(url)?)?;
+        Ok(())
+    };
+    judge().map_err(|e| SourceFault::of(&e).to_string())
+}
+
+/// `fetch` under one of `pool`'s permits, then within [`FETCH_TIMEOUT`], its wait not included.
+async fn pooled<T>(
+    pool: &Pool,
+    fetch: impl Future<Output = anyhow::Result<T>>,
+) -> Result<T, String> {
+    let _permit = pool.admit().await.map_err(|full| full.to_string())?;
+    within_fetch_timeout(fetch).await
 }
 
 /// The fnv of the code the source serves, fetched as `plugin.update` fetches it. While the
@@ -60,7 +107,7 @@ async fn served_code_hash(url: &str) -> Result<String, String> {
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
     .map_err(|e| format!("DB error: {e}"))?;
     let client = &*crate::state::HTTP_CLIENT_SOURCE;
-    within_fetch_timeout(async {
+    pooled(&FREE_SOURCE_FETCHES, async {
         // A manifest with no `hash` never spares the code: only the code tells a change.
         if let Some(stored) = &stored
             && manifest_hash(&stored.manifest).is_none()
@@ -89,13 +136,26 @@ async fn served_code_hash(url: &str) -> Result<String, String> {
     .await
 }
 
-/// [`fetch_plugin_data`] on the source client, within [`FETCH_TIMEOUT`].
+/// [`fetch_plugin_data`] on the source client, within [`FETCH_TIMEOUT`], for an install.
 pub(super) async fn fetch_version(
     url: &str,
     stored: Option<&StoredPlugin>,
 ) -> Result<PluginData, String> {
     let client = &*crate::state::HTTP_CLIENT_SOURCE;
     within_fetch_timeout(fetch_plugin_data(client, url, stored)).await
+}
+
+/// [`fetch_version`] for an installed plugin, under its lane's permit.
+pub(super) async fn fetch_installed_version(
+    url: &str,
+    stored: &StoredPlugin,
+) -> Result<PluginData, String> {
+    let client = &*crate::state::HTTP_CLIENT_SOURCE;
+    pooled(
+        &INSTALLED_SOURCE_FETCHES,
+        fetch_plugin_data(client, url, Some(stored)),
+    )
+    .await
 }
 
 /// `fetch` within [`FETCH_TIMEOUT`], its failure told as a [`SourceFault`].
@@ -211,35 +271,21 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// memory if a plugin host returns an arbitrarily large body.
 const MAX_CODE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Stream `resp`'s body into memory, failing if it exceeds `max` (rejected without
-/// buffering the whole body); mirrors the updater's capped download.
-///
-/// The one bounded body read on the plugin paths. Its callers differ only in how they decode
-/// the bytes afterwards, which is why the cap sits here and not at each decode.
+/// [`read_capped`] with its fault told for a plugin source: the cap as an `OverCap`, a transport
+/// failure named for `what`, a timeout kept typed for `SourceFault::of`.
 pub(super) async fn read_bytes_capped(
     resp: reqwest::Response,
     max: usize,
     what: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    use futures_util::StreamExt as _;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut total = 0u64;
-    let mut stream = resp.bytes_stream();
-    // Nothing awaits between two reads here, and nothing may: the source client's
-    // `read_timeout` counts that time too (reqwest 0.13.5), unlike the media one.
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| {
-            // A timeout stays typed: `SourceFault::of` tells a stalled body by it.
-            if e.is_timeout() {
-                anyhow::Error::new(e).context(format!("{what} transport failed"))
-            } else {
-                anyhow::anyhow!("{what} transport failed: {e}")
-            }
-        })?;
-        total = bump_capped(total, chunk.len(), max as u64)?;
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+    read_capped(resp, max).await.map_err(|fault| match fault {
+        ReadFault::Over(cap) => anyhow::Error::new(cap),
+        // A timeout stays typed: `SourceFault::of` tells a stalled body by it.
+        ReadFault::Transport(e) if e.is_timeout() => {
+            anyhow::Error::new(e).context(format!("{what} transport failed"))
+        }
+        ReadFault::Transport(e) => anyhow::anyhow!("{what} transport failed: {e}"),
+    })
 }
 
 /// [`read_bytes_capped`] as text, rejecting anything that is not valid UTF-8.
