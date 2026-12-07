@@ -8,6 +8,7 @@ use cef::FileDialogMode;
 use tokio::sync::oneshot;
 
 use super::file_dialog::{NotGranted, NotRecorded};
+use crate::util::path_reach::DiskPath;
 
 /// The two dialogs a turn opens, behind a seam that lets tests run the loop without CEF.
 pub(crate) trait Dialogs: Sync {
@@ -15,7 +16,7 @@ pub(crate) trait Dialogs: Sync {
         &self,
         mode: FileDialogMode,
         title: Option<String>,
-        default_path: Option<String>,
+        default_path: Option<DiskPath>,
         filters: Vec<String>,
     ) -> oneshot::Receiver<Vec<String>>;
 
@@ -37,7 +38,7 @@ impl Dialogs for Native {
         &self,
         mode: FileDialogMode,
         title: Option<String>,
-        default_path: Option<String>,
+        default_path: Option<DiskPath>,
         filters: Vec<String>,
     ) -> oneshot::Receiver<Vec<String>> {
         super::file_dialog::show_file_dialog(mode, title, default_path, filters)
@@ -112,7 +113,7 @@ pub(crate) fn classify<E: Into<Refusal>>(
 pub(crate) struct Request {
     pub mode: FileDialogMode,
     pub title: Option<String>,
-    pub default_path: Option<String>,
+    pub default_path: Option<DiskPath>,
     pub filters: Vec<String>,
 }
 

@@ -150,19 +150,21 @@ async fn run(
             use crate::ui::file_dialog::{
                 Authorisation, authorisation_for, folder_write_enters_home,
             };
-            let auth = authorisation_for(&dest);
+            // Nothing below touches the disk for a destination nobody chose: on Windows, a stat of
+            // a path on a share the plugin made up connects to that host.
+            let auth = authorisation_for(&dest)?;
             let enters_home =
-                matches!(auth, Some(Authorisation::Folder)) && folder_write_enters_home(&dest);
-            (
+                matches!(auth, Authorisation::Folder) && folder_write_enters_home(&dest);
+            Some((
                 auth,
                 enters_home,
                 FileIdentity::of(&dest),
                 guard.is_some_and(|g| g.covers(&dest)),
-            )
+            ))
         })
         .await?
+        .ok_or(Refused("destination was not chosen in a save dialog"))?
     };
-    let auth = auth.ok_or(Refused("destination was not chosen in a save dialog"))?;
     // Judged before the fetch and before the existing-file check: an install file answers alike
     // present or absent. `commit` judges again at the rename.
     if protected {

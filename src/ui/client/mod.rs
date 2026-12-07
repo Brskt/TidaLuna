@@ -80,7 +80,8 @@ wrap_download_handler! {
             let request = crate::ui::destination_dialog::Request {
                 mode: FileDialogMode::SAVE,
                 title: None,
-                default_path: suggested_name.map(|name| name.to_string()),
+                default_path: suggested_name
+                    .and_then(|name| crate::util::path_reach::DiskPath::new(&name.to_string())),
                 filters: Vec::new(),
             };
             crate::state::rt_handle().spawn(async move {

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 use super::folder_picker::Answer;
+use crate::util::path_reach::DiskPath;
 use crate::util::reply::OnceReply;
 
 /// Unspent dialog answers. A plugin names its own destination: this is what separates a path
@@ -227,6 +228,10 @@ fn record_bounded(choices: &mut Vec<Choice>, choice: Choice) {
 /// The file answer is checked first, being the more specific consent and the only one that can carry
 /// a replace decision.
 pub(crate) fn authorisation_for(dest: &Path) -> Option<Authorisation> {
+    // Before anything resolves `dest`: canonicalising a path on a share connects to its host.
+    if !reach_admitted(dest) {
+        return None;
+    }
     let wanted = resolved(dest)?;
     let choices = USER_CHOICES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(choice) = choices.iter().find(|c| c.resolved == wanted) {
@@ -237,6 +242,36 @@ pub(crate) fn authorisation_for(dest: &Path) -> Option<Authorisation> {
     }
     drop(choices);
     folder_grant_covers(&wanted).then_some(Authorisation::Folder)
+}
+
+/// A plugin names the destination of a download with no dialog at all: a share it never saw the
+/// user pick must not even be resolved. One lock at a time, as `authorisation_for` takes them.
+fn reach_admitted(dest: &Path) -> bool {
+    use crate::util::path_reach::{Reach, admits};
+    let reach = match dest.to_str() {
+        Some(text) => Reach::of(text),
+        // Every Windows path a plugin can give is UTF-8: one that is not was never chosen.
+        None if cfg!(windows) => return false,
+        None => Reach::Disk,
+    };
+    match reach {
+        Reach::Disk => return true,
+        Reach::Elsewhere => return false,
+        Reach::Share(_) => {}
+    }
+    let chosen = {
+        let choices = USER_CHOICES.lock().unwrap_or_else(|e| e.into_inner());
+        admits(&reach, choices.iter().map(|c| c.resolved.as_path()))
+    };
+    chosen
+        || admits(
+            &reach,
+            GRANTED_FOLDERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(PathBuf::as_path),
+        )
 }
 
 /// Spend an authorisation. Called once the file is on disk; one save dialog answer buys one
@@ -366,7 +401,7 @@ fn passes_through_home<Id: PartialEq>(
 pub(crate) fn show_file_dialog(
     mode: FileDialogMode,
     title: Option<String>,
-    default_path: Option<String>,
+    default_path: Option<DiskPath>,
     filters: Vec<String>,
 ) -> oneshot::Receiver<Vec<String>> {
     let (tx, rx) = oneshot::channel();
@@ -376,7 +411,8 @@ pub(crate) fn show_file_dialog(
     rx
 }
 
-/// CEF's own folder dialog, for when the system picker is not available.
+/// CEF's own folder dialog, for when the system picker is not available. `default_path` is what
+/// the picker got from a `DiskPath`, judged again since it comes back as a string.
 #[cfg(target_os = "linux")]
 pub(crate) fn show_cef_folder_dialog(
     title: Option<String>,
@@ -386,7 +422,7 @@ pub(crate) fn show_cef_folder_dialog(
     let mut task = FileDialogTask::new(
         FileDialogMode::OPEN_FOLDER,
         title,
-        default_path,
+        default_path.as_deref().and_then(DiskPath::new),
         Vec::new(),
         sender,
         true,
@@ -418,7 +454,7 @@ wrap_task! {
     struct FileDialogTask {
         mode: FileDialogMode,
         title: Option<String>,
-        default_path: Option<String>,
+        default_path: Option<DiskPath>,
         filters: Vec<String>,
         sender: Answer,
         cef_only: bool,
@@ -443,14 +479,17 @@ wrap_task! {
                 super::folder_picker::open(
                     owner,
                     self.title.clone(),
-                    self.default_path.clone(),
+                    self.default_path.as_ref().map(|p| p.as_str().to_owned()),
                     self.sender.clone(),
                 );
                 return;
             }
 
             let title = self.title.as_deref().map(CefString::from);
-            let default_path = self.default_path.as_deref().map(CefString::from);
+            let default_path = self
+                .default_path
+                .as_ref()
+                .map(|p| CefString::from(p.as_str()));
 
             let mut filters = CefStringList::new();
             for f in &self.filters {

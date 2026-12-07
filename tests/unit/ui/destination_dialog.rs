@@ -37,7 +37,7 @@ impl Dialogs for Scripted {
         &self,
         _mode: FileDialogMode,
         _title: Option<String>,
-        _default_path: Option<String>,
+        _default_path: Option<crate::util::path_reach::DiskPath>,
         _filters: Vec<String>,
     ) -> oneshot::Receiver<Vec<String>> {
         let (tx, rx) = oneshot::channel();
@@ -82,7 +82,7 @@ fn save() -> Request {
     Request {
         mode: FileDialogMode::SAVE,
         title: None,
-        default_path: Some("x.json".to_string()),
+        default_path: crate::util::path_reach::DiskPath::new("x.json"),
         filters: Vec::new(),
     }
 }

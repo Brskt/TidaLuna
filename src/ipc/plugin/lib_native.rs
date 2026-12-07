@@ -8,6 +8,7 @@ use crate::app_state::{IpcCallback, IpcMessage, is_safe_open_url, open_in_os};
 use crate::ui::destination_dialog::{Native, Refusal, Request, choose_destination, classify};
 use crate::ui::file_dialog::{show_file_dialog, vet_folder};
 use crate::ui::message_dialog::show_message_dialog;
+use crate::util::path_reach::DiskPath;
 use cef::FileDialogMode;
 use serde_json::{Value, json};
 
@@ -109,10 +110,7 @@ pub(super) fn handle_show_open_dialog(msg: &IpcMessage, callback: IpcCallback) {
         .get("title")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let default_path = opts
-        .get("defaultPath")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let default_path = plugin_default_path(&opts);
     let filters = parse_filters(&opts);
 
     let properties: Vec<&str> = opts
@@ -133,17 +131,18 @@ pub(super) fn handle_show_open_dialog(msg: &IpcMessage, callback: IpcCallback) {
         // Read only through the probe: on a dead mount the dialog opens without it.
         let default_path = match default_path {
             None => None,
-            Some(raw) if wants_directory => DIALOG_PATHS
-                .run(move || crate::ui::folder_picker::start_folder(Some(&raw)))
+            Some(path) if wants_directory => DIALOG_PATHS
+                .run(move || crate::ui::folder_picker::start_folder(Some(path.as_str())))
                 .await
                 .flatten()
-                .and_then(|start| start.into_os_string().into_string().ok()),
+                .and_then(|start| start.into_os_string().into_string().ok())
+                .and_then(|start| DiskPath::new(&start)),
             // Only statted here; CEF reads it again on the UI thread.
-            Some(raw) => {
+            Some(path) => {
                 DIALOG_PATHS
                     .run(move || {
-                        let _ = std::fs::symlink_metadata(&raw);
-                        raw
+                        let _ = std::fs::symlink_metadata(path.as_str());
+                        path
                     })
                     .await
             }
@@ -203,7 +202,8 @@ fn asked_for_a_directory(properties: &[&str]) -> bool {
 /// Does this `defaultPath` name a directory rather than a file? Electron's contract allows a bare
 /// directory, meaning "open the dialog here with no suggested name", and `Path::file_name` ignores a
 /// trailing separator; treating one as a file name silently moved the dialog to its parent.
-fn names_a_directory(raw: &str) -> bool {
+fn names_a_directory(path: &DiskPath) -> bool {
+    let raw = path.as_str();
     raw.chars().next_back().is_some_and(std::path::is_separator)
         || std::path::Path::new(raw).is_dir()
 }
@@ -212,13 +212,28 @@ fn names_a_directory(raw: &str) -> bool {
 /// written. Sanitising after left the two different for any title carrying a character POSIX allows
 /// and Windows refuses, and the overwrite prompt was then about a file we never wrote. Skipped when
 /// the path names a directory: there is no name to clean.
-fn suggested_save_name(raw: &str) -> String {
-    if names_a_directory(raw) {
-        return raw.to_string();
+fn suggested_save_name(path: &DiskPath) -> DiskPath {
+    if names_a_directory(path) {
+        return path.clone();
     }
-    super::download::sanitized_destination(raw)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| raw.to_string())
+    super::download::sanitized_destination(path.as_str())
+        .ok()
+        .and_then(|clean| clean.to_str().and_then(DiskPath::new))
+        .unwrap_or_else(|| path.clone())
+}
+
+/// The dialog's start as the plugin proposed it, kept only on the disk. Dropped otherwise, never the
+/// call: Electron opens without one, and on Windows a UNC start reaches its host before any click.
+fn plugin_default_path(opts: &Value) -> Option<DiskPath> {
+    let raw = opts.get("defaultPath").and_then(Value::as_str)?;
+    let path = DiskPath::new(raw);
+    if path.is_none() && !raw.is_empty() {
+        crate::verr!(
+            "[DIALOG] Dropped a default path that leaves the disk: {}",
+            crate::util::truncate_str(raw, 120)
+        );
+    }
+    path
 }
 
 /// `showSaveDialog(options) -> Promise<{ canceled, filePath }>`
@@ -228,10 +243,7 @@ pub(super) fn handle_show_save_dialog(msg: &IpcMessage, callback: IpcCallback) {
         .get("title")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let raw_default = opts
-        .get("defaultPath")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let raw_default = plugin_default_path(&opts);
     let filters = parse_filters(&opts);
 
     // Off the CEF UI thread (`on_query_str`), and the plugin's path is read only through the probe:
@@ -240,7 +252,7 @@ pub(super) fn handle_show_save_dialog(msg: &IpcMessage, callback: IpcCallback) {
     crate::state::rt_handle().spawn(async move {
         let default_path = match raw_default {
             None => None,
-            Some(raw) => DIALOG_PATHS.run(move || suggested_save_name(&raw)).await,
+            Some(path) => DIALOG_PATHS.run(move || suggested_save_name(&path)).await,
         };
         let guard = crate::platform::install_guard::get();
         let request = Request {
