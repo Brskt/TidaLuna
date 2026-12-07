@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -175,11 +175,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install system dependencies
         if: runner.os == 'Linux'
-        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        uses: awalsh128/cache-apt-pkgs-action@e229f87d784465340debff6031d8a0debd72b2ee # v2.0.3
         with:
           packages: build-essential pkg-config libasound2-dev libdbus-1-dev libx11-dev libglib2.0-dev libgdk-pixbuf-2.0-dev cmake ninja-build
           version: "1"
@@ -235,7 +235,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
@@ -243,7 +243,7 @@ jobs:
           bun-version: 1.4.5
 
       - name: Cache frontend deps
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: frontend/node_modules
           key: js-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontend/package.json') }}
@@ -289,7 +289,7 @@ jobs:
       WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # Promotion builds the latest dev's commit; otherwise the event ref.
           ref: ${{ needs.version.outputs.ref }}
@@ -318,7 +318,7 @@ jobs:
 
       - name: Install system dependencies
         if: runner.os == 'Linux'
-        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        uses: awalsh128/cache-apt-pkgs-action@e229f87d784465340debff6031d8a0debd72b2ee # v2.0.3
         with:
           packages: build-essential pkg-config libasound2-dev libdbus-1-dev libx11-dev libglib2.0-dev libgdk-pixbuf-2.0-dev cmake ninja-build dpkg-dev
           version: "1"
@@ -365,7 +365,7 @@ jobs:
           env-vars: ImageVersion
 
       - name: Cache Bun + frontend deps
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             .cache/bun
@@ -425,14 +425,14 @@ jobs:
           # Pinned, sha256-checked NSIS; far faster than choco, and WS2025 no longer preinstalls it.
           # curl.exe, not Invoke-WebRequest: SourceForge serves its download page to a
           # browser-like user agent, and the pinned hash then fails on html.
-          $sha = '56581f90db321581c5381193d796fffcf2d24b2f8fed2160a6c6a3baa67f2c4f'
+          $sha = 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8'
           $zip = Join-Path $env:RUNNER_TEMP 'nsis.zip'
-          curl.exe -sSL --fail --proto '=https' --proto-redir '=https' -o $zip 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.12/nsis-3.12.zip'
+          curl.exe -sSL --fail --proto '=https' --proto-redir '=https' -o $zip 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip'
           if ($LASTEXITCODE -ne 0) { throw "nsis download failed: curl exit $LASTEXITCODE" }
           $actual = (Get-FileHash $zip -Algorithm SHA256).Hash
           if ($actual -ne $sha) { throw "nsis zip sha256 mismatch: got $actual" }
           Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
-          "$env:RUNNER_TEMP\nsis-3.12" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "$env:RUNNER_TEMP\nsis-3.13" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Fetch 7zr.exe extractor (sha256-pinned)
         if: startsWith(matrix.target, 'windows-')
@@ -562,10 +562,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           # extra-platforms is a daemon setting, set at install rather than patched in after.
           extra-conf: ${{ matrix.system == 'x86_64-darwin' && 'extra-platforms = x86_64-darwin' || '' }}
@@ -613,7 +613,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.ref }}
 
