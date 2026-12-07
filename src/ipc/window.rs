@@ -36,8 +36,10 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
             toggle_devtools();
         }
         "menu.clicked" => {
-            let x = msg.args.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let y = msg.args.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let (Some(x), Some(y)) = (msg.pixel_arg(0), msg.pixel_arg(1)) else {
+                crate::vprintln!("[IPC]    Refused menu.clicked: not two screen coordinates");
+                return;
+            };
 
             // Tried, not awaited: this mutex's holders (a store's row, a step of an eviction or
             // a Clear) can stall behind the disk, and waiting would put that on the UI thread.
@@ -50,6 +52,12 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
             };
 
             if let Some(window) = AppWindow::current() {
+                let client = window.client_area_bounds_in_screen();
+                // Any frame can send this channel: an overflowing point is refused, never wrapped.
+                let (Some(x), Some(y)) = (client.x.checked_add(x), client.y.checked_add(y)) else {
+                    crate::vprintln!("[IPC]    Refused menu.clicked: the point leaves the screen");
+                    return;
+                };
                 let mut delegate = HamburgerMenuDelegate::new(0);
                 if let Some(mut menu) = menu_model_create(Some(&mut delegate)) {
                     menu.add_item(
@@ -88,11 +96,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
                     );
                     menu.add_item(MenuCommand::Exit as i32, Some(&CefString::from("Exit")));
 
-                    let client = window.client_area_bounds_in_screen();
-                    let screen_point = Point {
-                        x: client.x + x,
-                        y: client.y + y,
-                    };
+                    let screen_point = Point { x, y };
                     window.show_menu(
                         Some(&mut menu),
                         Some(&screen_point),

@@ -61,6 +61,16 @@ impl IpcMessage {
     pub(crate) fn arg(&self, index: usize) -> &str {
         self.args.get(index).and_then(|v| v.as_str()).unwrap_or("")
     }
+
+    /// A screen coordinate, rounded: the page measures in CSS pixels, which can be fractional.
+    /// `None` for an absent or non-numeric argument, or one outside `i32`.
+    pub(crate) fn pixel_arg(&self, index: usize) -> Option<i32> {
+        let px = self.args.get(index)?.as_f64()?.round();
+        // `as` would saturate an out-of-range value into a point nobody asked for.
+        (f64::from(i32::MIN)..=f64::from(i32::MAX))
+            .contains(&px)
+            .then_some(px as i32)
+    }
 }
 
 /// A track length and the track it was measured on. The identity cannot be recovered

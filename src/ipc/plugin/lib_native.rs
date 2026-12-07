@@ -33,6 +33,12 @@ pub(super) fn handle_open_external(msg: &IpcMessage, callback: IpcCallback) {
     }
 }
 
+/// A button index exactly as given: a fraction is no button and rounding would invent one, while
+/// a value past `i32` is refused instead of cut down to another button.
+fn button_index(v: &Value) -> Option<i32> {
+    i32::try_from(v.as_i64()?).ok()
+}
+
 /// `showMessageBox(options) -> Promise<{ response, checkboxChecked }>`
 pub(super) fn handle_show_message_box(msg: &IpcMessage, callback: IpcCallback) {
     let opts = msg.args.first().cloned().unwrap_or(Value::Null);
@@ -61,10 +67,10 @@ pub(super) fn handle_show_message_box(msg: &IpcMessage, callback: IpcCallback) {
         })
         .filter(|v: &Vec<String>| !v.is_empty())
         .unwrap_or_else(|| vec!["OK".to_string()]);
-    let default_id = opts.get("defaultId").and_then(Value::as_i64).unwrap_or(-1) as i32;
+    let default_id = opts.get("defaultId").and_then(button_index).unwrap_or(-1);
     // Match Electron: absent cancelId resolves to the first "cancel"/"no" button, else a defaultId-aware seed.
-    let cancel_id = match opts.get("cancelId").and_then(Value::as_i64) {
-        Some(id) => id as i32,
+    let cancel_id = match opts.get("cancelId").and_then(button_index) {
+        Some(id) => id,
         None => {
             let mut id = if default_id == 0 && buttons.len() > 1 {
                 1
