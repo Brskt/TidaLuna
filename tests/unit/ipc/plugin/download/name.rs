@@ -55,6 +55,14 @@ fn a_trailing_space_exposed_by_the_cut_is_removed() {
     assert!(!out.ends_with(' '));
 }
 
+/// The device test runs on the cut name: cutting `COM1x.eee…` to 255 bytes leaves `COM1.eee…`.
+#[test]
+fn a_cut_that_exposes_a_device_stem_is_still_prefixed() {
+    let out = sanitized_name(&format!("/m/COM1x.{}", "e".repeat(250)));
+    assert!(out.len() <= MAX_NAME_BYTES, "{} bytes", out.len());
+    assert!(!crate::util::device_name::is_dos_device(&out), "{out:?}");
+}
+
 #[test]
 fn only_the_final_extension_names_a_download_audio() {
     assert!(audio_named(std::path::Path::new("/m/Song.M4A")));

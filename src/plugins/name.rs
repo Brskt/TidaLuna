@@ -9,12 +9,6 @@ use std::path::{Path, PathBuf};
 /// npm's bound on a package name.
 const MAX_LEN: usize = 214;
 
-/// Stems Windows opens as a device whatever the extension: a folder named after one is no folder.
-const DEVICE_STEMS: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
 /// `name` or `@scope/name`; each part is ASCII alphanumerics, space or `._+-`, starts with an
 /// alphanumeric, ends with neither `.` nor a space (Windows drops both), has no `..` and is no
 /// device name. ASCII only, so that SQLite's `NOCASE` folds what case-blind file systems fold.
@@ -85,9 +79,8 @@ fn check_part(part: &str) -> Result<(), Rule> {
     if part.contains("..") {
         return Err(Rule::DoubleDot);
     }
-    // `con .txt` opens the device too: Windows trims the spaces before the extension.
-    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
-    if DEVICE_STEMS.iter().any(|d| stem.eq_ignore_ascii_case(d)) {
+    // A folder named after a device is no folder.
+    if crate::util::device_name::is_dos_device(part) {
         return Err(Rule::DeviceName);
     }
     Ok(())

@@ -6,12 +6,6 @@ const ILLEGAL_NAME_CHARS: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '
 /// limit of 255 UTF-16 units, since no UTF-8 byte expands to more than one unit.
 const MAX_NAME_BYTES: usize = 255;
 
-/// Windows refuses these as a filename stem whatever the extension.
-const RESERVED_STEMS: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
 /// The extensions `MediaItem.fileExtension` gives a download. Shells, file managers and browsers
 /// pick a file's handler by its extension: this decides which program opens what lands here.
 const AUDIO_EXTENSIONS: [&str; 2] = ["flac", "m4a"];
@@ -50,24 +44,24 @@ pub(in crate::ipc::plugin) fn sanitized_destination(
             }
         })
         .collect();
-    // Windows silently strips a trailing dot or space, which would leave the written file
-    // under a different name than the caller was told.
-    while clean.ends_with('.') || clean.ends_with(' ') {
-        clean.pop();
-    }
-    let stem = clean.split('.').next().unwrap_or("").to_uppercase();
-    if RESERVED_STEMS.contains(&stem.as_str()) {
-        clean.insert(0, '_');
-    }
-    clean = bound_name(&clean);
-    // Cutting the stem can expose a trailing dot or space, which Windows strips again.
-    while clean.ends_with('.') || clean.ends_with(' ') {
-        clean.pop();
+    // Judged on the bounded name: the cut can itself leave a device stem behind.
+    clean = bounded(&clean);
+    if crate::util::device_name::is_dos_device(&clean) {
+        clean = bounded(&format!("_{clean}"));
     }
     if clean.is_empty() {
         anyhow::bail!("destination file name is empty after sanitizing: {path}");
     }
     Ok(dir.join(clean))
+}
+
+/// `name` within the byte bound and without the trailing dot or space Windows strips, which would
+/// leave the written file under another name than the caller was told.
+fn bounded(name: &str) -> String {
+    let mut out = bound_name(name.trim_end_matches(['.', ' ']));
+    // Cutting the stem can expose a trailing dot or space again.
+    out.truncate(out.trim_end_matches(['.', ' ']).len());
+    out
 }
 
 /// Cut the stem, keep the extension. Bounded before anything is fetched: length is the same
