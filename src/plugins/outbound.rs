@@ -12,6 +12,10 @@ use crate::state::ReadFault;
 use crate::ui::hosts::{EgressRefusal, PermittedUrl};
 use crate::util::byte_cap::OverCap;
 
+mod options;
+
+use options::{Headers, Options, Slot};
+
 /// The verbs a plugin may send, matched without regard to ASCII case and without trimming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FetchMethod {
@@ -131,8 +135,20 @@ impl std::fmt::Display for Refusal {
 }
 
 /// Max request body a plugin may send: a `plugin.fetch` string by its length before the copy, a
-/// native plugin's base64 by its length before any decode.
+/// native plugin's base64 by its decoded length.
 pub(crate) const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+
+/// A base64 body longer than this is refused before the decode allocates.
+const MAX_BODY_B64: usize = MAX_BODY_BYTES.div_ceil(3) * 4;
+
+/// A string field as the plugin sent it.
+#[derive(Debug, Clone, Copy)]
+enum Text<'a> {
+    Missing,
+    Str(&'a str),
+    /// `null` or any other JSON value.
+    NotStr,
+}
 
 /// A request a plugin may send: its URL judged, its shape whole.
 #[derive(Debug)]
@@ -147,29 +163,43 @@ impl OutboundRequest {
     /// From `plugin.fetch`, `tidal.fetch` and `auth_fetch`: options as `{method, headers, body}`,
     /// headers as an object. A missing method is a GET; a `null` one is refused.
     pub(crate) fn from_object(url: &str, opts_json: &str) -> Result<Self, Refusal> {
-        let opts: Option<serde_json::Map<String, Value>> = serde_json::from_str(opts_json).ok();
-        let headers: Vec<(&str, &Value)> = match opts.as_ref().and_then(|o| o.get("headers")) {
-            Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+        let Some(Options {
+            method,
+            headers,
+            body,
+        }) = Options::parse(opts_json)
+        else {
+            return admit(url, &[], || Err(ShapeError::Options("not a JSON object")));
+        };
+        let named: Vec<(&str, Option<&str>)> = match &headers {
+            Headers::Object(map) => map
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_deref()))
+                .collect(),
             _ => Vec::new(),
         };
-        admit(url, &headers, || {
-            let opts = opts
-                .as_ref()
-                .ok_or(ShapeError::Options("not a JSON object"))?;
-            if !matches!(opts.get("headers"), None | Some(Value::Object(_))) {
-                return Err(ShapeError::Options("headers is not an object"));
+        admit(url, &named, || {
+            match headers {
+                Headers::Absent | Headers::Object(_) => {}
+                Headers::NotObject => return Err(ShapeError::Options("headers is not an object")),
+                Headers::OverCap => return Err(ShapeError::Options("headers exceed the limit")),
             }
-            let body = match opts.get("body") {
-                None | Some(Value::Null) => FetchBody::Absent,
-                Some(Value::String(text)) => {
+            let body = match body {
+                Slot::Absent | Slot::Null => FetchBody::Absent,
+                Slot::Text(text) => {
                     if text.len() > MAX_BODY_BYTES {
                         return Err(ShapeError::Body("exceeds the limit"));
                     }
-                    FetchBody::Present(text.as_bytes().to_vec())
+                    FetchBody::Present(text.into_bytes())
                 }
-                Some(_) => return Err(ShapeError::Options("body is not a string")),
+                Slot::Other => return Err(ShapeError::Options("body is not a string")),
             };
-            Ok((opts.get("method"), body))
+            let method = match &method {
+                Slot::Absent => Text::Missing,
+                Slot::Text(raw) => Text::Str(raw),
+                Slot::Null | Slot::Other => Text::NotStr,
+            };
+            Ok((method, body))
         })
     }
 
@@ -179,11 +209,11 @@ impl OutboundRequest {
             Some(Value::String(url)) => url.as_str(),
             _ => "",
         };
-        let pairs: Vec<(&str, &Value)> = match req.get("headers") {
+        let pairs: Vec<(&str, Option<&str>)> = match req.get("headers") {
             Some(Value::Array(pairs)) => pairs
                 .iter()
                 .filter_map(|pair| match pair.as_array()?.as_slice() {
-                    [Value::String(name), value] => Some((name.as_str(), value)),
+                    [Value::String(name), value] => Some((name.as_str(), value.as_str())),
                     _ => None,
                 })
                 .collect(),
@@ -201,18 +231,27 @@ impl OutboundRequest {
             let body = match req.get("body") {
                 None | Some(Value::Null) => FetchBody::Absent,
                 Some(Value::String(b64)) => {
-                    // On the encoded length, before the decode allocates.
-                    if b64.len() / 4 * 3 > MAX_BODY_BYTES {
+                    // The encoded length lets through two bytes past the cap, which the
+                    // decoded length then refuses.
+                    if b64.len() > MAX_BODY_B64 {
                         return Err(ShapeError::Body("exceeds the limit"));
                     }
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(b64)
                         .map_err(|_| ShapeError::Body("is not base64"))?;
+                    if bytes.len() > MAX_BODY_BYTES {
+                        return Err(ShapeError::Body("exceeds the limit"));
+                    }
                     FetchBody::Present(bytes)
                 }
                 Some(_) => return Err(ShapeError::Options("body is not a string")),
             };
-            Ok((req.get("method"), body))
+            let method = match req.get("method") {
+                None => Text::Missing,
+                Some(Value::String(raw)) => Text::Str(raw),
+                Some(_) => Text::NotStr,
+            };
+            Ok((method, body))
         })
     }
 
@@ -245,10 +284,11 @@ impl OutboundRequest {
 
 /// The one admission. The URL is judged first, with a forged `Host` counted as a URL refusal: it
 /// names a destination. The shape follows; `rest` reads the method field and the body.
-fn admit<'v>(
+/// A header value that is not a string arrives as `None`.
+fn admit<'t>(
     url: &str,
-    headers: &[(&str, &Value)],
-    rest: impl FnOnce() -> Result<(Option<&'v Value>, FetchBody), ShapeError>,
+    headers: &[(&str, Option<&str>)],
+    rest: impl FnOnce() -> Result<(Text<'t>, FetchBody), ShapeError>,
 ) -> Result<OutboundRequest, Refusal> {
     let parsed = url::Url::parse(url).map_err(|_| Refusal::Url(EgressRefusal::Unparseable))?;
     if !matches!(parsed.scheme(), "https" | "http") {
@@ -264,11 +304,11 @@ fn admit<'v>(
 
     let (method, body) = rest().map_err(Refusal::Shape)?;
     let method = match method {
-        None => FetchMethod::Get,
-        Some(Value::String(raw)) => FetchMethod::parse(raw.as_str()).ok_or_else(|| {
+        Text::Missing => FetchMethod::Get,
+        Text::Str(raw) => FetchMethod::parse(raw).ok_or_else(|| {
             Refusal::Shape(ShapeError::Method(raw.escape_default().take(16).collect()))
         })?,
-        Some(_) => {
+        Text::NotStr => {
             return Err(Refusal::Shape(ShapeError::Options(
                 "method is not a string",
             )));
@@ -283,7 +323,6 @@ fn admit<'v>(
             return Err(Refusal::Shape(ShapeError::FramingHeader));
         }
         let value = value
-            .as_str()
             .and_then(|text| HeaderValue::from_str(text).ok())
             .ok_or(Refusal::Shape(ShapeError::HeaderValue))?;
         admitted.push((name, value));

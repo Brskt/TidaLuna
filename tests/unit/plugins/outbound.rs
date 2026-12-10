@@ -189,3 +189,16 @@ fn a_net_fetch_body_is_capped_and_decoded_before_it_is_admitted() {
         Err(Refusal::Shape(ShapeError::Options(_)))
     ));
 }
+
+#[test]
+fn headers_past_the_cap_are_refused() {
+    let flood: serde_json::Map<String, Value> = (0..40_000)
+        .map(|i| (format!("x-h{i}"), Value::String(String::new())))
+        .collect();
+    assert_eq!(
+        object(json!({ "method": "POST", "headers": flood })).map(|r| r.method()),
+        Err(Refusal::Shape(ShapeError::Options(
+            "headers exceed the limit"
+        )))
+    );
+}
