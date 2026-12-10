@@ -166,6 +166,74 @@ async fn the_plugin_client_keeps_cookies_across_requests() {
     assert!(seen.lock().unwrap()[1].contains("cookie: session=kept"));
 }
 
+// A HEAD declares the size its GET would send. `content_length()` counts the body this client
+// got, always empty: read there, the page would never learn a track's size.
+#[tokio::test]
+async fn a_head_answer_hands_over_the_length_its_header_declares() {
+    let (base, seen) = scripted_server(|_| {
+        "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n".to_string()
+    })
+    .await;
+    let resp = PluginClient::build()
+        .head(permitted(&format!("{base}/track.flac")))
+        .await
+        .expect("the fixture answers");
+    assert_eq!(resp.declared_length(), Some(1234));
+    assert!(seen.lock().unwrap()[0].starts_with("head "));
+}
+
+fn headers(lengths: &[&'static str], encodings: &[&'static str]) -> reqwest::header::HeaderMap {
+    use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, HeaderValue};
+    let mut map = reqwest::header::HeaderMap::new();
+    for length in lengths {
+        map.append(CONTENT_LENGTH, HeaderValue::from_static(length));
+    }
+    for encoding in encodings {
+        map.append(CONTENT_ENCODING, HeaderValue::from_static(encoding));
+    }
+    map
+}
+
+// Over h1 a HEAD's Content-Length arrives unvalidated: hyper drops it only beside
+// Transfer-Encoding, reqwest only for a lone gzip. A length that is not one plain number,
+// or that counts a body still encoded, would show the page a wrong size with no error.
+#[test]
+fn a_declared_length_is_one_plain_number_of_an_unencoded_body() {
+    assert_eq!(declared_length(&headers(&["1234"], &[])), Some(1234));
+    assert_eq!(declared_length(&headers(&["0"], &[])), Some(0));
+    assert_eq!(declared_length(&headers(&[], &[])), None);
+    for garbled in ["abc", "+5", "-5", "", "55, 55", "99999999999999999999999"] {
+        assert_eq!(
+            declared_length(&headers(&[garbled], &[])),
+            None,
+            "{garbled:?}"
+        );
+    }
+    assert_eq!(declared_length(&headers(&["55", "55"], &[])), None);
+    assert_eq!(declared_length(&headers(&["55", "56"], &[])), None);
+    assert_eq!(declared_length(&headers(&["77"], &["identity"])), Some(77));
+    assert_eq!(declared_length(&headers(&["77"], &["Identity"])), Some(77));
+    // RFC 9110 5.6.1.2: a recipient ignores empty list elements.
+    assert_eq!(declared_length(&headers(&["77"], &[""])), Some(77));
+    assert_eq!(
+        declared_length(&headers(&["77"], &["identity, ,"])),
+        Some(77)
+    );
+    for encodings in [
+        &["zstd"][..],
+        &["gzip,"],
+        &["GZIP"],
+        &["gzip, identity"],
+        &["identity", "gzip"],
+    ] {
+        assert_eq!(
+            declared_length(&headers(&["99"], encodings)),
+            None,
+            "{encodings:?}"
+        );
+    }
+}
+
 // A media URL comes from TIDAL's answer or from a plugin. One naming a sign-in host, or a malformed
 // TIDAL host, is refused before any connection: nothing listens at these names here.
 #[tokio::test]

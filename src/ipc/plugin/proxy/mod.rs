@@ -86,10 +86,9 @@ async fn handle_proxy_head(query_id: i64, url: PermittedUrl) {
     match result {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let content_length = resp.content_length().unwrap_or(0);
             let json = serde_json::json!({
                 "status": status,
-                "contentLength": content_length,
+                "contentLength": resp.declared_length(),
             });
             ipc_callback_ok(&callback, &json.to_string());
         }

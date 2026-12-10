@@ -539,6 +539,42 @@ impl PluginResponse {
     pub(crate) async fn body(self, max: usize) -> Result<Vec<u8>, super::ReadFault> {
         super::read_capped(self.0, max).await
     }
+
+    /// The size the response declares (see [`declared_length`]). For a HEAD, `content_length()`
+    /// would count the body this client reads, which is always empty.
+    pub(crate) fn declared_length(&self) -> Option<u64> {
+        declared_length(self.0.headers())
+    }
+}
+
+/// The `Content-Length` a response declares, when it is one plain number of the body's own
+/// bytes. `None` when it is missing, not `1*DIGIT`, repeated, or when a coding other than
+/// `identity` is left on the body: the number would count encoded bytes.
+fn declared_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let encoded = headers
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| {
+            value.to_str().ok().is_none_or(|codings| {
+                codings
+                    .split(',')
+                    .map(str::trim_ascii)
+                    .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+            })
+        });
+    if encoded {
+        return None;
+    }
+    let mut lengths = headers.get_all(reqwest::header::CONTENT_LENGTH).iter();
+    let length = lengths.next()?;
+    if lengths.next().is_some() {
+        return None;
+    }
+    let digits = length.to_str().ok()?.trim_ascii();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Requests Rust makes for itself (the updater). No cookie store: nothing it reaches keeps a session.
