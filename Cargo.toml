@@ -6,11 +6,11 @@ anyhow = "1.0.105"
 base16ct = { version = "1.0.0", features = ["alloc"] }
 base64 = "0.23.1"
 ed25519-dalek = "3.0.0"
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 reqwest = { version = "0.13.5", default-features = false }
 semver = "1.0.28"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 zip = { version = "9.9.0", default-features = false, features = [
   "deflate-flate2-zlib-rs",
@@ -84,12 +84,12 @@ audioadapter-buffers = "5.2.0"
 base16ct = { workspace = true }
 base64 = { workspace = true }
 cbc = "0.2.1"
-cef = { version = "158.0.0", features = ["build-util"] }
+cef = { version = "158.1.0", features = ["build-util"] }
 # Already in the graph through `cef`, at this exact version; direct only so that build.rs
 # receives `DEP_CEF_DLL_WRAPPER_CEF_DIR`. Cargo passes a `links` crate's metadata to DIRECT
 # dependents alone, and that variable is the only supported way to learn where the macOS
 # framework was unpacked: a path that carries a build-script hash and changes on rebuild.
-cef-dll-sys = "158.0.0"
+cef-dll-sys = "158.1.0"
 # Pinned to the PR #1183 merge (WASAPI/CoreAudio auto-reroute on default-device
 # change + unified Error/ErrorKind). Drop back to a crates.io release once cpal 0.18 ships.
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "c6aa4592ef07968ab6b431e62acab79c72869716", version = "0.18.0" }
@@ -102,7 +102,7 @@ fnv = "1.0.7"
 futures-util = "0.3.34"
 getrandom = { workspace = true }
 oauth2 = { version = "5.0.0", default-features = false }
-oxc = { version = "0.161.0", features = ["semantic", "transformer", "codegen"] }
+oxc = { version = "0.162.0", features = ["semantic", "transformer", "codegen"] }
 pbkdf2 = "0.13.0"
 # Already in the graph through `url`; named here to decode a path segment before
 # it is matched against the deep-link allowlist.
