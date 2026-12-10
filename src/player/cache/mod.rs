@@ -11,7 +11,7 @@ mod queue;
 mod store;
 mod stranded;
 use checkpoint::Checkpointer;
-pub(crate) use queue::{Completion, queue_change, queue_clear, queue_resize};
+pub(crate) use queue::{Completion, queue_clear, queue_resize, queue_switch};
 use stranded::Stranded;
 
 /// The cap the user picks in the settings, in whole gigabytes.

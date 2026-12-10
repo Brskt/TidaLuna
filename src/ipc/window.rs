@@ -263,7 +263,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
             crate::vprintln!("[LOGGING] Console window set to {enabled} (applies on restart)");
         }
         "settings.clear_audio_cache" => {
-            crate::player::cache::queue_clear(None);
+            crate::player::cache::queue_clear();
             crate::video::cover_cache::queue_clear();
         }
         // Not Windows-gated: crossfade rides the shared cpal path, which every

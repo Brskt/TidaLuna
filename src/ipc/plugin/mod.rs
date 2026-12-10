@@ -100,11 +100,12 @@ pub(crate) fn ipc_callback_json(cb: &IpcCallback, value: &impl serde::Serialize)
     }
 }
 
-/// Answers a cache click with the state its change left, or fails it if the change never ran.
+/// Answers a cache click with the state its change left, or fails it when the change was
+/// superseded or not applied.
 fn audio_cache_completion(callback: IpcCallback) -> crate::player::cache::Completion {
     crate::player::cache::Completion::new(move |outcome| match outcome {
         Ok(state) => ipc_callback_json(&callback, &state),
-        Err(why) => ipc_callback_err(&callback, 500, why),
+        Err(why) => ipc_callback_err(&callback, why.status(), why.phrase()),
     })
 }
 
@@ -272,14 +273,7 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             crate::state::db().post(move |_, conn| {
                 crate::settings::save_audio_cache_enabled(conn, enabled);
             });
-            crate::player::cache::queue_change(
-                crate::player::cache::Request::Switch,
-                move |cache| {
-                    cache.set_enabled(enabled);
-                    Ok(())
-                },
-                Some(audio_cache_completion(callback)),
-            );
+            crate::player::cache::queue_switch(enabled, Some(audio_cache_completion(callback)));
             crate::vprintln!("[CACHE]  Cache set to {enabled}");
         }
         "settings.set_audio_cache_size" => {

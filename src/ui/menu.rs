@@ -113,7 +113,7 @@ wrap_menu_model_delegate! {
                     // Handed off rather than run here: this delegate runs on the UI thread, and
                     // the wipe walks a sharded tree as large as the cap allows. The menu closes
                     // without waiting on the disk; the settings page hears it.
-                    crate::player::cache::queue_clear(None);
+                    crate::player::cache::queue_clear();
                     crate::video::cover_cache::queue_clear();
                 }
                 MenuCommand::OpenData => {

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 pub(crate) mod byte_cap;
+pub(crate) mod closable;
 pub(crate) mod device_name;
 pub(crate) mod fmt;
 pub(crate) mod json;
