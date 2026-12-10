@@ -9,6 +9,17 @@ use std::path::{Path, PathBuf};
 /// npm's bound on a package name.
 const MAX_LEN: usize = 214;
 
+/// A bound on the file name a native module may carry after its plugin's `{name}/`, above what
+/// any file system holds: NTFS allows 255 UTF-16 units, at most three UTF-8 bytes each, and ext4
+/// 255 bytes. It caps what a registration holds, not what the disk accepts.
+const MAX_MODULE_FILE_BYTES: usize = 3 * 255;
+
+/// Only the file part, after the last `/`, is bounded here; the plugin part is checked against the
+/// declared name, which [`PluginName`] bounds.
+pub(crate) fn module_file_fits(module: &str) -> bool {
+    module.rsplit_once('/').map_or("", |(_, file)| file).len() <= MAX_MODULE_FILE_BYTES
+}
+
 /// `name` or `@scope/name`; each part is ASCII alphanumerics, space or `._+-`, starts with an
 /// alphanumeric, ends with neither `.` nor a space (Windows drops both), has no `..` and is no
 /// device name. ASCII only, so that SQLite's `NOCASE` folds what case-blind file systems fold.

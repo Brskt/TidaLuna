@@ -7,8 +7,10 @@ use super::ipc_callback_ok;
 use super::jsrt::PassGuard;
 use super::source::{Manifest, PluginData};
 use crate::app_state::{IpcCallback, IpcMessage, with_state};
+use crate::db::DbActor;
 use crate::plugins::store::{StoredPlugin, UpdateOutcome};
 use futures_util::StreamExt as _;
+use rusqlite::Connection;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -90,7 +92,7 @@ pub(super) fn handle_plugin_update(msg: &IpcMessage, callback: IpcCallback) {
     let url = msg.arg(0).to_string();
     crate::state::rt_handle().spawn(async move {
         let pulled = match Turn::take(&url) {
-            Some(_turn) => pull(&url).await,
+            Some(_turn) => pull(&url, DbLane::Admitted(super::plugin_db::PAGE)).await,
             None => Pulled::Busy,
         };
         let json = serde_json::to_string(&pulled).unwrap_or_else(|_| "null".to_string());
@@ -132,7 +134,7 @@ async fn launch_check(url: String) {
     let Some(_turn) = Turn::take(&url) else {
         return;
     };
-    match pull(&url).await {
+    match pull(&url, DbLane::Call).await {
         Pulled::Updated { .. } => match restart_live(&url).await {
             Restarted::Yes | Restarted::NotLive => {}
             Restarted::Deferred(why) => {
@@ -183,20 +185,72 @@ impl Manifest {
     }
 }
 
+/// How [`pull`] reaches the database. A `plugin.update` is admitted against a source and refused
+/// once that source spent its allowance. The launch check waits instead: its flag is set before it
+/// runs, and a refusal would skip the plugin for the whole launch.
+#[derive(Clone, Copy)]
+enum DbLane {
+    Admitted(&'static str),
+    Call,
+}
+
+impl DbLane {
+    async fn stored(self, db: &DbActor, url: &str) -> Result<Option<StoredPlugin>, String> {
+        let key = url.to_string();
+        let read = move |plugins: &mut Connection, _: &mut Connection| {
+            crate::plugins::store::stored(plugins, &key)
+        };
+        let stored = match self {
+            Self::Admitted(source) => db
+                .read_admitted(source, url.len(), read)
+                .map_err(|refused| refused.to_string())?
+                .await
+                .map_err(|dropped| dropped.to_string())?,
+            Self::Call => {
+                let db = db.clone();
+                blocking(move || db.call(read)).await?
+            }
+        };
+        stored.map_err(|e| format!("DB error: {e}"))
+    }
+
+    /// Unweighed: its code, manifest and name are each under a cap, and the url's update turn lets
+    /// one write per url through, for a url the admitted read found installed. Weighed, code past
+    /// the byte allowance would be refused for good.
+    async fn update(
+        self,
+        db: &DbActor,
+        url: String,
+        name: String,
+        manifest: String,
+        code: String,
+        hash: String,
+    ) -> Result<UpdateOutcome, String> {
+        let write = move |plugins: &mut Connection, _: &mut Connection| {
+            crate::plugins::store::update(plugins, &url, &name, &manifest, &code, &hash)
+        };
+        let outcome = match self {
+            Self::Admitted(source) => db
+                .write_admitted(source, crate::db::UNWEIGHED, write)
+                .map_err(|refused| refused.to_string())?
+                .await
+                .map_err(|dropped| dropped.to_string())?,
+            Self::Call => {
+                let db = db.clone();
+                blocking(move || db.call(write)).await?
+            }
+        };
+        outcome.map_err(|e| format!("DB error: {e}"))
+    }
+}
+
 /// Stores the version the source serves if it may replace the stored one. Restarts nothing: the
 /// caller holds the plugin's turn and decides.
-async fn pull(url: &str) -> Pulled {
-    let read = {
-        let url = url.to_string();
-        blocking(move || {
-            crate::state::db().call_plugins(move |pc| crate::plugins::store::stored(pc, &url))
-        })
-        .await
-    };
-    let stored = match read {
-        Ok(Ok(Some(stored))) => stored,
-        Ok(Ok(None)) => return Pulled::Gone,
-        Ok(Err(e)) => return unavailable(format!("DB error: {e}")),
+async fn pull(url: &str, lane: DbLane) -> Pulled {
+    let db = crate::state::db();
+    let stored = match lane.stored(db, url).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return Pulled::Gone,
         Err(why) => return unavailable(why),
     };
     let PluginData {
@@ -233,62 +287,49 @@ async fn pull(url: &str) -> Pulled {
         }
         Err(why) => return unavailable(why),
     };
-    let outcome = {
-        let (url, name, manifest, hash) = (
+    let outcome = lane
+        .update(
+            db,
             url.to_string(),
             name.clone(),
             manifest.clone(),
+            code.clone(),
             hash.clone(),
-        );
-        blocking(move || {
-            let source = code.clone();
-            let store = move || {
-                crate::state::db().call_plugins(move |pc| {
-                    crate::plugins::store::update(pc, &url, &name, &manifest, &source, &hash)
-                })
-            };
-            let cache = &crate::plugins::transpiled::TRANSPILE_CACHE;
-            store_then_keep(store, cache, &filename, &code, &js)
-        })
-        .await
-    };
+        )
+        .await;
     match outcome {
-        Ok(Ok(UpdateOutcome::Updated)) => {
+        Ok(UpdateOutcome::Updated) => {
+            keep_transpile(filename, code, js).await;
             crate::vprintln!("[PLUGIN] Updated '{name}' from its source");
             crate::app_state::emit_ipc_event_with_args("jsrt.plugin_updated", &[url]);
             Pulled::Updated { hash, manifest }
         }
-        Ok(Ok(UpdateOutcome::UpToDate)) => Pulled::UpToDate { hash },
-        Ok(Ok(UpdateOutcome::Renamed { stored })) => refused_as(
+        Ok(UpdateOutcome::UpToDate) => Pulled::UpToDate { hash },
+        Ok(UpdateOutcome::Renamed { stored }) => refused_as(
             hash,
             format!("The source renamed '{stored}' to '{name}': reinstall it"),
         ),
-        Ok(Ok(UpdateOutcome::Gone)) => Pulled::Gone,
-        Ok(Ok(UpdateOutcome::MissingDependencies(missing))) => Pulled::Blocked {
+        Ok(UpdateOutcome::Gone) => Pulled::Gone,
+        Ok(UpdateOutcome::MissingDependencies(missing)) => Pulled::Blocked {
             reason: format!("The new version needs: {}", missing.join(", ")),
         },
-        Ok(Err(e)) => unavailable(format!("DB error: {e}")),
         Err(why) => unavailable(why),
     }
 }
 
-/// Stores a version through `store`, then keeps its transpile only if it was stored: the url has
-/// one kept file, and a refused version's js would take it from the version still running. Kept
-/// before the restart, which then skips the helper.
-fn store_then_keep(
-    store: impl FnOnce() -> rusqlite::Result<UpdateOutcome>,
-    cache: &crate::plugins::transpiled::TranspileCache,
-    filename: &str,
-    code: &str,
-    js: &str,
-) -> rusqlite::Result<UpdateOutcome> {
-    let outcome = store()?;
-    if outcome == UpdateOutcome::Updated
-        && let Err(e) = cache.put(filename, code, js)
-    {
-        crate::vprintln!("[PLUGIN] Transpile of {filename} not kept: {e}");
+/// Keeps the transpile of a version just stored, for the restart to skip the helper. A refused
+/// version's transpile is never kept: the url has one kept file, and it would replace the one of
+/// the version still running.
+async fn keep_transpile(filename: String, code: String, js: String) {
+    let kept = blocking(move || {
+        crate::plugins::transpiled::TRANSPILE_CACHE
+            .put(&filename, &code, &js)
+            .map_err(|e| format!("Transpile of {filename} not kept: {e}"))
+    })
+    .await;
+    if let Err(why) | Ok(Err(why)) = kept {
+        crate::vprintln!("[PLUGIN] {why}");
     }
-    Ok(outcome)
 }
 
 fn unavailable(reason: String) -> Pulled {

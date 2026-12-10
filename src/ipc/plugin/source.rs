@@ -1,6 +1,6 @@
 use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
 use crate::app_state::{IpcCallback, IpcMessage};
-use crate::plugins::store::StoredPlugin;
+use crate::plugins::store::{StoredPlugin, StoredVersion};
 use crate::state::{Pool, ReadFault, read_capped};
 use crate::ui::hosts::{EgressRefusal, PermittedUrl};
 use crate::util::json::{Skip, top_level_str};
@@ -66,6 +66,22 @@ pub(super) fn handle_plugin_check_hash(msg: &IpcMessage, query_id: i64, callback
         ipc_callback_err(&callback, 500, &e);
         return;
     }
+    // Admitted here, on the UI thread: a refused read parks no query and starts no task.
+    let key = url.clone();
+    let read = move |plugins: &mut rusqlite::Connection, _: &mut rusqlite::Connection| {
+        crate::plugins::store::stored_version(plugins, &key)
+    };
+    let stored = match crate::state::db().read_admitted(super::plugin_db::PAGE, url.len(), read) {
+        Ok(stored) => stored,
+        Err(refused) => {
+            ipc_callback_err(
+                &callback,
+                503,
+                &format!("plugin.check_hash refused: {refused}"),
+            );
+            return;
+        }
+    };
     let Some(cancel) = park_query(query_id, callback) else {
         return;
     };
@@ -74,13 +90,13 @@ pub(super) fn handle_plugin_check_hash(msg: &IpcMessage, query_id: i64, callback
             biased;
             // A read: the poll that gave up loses nothing, and the permit goes back at once.
             _ = cancel.cancelled() => {}
-            _ = check_hash_and_answer(&url, query_id) => {}
+            _ = check_hash_and_answer(&url, stored, query_id) => {}
         }
     });
 }
 
-async fn check_hash_and_answer(url: &str, query_id: i64) {
-    let result = served_code_hash(url).await;
+async fn check_hash_and_answer(url: &str, stored: StoredRead, query_id: i64) {
+    let result = served_code_hash(url, stored).await;
     let Some(cb) = take_ipc_callback(query_id) else {
         return;
     };
@@ -112,16 +128,16 @@ async fn pooled<T>(
     within_fetch_timeout(fetch).await
 }
 
+/// The stored version `plugin.check_hash` reads before it fetches.
+type StoredRead = crate::db::Reading<rusqlite::Result<Option<StoredVersion>>>;
+
 /// The fnv of the code the source serves, fetched as `plugin.update` fetches it. While the
 /// manifest still names the stored code, that is the fnv stored with it: no code is read.
-async fn served_code_hash(url: &str) -> Result<String, String> {
-    let key = url.to_string();
-    let stored = tokio::task::spawn_blocking(move || {
-        crate::state::db().call_plugins(move |pc| crate::plugins::store::stored_version(pc, &key))
-    })
-    .await
-    .map_err(|e| format!("spawn_blocking failed: {e}"))?
-    .map_err(|e| format!("DB error: {e}"))?;
+async fn served_code_hash(url: &str, stored: StoredRead) -> Result<String, String> {
+    let stored = stored
+        .await
+        .map_err(|dropped| dropped.to_string())?
+        .map_err(|e| format!("DB error: {e}"))?;
     let client = &*crate::state::HTTP_CLIENT_SOURCE;
     pooled(&FREE_SOURCE_FETCHES, async {
         // A manifest with no `hash` never spares the code: only the code tells a change.

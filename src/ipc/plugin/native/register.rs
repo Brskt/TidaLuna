@@ -72,6 +72,16 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         return;
     }
     let code = code.to_string();
+    // The state read below holds the name while it waits and is admitted without weight: the file
+    // part is bounded here, the plugin part by the declared name.
+    if !crate::plugins::name::module_file_fits(&name) {
+        ipc_callback_err(
+            &callback,
+            400,
+            "registerNative: the module's file name is too long",
+        );
+        return;
+    }
 
     // "DiscordRPC/discord.native.ts" -> "DiscordRPC"
     // "@scope/pkg/foo.native.ts" -> "@scope/pkg"
@@ -131,6 +141,21 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         );
         return;
     }
+
+    // Admitted before the reservation and Bun: a refusal here leaves nothing to undo, while one
+    // after `ensure_native_runtime` would start the plugin's Bun and the dropped reservation would
+    // stop it.
+    let ticket = match crate::state::db().admit(&plugin_url, crate::db::UNWEIGHED) {
+        Ok(ticket) => ticket,
+        Err(refused) => {
+            ipc_callback_err(
+                &callback,
+                503,
+                &format!("registerNative refused: {refused}"),
+            );
+            return;
+        }
+    };
 
     // Reserved before Bun is touched; a caller looping fresh module names cannot grow its module
     // table. Held for the whole registration since the ledger only writes once Bun answers;
@@ -200,41 +225,24 @@ pub(in crate::ipc::plugin) fn handle_register_native(
     // because the actor hands out both connections at once, and they keep the keys they already
     // used: the manifest by the declared name, the grants by module name and code hash together.
     crate::state::rt_handle().spawn(async move {
-        let read = tokio::task::spawn_blocking({
-            let declared = declared_name.clone();
-            let plugin = name.clone();
-            let hash = code_hash.clone();
+        // Off the UI thread (judging it stats every ancestor). A data dir inside the app's own
+        // files would hand a plugin write access to them.
+        let inside = {
             let dir = data_dir_path.clone();
-            move || {
-                // Off the UI thread (judging it stats every ancestor). A data dir inside the app's
-                // own files would hand a plugin write access to them.
-                if crate::platform::install_guard::get().is_some_and(|g| g.covers(&dir)) {
-                    return Err(StateRefusal::InsideTheApp);
-                }
-                crate::state::db().call(move |pc, sc| {
-                    // A case twin installed before names were unique in any case shares this
-                    // folder wherever the file system ignores case.
-                    if crate::plugins::store::case_twin_installed(pc, &declared) {
-                        return Err(StateRefusal::SharedByCase);
-                    }
-                    let manifest_json: String = pc
-                        .query_row(
-                            "SELECT manifest FROM plugins WHERE name = ?1 AND installed = 1",
-                            rusqlite::params![declared.as_str()],
-                            |row| row.get(0),
-                        )
-                        .unwrap_or_default();
-                    let decisions = crate::native_runtime::trust::load_trust(sc, &plugin, &hash)
-                        .map_err(StateRefusal::TrustUnreadable)?;
-                    Ok((manifest_json, decisions))
-                })
-            }
-        })
-        .await;
+            tokio::task::spawn_blocking(move || {
+                crate::platform::install_guard::get().is_some_and(|g| g.covers(&dir))
+            })
+            .await
+        };
+        let read = match inside {
+            Ok(false) => read_state(ticket, &declared_name, &name, &code_hash).await,
+            Ok(true) => Err(StateRefusal::InsideTheApp),
+            Err(e) => Err(StateRefusal::NotRead(e.to_string())),
+        };
 
         let (manifest_json, decisions) = match read {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(StateRefusal::InsideTheApp)) => {
+            Ok(pair) => pair,
+            Err(StateRefusal::InsideTheApp) => {
                 crate::verr!(
                     "[NATIVE] Refused a plugin data dir inside TidaLunar's own files: {}",
                     data_dir_path.display()
@@ -242,7 +250,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
                 ipc_callback_err(&callback, 403, "registerNative: data dir is not usable");
                 return;
             }
-            Ok(Err(StateRefusal::SharedByCase)) => {
+            Err(StateRefusal::SharedByCase) => {
                 crate::verr!(
                     "[NATIVE] Refused the data dir of {:?}: another installed plugin has the same name in another case",
                     declared_name.as_str()
@@ -256,7 +264,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
             }
             // These two refuse rather than register with no grants read: an empty map reads as
             // "nothing was ever trusted", and would re-prompt modules answered or pass refused ones.
-            Ok(Err(StateRefusal::TrustUnreadable(e))) => {
+            Err(StateRefusal::TrustUnreadable(e)) => {
                 crate::verr!("[NATIVE] Could not read the trust decisions of {name}: {e}");
                 ipc_callback_err(
                     &callback,
@@ -265,7 +273,12 @@ pub(in crate::ipc::plugin) fn handle_register_native(
                 );
                 return;
             }
-            Err(e) => {
+            // A full queue is transient, not unreadable state: the caller may ask again.
+            Err(StateRefusal::NotQueued(full)) => {
+                ipc_callback_err(&callback, 503, &format!("registerNative refused: {full}"));
+                return;
+            }
+            Err(StateRefusal::NotRead(e)) => {
                 crate::verr!("[NATIVE] registerNative state read did not run: {e}");
                 ipc_callback_err(
                     &callback,
@@ -397,37 +410,32 @@ async fn ask_trust(attempt: &mut RegisterAttempt, rows: &[Unanswered]) -> Option
         let asked = rows.to_vec();
         let clicked = answers.to_vec();
         let gate = waiting.gate();
-        // Awaited rather than posted: the dedup key below may only go once this write is
-        // committed, or a caller after it would find neither the key nor the row and prompt
-        // again. On the blocking pool: the round trip parks that pool's thread, not a worker.
-        let written = tokio::task::spawn_blocking(move || {
-            crate::state::db().call_settings(move |conn| {
-                // Checked on the actor, where an uninstall or a reinstall also runs: either
-                // abandoned the prompt first or clears the rows after. On the waiter's side, a
-                // grant read before it would be written after it.
-                if !gate.is_open() {
-                    return None;
-                }
-                // Unreadable, the store is not written: the answer applies for this session only and
-                // the next load asks again, as for a save that fails.
-                Some(
-                    save_answers(conn, &hash, &plugin, &asked, &clicked).unwrap_or_else(|e| {
-                        crate::verr!(
-                            "[NATIVE] Could not read the trust of {plugin} to save it: {e}"
-                        );
-                        clicked
-                    }),
-                )
-            })
-        })
-        .await;
-        match written {
+        // Awaited: the dedup key below may only go once this write is committed, or a later caller
+        // would find neither key nor row and prompt again. No queue a plugin filled can refuse a
+        // user's decision; the attempt bound caps how many one click queues.
+        let write = move |_: &mut rusqlite::Connection, conn: &mut rusqlite::Connection| {
+            // Checked on the actor, where an uninstall or a reinstall also runs: either
+            // abandoned the prompt first or clears the rows after. On the waiter's side, a
+            // grant read before it would be written after it.
+            if !gate.is_open() {
+                return None;
+            }
+            // Unreadable, the store is not written: the answer applies for this session only and
+            // the next load asks again, as for a save that fails.
+            Some(
+                save_answers(conn, &hash, &plugin, &asked, &clicked).unwrap_or_else(|e| {
+                    crate::verr!("[NATIVE] Could not read the trust of {plugin} to save it: {e}");
+                    clicked
+                }),
+            )
+        };
+        match crate::state::db().write_decided(write).await {
             Ok(held) => held,
-            Err(e) => {
-                // The key still goes below. A decision that never reached the disk must re-prompt,
-                // which is what losing the key produces; keeping it would dedup a later caller
-                // against a grant nothing recorded.
-                crate::verr!("[NATIVE] Trust write did not run: {e}");
+            Err(dropped) => {
+                // The actor stopped or the write panicked. The key still goes below: dropping it
+                // makes the next caller re-prompt, as an unsaved decision must; keeping it would
+                // dedup that caller against a grant nothing recorded.
+                crate::verr!("[NATIVE] Trust write did not run: {dropped}");
                 Some(answers.to_vec())
             }
         }
@@ -455,6 +463,41 @@ enum StateRefusal {
     /// Another installed plugin's name differs only by case: one folder where case is ignored.
     SharedByCase,
     TrustUnreadable(rusqlite::Error),
+    NotQueued(crate::db::QueueFull),
+    /// The read never answered: the check before it or the actor failed.
+    NotRead(String),
+}
+
+/// The manifest and the trust decisions the registration needs, read under `ticket`.
+async fn read_state(
+    ticket: crate::db::Ticket,
+    declared: &PluginName,
+    plugin: &str,
+    hash: &str,
+) -> Result<(String, Vec<crate::native_runtime::trust::TrustDecision>), StateRefusal> {
+    let (declared, plugin, hash) = (declared.clone(), plugin.to_string(), hash.to_string());
+    let reading = crate::state::db()
+        .read_with(ticket, move |pc, sc| {
+            // A case twin installed before names were unique in any case shares this folder
+            // wherever the file system ignores case.
+            if crate::plugins::store::case_twin_installed(pc, &declared) {
+                return Err(StateRefusal::SharedByCase);
+            }
+            let manifest_json: String = pc
+                .query_row(
+                    "SELECT manifest FROM plugins WHERE name = ?1 AND installed = 1",
+                    rusqlite::params![declared.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap_or_default();
+            let decisions = crate::native_runtime::trust::load_trust(sc, &plugin, &hash)
+                .map_err(StateRefusal::TrustUnreadable)?;
+            Ok((manifest_json, decisions))
+        })
+        .map_err(StateRefusal::NotQueued)?;
+    reading
+        .await
+        .map_err(|dropped| StateRefusal::NotRead(dropped.to_string()))?
 }
 
 /// One registration attempt. These values all travel together through the trust retry, and the

@@ -29,6 +29,7 @@ pub(crate) use scrub::scrub_real_tokens;
 
 use crate::app_state::{IpcCallback, IpcMessage, PendingQuery, with_state};
 use crate::db::Setting;
+use plugin_db::PAGE;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
@@ -313,16 +314,16 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             crate::vprintln!("[CACHE]  Cap set to {gb} GB");
         }
         "settings.plugin_update_at_boot" => {
-            crate::state::db().post(move |_, settings| {
-                let on = crate::settings::load_plugin_update_at_boot(settings);
-                ipc_callback_ok(&callback, &on.to_string());
+            plugin_db::answer_from_db(PAGE, msg.raw_len, callback, |_, settings| {
+                Ok(crate::settings::load_plugin_update_at_boot(settings).to_string())
             });
         }
         // The reply carries the repairs the user has not been told of (settings.db, plugins.db),
         // `null` when there are none; they stay in their stores until `settings.store_repair_ack`.
         "settings.store_repair" => {
-            crate::state::db().post(move |plugins, settings| {
-                ipc_callback_json(&callback, &crate::db::pending_repairs(plugins, settings));
+            plugin_db::answer_from_db(PAGE, msg.raw_len, callback, |plugins, settings| {
+                serde_json::to_string(&crate::db::pending_repairs(plugins, settings))
+                    .map_err(|e| e.to_string())
             });
         }
         _ => {
