@@ -6,8 +6,8 @@ use futures_util::StreamExt;
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-use super::types::{GhRelease, Manifest, UPDATER_STATE};
-use super::util::{exe_dir, fetch_gh_release, sha256_file};
+use super::types::{GhAsset, Manifest, UPDATER_STATE};
+use super::util::{exe_dir, sha256_file, update_get};
 use crate::util::byte_cap::bump_capped;
 // Extraction is zip on Windows and tar.gz on Linux; anywhere else bails before
 // it needs to vet an entry's path.
@@ -22,7 +22,11 @@ macro_rules! check_cancel {
     };
 }
 
-pub(super) async fn download_update(version: String, cancel: CancellationToken) {
+pub(super) async fn download_update(
+    version: String,
+    assets: Vec<GhAsset>,
+    cancel: CancellationToken,
+) {
     let result = download_update_inner(&version, &cancel).await;
 
     let mut state = UPDATER_STATE.lock().await;
@@ -56,17 +60,15 @@ pub(super) async fn download_update(version: String, cancel: CancellationToken) 
 
 async fn download_update_inner(
     version: &str,
+    assets: &[GhAsset],
     cancel: &CancellationToken,
 ) -> Result<(), anyhow::Error> {
     let app_dir = exe_dir().context("cannot resolve exe dir")?;
     let client = &*crate::state::CORE_CLIENT;
-
-    crate::vprintln!("[UPDATER] Fetching release {version}...");
-    let release = fetch_gh_release(client, &format!("releases/tags/{version}")).await?;
     check_cancel!(cancel);
 
     let (manifest_bytes, sig_bytes, manifest): (Bytes, Bytes, Manifest) =
-        download_manifest_and_sig(client, &release).await?;
+        download_manifest_and_sig(client, assets).await?;
     super::verify::verify_manifest_signature(&manifest_bytes, &sig_bytes)
         .context("manifest signature invalid")?;
     manifest.verify_target()?;
@@ -105,7 +107,7 @@ async fn download_update_inner(
         let (archive_name, archive_asset) = {
             let delta_name = super::delta_archive_name(version);
             let delta = if use_delta {
-                release.assets.iter().find(|a| a.name == delta_name)
+                assets.iter().find(|a| a.name == delta_name)
             } else {
                 None
             };
@@ -117,8 +119,7 @@ async fn download_update_inner(
                 None => {
                     use_delta = false;
                     let full = super::archive_name(version);
-                    let a = release
-                        .assets
+                    let a = assets
                         .iter()
                         .find(|x| x.name == full)
                         .with_context(|| format!("release missing {full}"))?;
@@ -209,11 +210,15 @@ async fn fetch_capped(
     max: u64,
     what: &str,
 ) -> Result<Bytes, anyhow::Error> {
-    let resp = client
-        .get(url)
+    let resp = update_get(client, url)
         .send()
         .await
         .with_context(|| format!("download {what}"))?;
+    // An asset removed since the check answers 404. Report that status to the user instead of
+    // parsing the body as a manifest.
+    if !resp.status().is_success() {
+        bail!("{what} download returned {}", resp.status());
+    }
     let mut buf = Vec::new();
     let mut total = 0u64;
     let mut stream = resp.bytes_stream();
@@ -227,18 +232,16 @@ async fn fetch_capped(
 
 async fn download_manifest_and_sig(
     client: &reqwest::Client,
-    release: &GhRelease,
+    assets: &[GhAsset],
 ) -> Result<(Bytes, Bytes, Manifest), anyhow::Error> {
     let manifest_name = super::manifest_name();
     let sig_name = format!("{manifest_name}.sig");
 
-    let manifest_asset = release
-        .assets
+    let manifest_asset = assets
         .iter()
         .find(|a| a.name == manifest_name)
         .with_context(|| format!("release missing {manifest_name}"))?;
-    let sig_asset = release
-        .assets
+    let sig_asset = assets
         .iter()
         .find(|a| a.name == sig_name)
         .with_context(|| format!("release missing {sig_name}"))?;
@@ -270,6 +273,10 @@ async fn download_manifest_and_sig(
 /// can reject it.
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// How long the archive's server may send nothing. Timed around each wait on the network only:
+/// a client `read_timeout` would also count a slow disk write between two reads as silence.
+const ARCHIVE_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn stream_to_file(
     client: &reqwest::Client,
     url: &str,
@@ -282,7 +289,11 @@ async fn stream_to_file(
         .unwrap_or("update");
     crate::vprintln!("[UPDATER] Downloading {name}...");
 
-    let resp = client.get(url).send().await.context("download archive")?;
+    // A timeout is returned as is, with no context over it: the user reads this message.
+    let resp = tokio::time::timeout(ARCHIVE_SILENCE, client.get(url).send())
+        .await
+        .map_err(|_| anyhow::anyhow!("the server sent no answer"))?
+        .context("download archive")?;
 
     if !resp.status().is_success() {
         bail!("archive download returned {}", resp.status());
@@ -291,7 +302,11 @@ async fn stream_to_file(
     let mut file = fs::File::create(dest).context("create archive file")?;
     let mut stream = resp.bytes_stream();
     let mut total = 0u64;
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = tokio::time::timeout(ARCHIVE_SILENCE, stream.next())
+            .await
+            .map_err(|_| anyhow::anyhow!("the server stopped sending"))?;
+        let Some(chunk) = next else { break };
         check_cancel!(cancel);
         let chunk = chunk.context("read archive chunk")?;
         total = bump_capped(total, chunk.len(), MAX_ARCHIVE_BYTES)?;

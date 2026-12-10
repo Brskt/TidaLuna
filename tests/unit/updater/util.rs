@@ -1,6 +1,6 @@
 //! Tests for `src/updater/util.rs`, attached to it by `#[path]`.
 
-use super::{is_newer, meets_min_version};
+use super::{UPDATE_REQUEST_TIMEOUT, is_newer, meets_min_version, update_get};
 
 #[test]
 fn is_newer_orders_versions() {
@@ -58,6 +58,37 @@ fn meets_min_version_orders_versions_and_fails_closed() {
             "meets_min_version({installed:?}, {floor:?})"
         );
     }
+}
+
+/// A server that sends the response head and then goes silent: only the request's own timeout ends
+/// the body read; without it a manual check would hold its place until the app restarts.
+#[tokio::test]
+async fn a_silent_update_request_ends_at_its_bound() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut head = [0u8; 2048];
+        let _ = sock.read(&mut head).await;
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nxxxxxxxxxx")
+            .await;
+        let _ = sock.flush().await;
+        std::future::pending::<()>().await;
+    });
+
+    let resp = update_get(&crate::state::CORE_CLIENT, &url)
+        .send()
+        .await
+        .expect("the fixture answers its head");
+    // Past the head the clock can go virtual; the body can only end at the bound.
+    tokio::time::pause();
+    let outcome = tokio::time::timeout(UPDATE_REQUEST_TIMEOUT * 2, resp.bytes())
+        .await
+        .expect("a silent update request must end");
+    assert!(outcome.expect_err("a silent body is an error").is_timeout());
 }
 
 /// Linux only: the sandbox-helper protocol file only exists there.

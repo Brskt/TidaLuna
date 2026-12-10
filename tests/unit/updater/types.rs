@@ -52,6 +52,7 @@ fn offer(version: &str) -> Option<UpdateInfo> {
     Some(UpdateInfo {
         version: version.to_string(),
         download_size: 42,
+        assets: Vec::new(),
     })
 }
 
@@ -356,6 +357,7 @@ fn a_check_answering_for_a_channel_since_left_is_refused() {
                 info: UpdateInfo {
                     version: "0.0.18-pre.dev.5".to_string(),
                     download_size: 42,
+                    assets: Vec::new(),
                 },
             },
             None,
@@ -411,6 +413,7 @@ fn a_check_survives_a_channel_change_that_came_back_to_its_own() {
             info: UpdateInfo {
                 version: "0.0.18-pre.dev.5".to_string(),
                 download_size: 42,
+                assets: Vec::new(),
             },
         },
         UpdateChannel::Dev,

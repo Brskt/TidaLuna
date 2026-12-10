@@ -1,16 +1,103 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use super::types::{GhRelease, Manifest};
+
+/// The time limit for one short updater request, redirects and body included; long enough for the
+/// release list over a slow link.
+pub(super) const UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A GET bounded by [`UPDATE_REQUEST_TIMEOUT`], body included. Use it for short responses only;
+/// the archive's `stream_to_file` bounds silence instead.
+pub(super) fn update_get(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    client.get(url).timeout(UPDATE_REQUEST_TIMEOUT)
+}
+
+/// The shortest pause after a refusal without `retry-after`. GitHub asks for a minute when it
+/// names no wait.
+const PAUSE_FLOOR: Duration = Duration::from_secs(60);
+/// The longest pause: the quota's window is an hour, and a clock a day off must not stretch it.
+const PAUSE_CEILING: Duration = Duration::from_secs(3600);
+
+/// Until when GitHub said to stop asking. Kept for the process only: a restart asks once more,
+/// and a refusal arms it again.
+static PAUSED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// An API request not sent because GitHub said to wait; it carries the time left and displays as
+/// a message worded for the user.
+#[derive(Debug)]
+pub(super) struct Paused(pub(super) Duration);
+
+impl std::fmt::Display for Paused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let minutes = self.0.as_secs().div_ceil(60).max(1);
+        write!(
+            f,
+            "GitHub is limiting update checks; try again in about {minutes} min"
+        )
+    }
+}
+
+impl std::error::Error for Paused {}
+
+/// How long a response tells the app to stop asking, after GitHub's rules: `retry-after` when
+/// given, else the quota's reset when none is left, else a minute; never past an hour. Only a
+/// refusal pauses: `x-ratelimit-remaining` may read 0 on one response and more on the next.
+pub(super) fn pause_for(
+    status: u16,
+    retry_after: Option<u64>,
+    remaining: Option<u64>,
+    reset_epoch: Option<u64>,
+    now_epoch: u64,
+) -> Option<Duration> {
+    if !matches!(status, 403 | 429) {
+        return None;
+    }
+    let wait = match (retry_after, remaining, reset_epoch) {
+        (Some(secs), _, _) => Duration::from_secs(secs),
+        (None, Some(0), Some(reset)) => {
+            Duration::from_secs(reset.saturating_sub(now_epoch)).max(PAUSE_FLOOR)
+        }
+        _ => PAUSE_FLOOR,
+    };
+    Some(wait.min(PAUSE_CEILING))
+}
+
+fn paused_now() -> Option<Duration> {
+    let until = *PAUSED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    until
+        .and_then(|until| until.checked_duration_since(Instant::now()))
+        .filter(|left| !left.is_zero())
+}
+
+/// A longer pause already running is kept, not shortened.
+fn pause(wait: Duration) {
+    let until = Instant::now() + wait;
+    let mut paused = PAUSED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    *paused = Some(paused.map_or(until, |held| held.max(until)));
+}
+
+fn header_u64(resp: &reqwest::Response, name: &str) -> Option<u64> {
+    resp.headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+}
 
 async fn fetch_gh_json<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     endpoint: &str,
 ) -> Result<T, anyhow::Error> {
     use anyhow::Context;
+
+    if let Some(left) = paused_now() {
+        return Err(Paused(left).into());
+    }
 
     let current_version = env!("CARGO_PKG_VERSION");
     let url = format!(
@@ -20,8 +107,7 @@ async fn fetch_gh_json<T: serde::de::DeserializeOwned>(
         endpoint
     );
 
-    let resp = client
-        .get(&url)
+    let resp = update_get(client, &url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", format!("TidaLunar/{current_version}"))
         .send()
@@ -29,18 +115,25 @@ async fn fetch_gh_json<T: serde::de::DeserializeOwned>(
         .context("fetch release")?;
 
     if !resp.status().is_success() {
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        if let Some(wait) = pause_for(
+            resp.status().as_u16(),
+            header_u64(&resp, reqwest::header::RETRY_AFTER.as_str()),
+            header_u64(&resp, "x-ratelimit-remaining"),
+            header_u64(&resp, "x-ratelimit-reset"),
+            now_epoch,
+        ) {
+            crate::vprintln!("[UPDATER] GitHub returned {}; pausing", resp.status());
+            pause(wait);
+            return Err(Paused(wait).into());
+        }
         anyhow::bail!("GitHub API returned {}", resp.status());
     }
 
     let body = resp.text().await.context("read release body")?;
     serde_json::from_str(&body).context("parse release")
-}
-
-pub(super) async fn fetch_gh_release(
-    client: &reqwest::Client,
-    endpoint: &str,
-) -> Result<GhRelease, anyhow::Error> {
-    fetch_gh_json(client, endpoint).await
 }
 
 /// The repo's release list, newest first (one page; the fork's whole history

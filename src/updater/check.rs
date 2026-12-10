@@ -1,7 +1,7 @@
 use super::UpdateChannel;
+use super::util::{Paused, detect_staged_update, dev_order_key, fetch_gh_releases, is_newer};
 use super::download::cleanup_staging;
 use super::types::{CheckOutcome, CheckSettlement, StagedVerdict, UPDATER_STATE, UpdateInfo};
-use super::util::{detect_staged_update, dev_order_key, fetch_gh_releases, is_newer};
 
 /// Check for updates from GitHub Releases on the given channel.
 ///
@@ -25,9 +25,11 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
         Ok(r) => r,
         Err(e) => {
             crate::vprintln!("[UPDATER] Failed to fetch releases: {e}");
-            return CheckOutcome::Failed {
-                reason: "Could not reach the release list".to_string(),
+            let reason = match e.downcast_ref::<Paused>() {
+                Some(paused) => paused.to_string(),
+                None => "Could not reach the release list".to_string(),
             };
+            return CheckOutcome::Failed { reason };
         }
     };
 
@@ -77,8 +79,7 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
         };
     };
 
-    let manifest_resp = match client
-        .get(&manifest_asset.browser_download_url)
+    let manifest_resp = match super::util::update_get(client, &manifest_asset.browser_download_url)
         .send()
         .await
     {
@@ -173,6 +174,7 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
         info: UpdateInfo {
             version: remote_version.to_string(),
             download_size,
+            assets: release.assets,
         },
     }
 }

@@ -187,6 +187,18 @@ pub(crate) fn handle_updater_download(
             return;
         }
 
+        // Past the refusals above, the version is the offer's: `answer_download` admits no other.
+        let Some(assets) = state
+            .last_info
+            .as_ref()
+            .filter(|info| info.version == version)
+            .map(|info| info.assets.clone())
+        else {
+            drop(state);
+            answer_refused_download(&callback, &version, DownloadRefusal::NotOnOffer);
+            return;
+        };
+
         if let UpdaterPhase::Ready(_) = &state.phase {
             cleanup_staging();
         }
@@ -195,7 +207,7 @@ pub(crate) fn handle_updater_download(
         state.phase = UpdaterPhase::Downloading(version.clone());
         state.cancel = Some(token.clone());
 
-        let handle = tokio::spawn(download_update(version, token));
+        let handle = tokio::spawn(download_update(version, assets, token));
         state.task = Some(handle);
         drop(state);
 

@@ -63,7 +63,7 @@ pub(super) struct GhRelease {
     pub(super) draft: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub(super) struct GhAsset {
     pub(super) name: String,
     pub(super) browser_download_url: String,
@@ -76,6 +76,10 @@ pub(super) struct GhAsset {
 pub(crate) struct UpdateInfo {
     pub version: String,
     pub download_size: u64,
+    /// The release's assets as the check read them; the download fetches from these instead of
+    /// querying the API again. Not sent to the page.
+    #[serde(skip)]
+    pub(super) assets: Vec<GhAsset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
