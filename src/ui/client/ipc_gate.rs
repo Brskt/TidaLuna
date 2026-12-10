@@ -1,6 +1,7 @@
 use crate::app_state::IpcMessage;
 use crate::ipc::player::handle_ipc_message;
 use crate::ipc::plugin::{handle_plugin_ipc, ipc_callback_err, ipc_callback_ok};
+use crate::plugins::outbound::MAX_MESSAGE_BYTES;
 use crate::ui::nav::PageKind;
 use cef::wrapper::message_router::BrowserSideHandler;
 use cef::*;
@@ -46,6 +47,12 @@ pub(crate) fn is_privileged_channel(channel: &str) -> bool {
         || channel == "player.parse_dash"
         || channel == "window.navigate_self"
         || channel == "window.open_url"
+}
+
+/// Whether `request` is within [`MAX_MESSAGE_BYTES`]. A larger one is refused unparsed: both
+/// ingresses parse on the UI thread.
+pub(super) fn request_fits(request: &str) -> bool {
+    request.len() <= MAX_MESSAGE_BYTES
 }
 
 /// The channel in a form safe to log. `__LunaNative.<token>` carries the capability reaching one
@@ -119,7 +126,15 @@ impl BrowserSideHandler for IpcQueryHandler {
         _persistent: bool,
         callback: Arc<Mutex<dyn cef::wrapper::message_router::BrowserSideCallback>>,
     ) -> bool {
-        if let Ok(msg) = serde_json::from_str::<IpcMessage>(request) {
+        if !request_fits(request) {
+            crate::verr!(
+                "[IPC]    Refused a {}-byte request, limit {MAX_MESSAGE_BYTES}",
+                request.len()
+            );
+            ipc_callback_err(&callback, 413, "IPC request too large");
+            return true;
+        }
+        if let Ok(msg) = IpcMessage::parse(request) {
             // Privileged channels: trusted frame only. Refuse req-resp (403); drop
             // fire-and-forget with an ack (no consumer, but the cefQuery must resolve).
             match privileged_gate(

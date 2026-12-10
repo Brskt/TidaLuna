@@ -28,6 +28,9 @@ pub(crate) struct IpcMessage {
     /// unattributed callers. Omitted from `Display` below on purpose. It must not reach the log.
     #[serde(default)]
     pub(crate) cap: Option<String>,
+    /// Bytes of the request as it arrived: what a queue holding the message is charged.
+    #[serde(skip)]
+    pub(crate) raw_len: usize,
 }
 
 impl std::fmt::Display for IpcMessage {
@@ -58,6 +61,13 @@ impl std::fmt::Display for IpcMessage {
 }
 
 impl IpcMessage {
+    /// Parses a renderer request (`cefQuery` or console bridge), recording its length in `raw_len`.
+    pub(crate) fn parse(raw: &str) -> serde_json::Result<Self> {
+        let mut msg: Self = serde_json::from_str(raw)?;
+        msg.raw_len = raw.len();
+        Ok(msg)
+    }
+
     pub(crate) fn arg(&self, index: usize) -> &str {
         self.args.get(index).and_then(|v| v.as_str()).unwrap_or("")
     }

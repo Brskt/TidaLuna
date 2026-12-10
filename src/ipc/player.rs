@@ -25,7 +25,7 @@ fn report_undelivered(command: &str, sent: anyhow::Result<()>) {
 }
 
 pub(crate) fn handle_ipc_message(request: &str) {
-    let msg: IpcMessage = match serde_json::from_str(request) {
+    let msg = match IpcMessage::parse(request) {
         Ok(m) => m,
         Err(e) => {
             // The failure, never the envelope: it is renderer-supplied and may carry a capability,

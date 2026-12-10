@@ -12,6 +12,7 @@ mod load;
 mod request;
 
 pub(super) use ipc_gate::IpcQueryHandler;
+use ipc_gate::request_fits;
 pub(crate) use ipc_gate::{is_privileged_channel, log_safe_channel};
 pub(super) use lifespan::TidalLifeSpanHandler;
 pub(crate) use load::{NEEDS_BOOT_BLOB_PURGE, POST_LOGIN_RELOADED};
@@ -298,9 +299,17 @@ wrap_display_handler! {
             if let Some(msg) = message {
                 let s = msg.to_string();
                 if let Some(json) = s.strip_prefix("__IPC__:") {
+                    if !request_fits(json) {
+                        crate::verr!(
+                            "[IPC]    Dropped a {}-byte __IPC__ console message, limit {}",
+                            json.len(),
+                            crate::plugins::outbound::MAX_MESSAGE_BYTES
+                        );
+                        return 0;
+                    }
                     // Frame-less bridge: origin can't be established: privileged
                     // channels are refused here (they must use the cefQuery router).
-                    if let Ok(parsed) = serde_json::from_str::<IpcMessage>(json)
+                    if let Ok(parsed) = IpcMessage::parse(json)
                         && is_privileged_channel(&parsed.channel)
                     {
                         crate::vprintln!(
