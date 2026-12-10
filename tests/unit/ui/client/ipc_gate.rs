@@ -1,9 +1,25 @@
 //! Tests for `src/ui/client/ipc_gate.rs`, attached to it by `#[path]`.
 
 use super::{
-    PrivilegedGate, is_invoke_channel, is_privileged_channel, privileged_gate, trusted_via_memo,
+    IpcQueryHandler, PrivilegedGate, is_invoke_channel, is_privileged_channel, privileged_gate,
+    trusted_via_memo,
 };
 use crate::ui::nav::PageKind;
+
+/// An envelope serde refuses (a lone surrogate escape) is answered 400: an "ok" would tell a
+/// caller waiting on the reply that its work was done.
+#[test]
+fn a_request_that_does_not_parse_is_refused_and_never_acked() {
+    use crate::ipc::plugin::testing::Heard;
+    use cef::wrapper::message_router::BrowserSideHandler;
+    let request = r#"{"channel":"x","args":["\ud800"],"id":"1"}"#;
+    let (callback, heard) = Heard::callback();
+    assert!(IpcQueryHandler::default().on_query_str(None, None, 1, request, false, callback));
+    assert_eq!(
+        Heard::answers(&heard),
+        [(400, "IPC request does not parse".to_owned())]
+    );
+}
 
 /// A channel left out of the list is answered "ok" before its handler runs: a clip asking for the
 /// codec would read a stale snapshot instead of waiting on the supervisor's step.

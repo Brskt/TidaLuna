@@ -184,6 +184,9 @@ impl BrowserSideHandler for IpcQueryHandler {
             }
 
             handle_ipc_message(&msg);
+        } else {
+            ipc_callback_err(&callback, 400, "IPC request does not parse");
+            return true;
         }
 
         ipc_callback_ok(&callback, "ok");
