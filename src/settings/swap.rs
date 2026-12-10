@@ -81,35 +81,58 @@ pub(crate) fn replace(path: &Path, fresh: &Connection) -> Result<PathBuf, String
 /// inside itself. What `fresh` holds is renamed into place whole; a fact written into it before
 /// the call is there exactly when the replacement is.
 pub(crate) fn replace_naming(path: &Path, fresh: &Connection, aside: &Path) -> Result<(), String> {
-    let new = beside(path, ".new");
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        match std::fs::remove_file(beside(&new, suffix)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("clear {}: {e}", beside(&new, suffix).display()));
-            }
-            _ => {}
-        }
-    }
+    let new = working_file(path);
+    clear_working_file(&new)?;
     if let Err(e) = write_whole(fresh, &new) {
         // A half-written file the next launch would only clear.
         let _ = std::fs::remove_file(&new);
         return Err(format!("write {}: {e}", new.display()));
     }
+    promote(path, &new, aside)
+}
+
+/// Where a new store is written before it is renamed over `path`.
+pub(crate) fn working_file(path: &Path) -> PathBuf {
+    beside(path, ".new")
+}
+
+/// Removes what an earlier run left at `new`, its companions included.
+pub(crate) fn clear_working_file(new: &Path) -> Result<(), String> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        match std::fs::remove_file(beside(new, suffix)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("clear {}: {e}", beside(new, suffix).display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Puts the complete store written at `new` in place of `path`, the damaged file copied to `aside`
+/// first. No connection may hold either file (Windows renames only a file no handle is open on).
+/// On failure `new` is removed and `path` keeps the old store.
+pub(crate) fn promote(path: &Path, new: &Path, aside: &Path) -> Result<(), String> {
+    // A `-wal` beside the new file holds part of it: the rename would leave that part behind.
+    if std::fs::metadata(beside(new, "-wal")).is_ok_and(|m| m.len() > 0) {
+        let _ = clear_working_file(new);
+        return Err("the new store still holds a -wal".into());
+    }
     // A `-wal` at the target would pair with the new file: it is only ever empty or absent once
     // the old connection is closed, unless another process still holds the store.
     if std::fs::metadata(beside(path, "-wal")).is_ok_and(|m| m.len() > 0) {
-        let _ = std::fs::remove_file(&new);
+        let _ = std::fs::remove_file(new);
         return Err("the damaged store still holds a -wal".into());
     }
     if let Err(e) = std::fs::copy(path, aside) {
         let _ = std::fs::remove_file(aside);
-        let _ = std::fs::remove_file(&new);
+        let _ = std::fs::remove_file(new);
         return Err(format!("copy aside: {e}"));
     }
-    if let Err(e) = std::fs::rename(&new, path) {
+    if let Err(e) = std::fs::rename(new, path) {
         // The old store stays: its copy is a backup of nothing.
         let _ = std::fs::remove_file(aside);
-        let _ = std::fs::remove_file(&new);
+        let _ = std::fs::remove_file(new);
         return Err(format!("rename over: {e}"));
     }
     prune_asides(path);

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::plugins::store::{self, PluginsReset};
+use crate::settings::fixture::damage_overflow_chain;
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
@@ -531,6 +532,75 @@ fn damage_the_wal_still_covers_is_not_a_reason_to_replace() {
         db.call_plugins(|c| crate::plugins::store::list(c).unwrap().len()),
         1
     );
+}
+
+/// A store that opens, holding a manifest whose overflow chain is broken.
+fn store_with_a_damaged_manifest(dir: &Path) -> PathBuf {
+    let path = dir.join("plugins.db");
+    let mut conn = Connection::open(&path).unwrap();
+    seed(&mut conn);
+    let manifest = "M".repeat(200_000);
+    store::install(&conn, "https://x/d", &plugin("d"), &manifest, "code", "h").unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    drop(conn);
+    damage_overflow_chain(&path, b'M');
+    path
+}
+
+/// The open reads no manifest and leaves this damage to the first uninstall: SQLite refuses to
+/// delete the row, and the dependants check of every other plugin fails on it. The launch salvages
+/// what reads instead, and the copy it keeps is named for the page.
+#[test]
+fn damage_the_open_never_read_is_salvaged_at_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_with_a_damaged_manifest(dir.path());
+
+    let db = DbActor::open(dir.path()).unwrap();
+
+    let urls = db.call_plugins(|c| {
+        store::list(c)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.url)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(urls, ["https://x/p"]);
+    assert_eq!(
+        db.call_plugins(|c| store::storage_get(c, "https://x/p", "k"))
+            .as_deref(),
+        Some("v")
+    );
+    assert!(db.call_plugins(|c| store::find_dependants(c, "p").is_ok()));
+    assert!(told_aside(&db).expect("the repair is reported").exists());
+    let told = db.call_plugins(|c| store::pending_reset(c).unwrap().unwrap());
+    assert!(told.salvaged, "the page says repaired, not emptied");
+    assert_eq!(
+        told.discarded,
+        [store::DiscardedPlugin {
+            url: "https://x/d".to_string(),
+            name: Some("d".to_string()),
+            why: "its stored entry could not be read".to_string(),
+        }]
+    );
+    assert!(companions(&path).iter().all(|n| !n.contains(".new")));
+}
+
+/// The repair writes a new file. When it cannot, the store opens as it did before any check.
+#[test]
+fn a_repair_that_cannot_be_written_leaves_the_store_as_it_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_with_a_damaged_manifest(dir.path());
+    std::fs::create_dir(beside(&path, ".new")).unwrap();
+
+    let db = DbActor::open(dir.path()).expect("a failed repair must not stop the launch");
+
+    assert!(told_aside(&db).is_none());
+    assert!(
+        db.call_plugins(|c| store::list(c).is_err()),
+        "the damage is still there"
+    );
+    assert!(companions(&path).iter().all(|n| !n.contains("corrupt")));
 }
 
 // The notice a replaced plugins.db leaves for the page: where it lives, that it survives a crash,

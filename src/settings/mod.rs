@@ -17,7 +17,7 @@ pub(crate) use store::init_schema;
 pub(crate) use store::{
     RepairNotice, acknowledge_repair_notice, corruption, is_clean, open, pending_notice,
 };
-pub(crate) use swap::{aside_name, replace_naming};
+pub(crate) use swap::{aside_name, clear_working_file, promote, replace_naming, working_file};
 
 #[cfg(test)]
 #[path = "../../tests/unit/settings/fixture.rs"]

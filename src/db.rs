@@ -391,7 +391,8 @@ fn logged_frames(conn: &Connection) -> i64 {
 /// and replaced by an empty store: plugin code is fetched again, a reinstall starts disabled, and
 /// trust decisions live in settings.db. The replacement leaves a reset notice in the new store, for the
 /// page to tell. Anything else (`BUSY`, `READONLY`, `CANTOPEN`) returns with the file untouched: a
-/// transient fault is no reason to discard what the user installed.
+/// transient fault is no reason to discard what the user installed. A file that opens is checked
+/// next: see [`check_plugins`].
 fn open_plugins(path: &Path) -> Result<Connection, OpenError> {
     let opened = Connection::open(path).and_then(|mut conn| {
         report_unclosed_run(&conn);
@@ -399,10 +400,112 @@ fn open_plugins(path: &Path) -> Result<Connection, OpenError> {
         Ok(conn)
     });
     match opened {
-        Ok(conn) => Ok(conn),
+        Ok(conn) => check_plugins(path, conn),
         Err(e) if crate::settings::corruption(&e) => replace_plugins(path, &e),
         Err(e) => Err(OpenError::sqlite(path, &e)),
     }
+}
+
+/// Damage the open never read can still stop every uninstall later: SQLite refuses to delete a row
+/// whose overflow chain is broken. A damaged index alone is rebuilt in place. Otherwise what still
+/// reads is salvaged into a new file put in place of this one, with a copy kept aside. A step that
+/// fails leaves the file as it opened, never worse than not checking.
+fn check_plugins(path: &Path, conn: Connection) -> Result<Connection, OpenError> {
+    match crate::settings::is_clean(&conn) {
+        Ok(true) => return Ok(conn),
+        Ok(false) => {}
+        Err(e) => {
+            crate::verr!("[PLUGINS] plugins.db could not be checked, it opens unchecked: {e}");
+            return Ok(conn);
+        }
+    }
+    if reindex_plugins(&conn) {
+        crate::verr!("[PLUGINS] plugins.db had a damaged index, rebuilt in place");
+        return Ok(conn);
+    }
+    let aside = crate::settings::aside_name(path);
+    let new = crate::settings::working_file(path);
+    let salvaged = salvage_plugins(&conn, &new, &aside);
+    drop(conn);
+    match salvaged.and_then(|salvage| {
+        crate::settings::promote(path, &new, &aside)?;
+        Ok(salvage)
+    }) {
+        Ok(salvage) => report_salvage(&salvage, &aside),
+        Err(why) => {
+            crate::verr!("[PLUGINS] plugins.db is damaged and could not be repaired: {why}");
+        }
+    }
+    Connection::open(path)
+        .and_then(|mut conn| crate::plugins::store::init_schema(&mut conn).map(|()| conn))
+        .map_err(|e| OpenError::sqlite(path, &e))
+}
+
+/// Whether a `REINDEX` left the store clean; a `REINDEX` that did not is rolled back.
+fn reindex_plugins(conn: &Connection) -> bool {
+    let rebuilt = conn.unchecked_transaction().and_then(|tx| {
+        if tx.execute_batch("REINDEX").is_err() || !crate::settings::is_clean(&tx).unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        tx.commit().map(|()| true)
+    });
+    rebuilt.unwrap_or(false)
+}
+
+/// Writes what still reads of `damaged` to `new`, the reset notice naming `aside` inside it. `new`
+/// is closed on return, and removed when the write failed.
+fn salvage_plugins(
+    damaged: &Connection,
+    new: &Path,
+    aside: &Path,
+) -> Result<crate::plugins::store::Salvage, String> {
+    crate::settings::clear_working_file(new)?;
+    let written = Connection::open(new).and_then(|mut out| {
+        let salvage = crate::plugins::store::salvage_into(damaged, &mut out)?;
+        crate::plugins::store::record_salvage(
+            &out,
+            &aside.to_string_lossy(),
+            &salvage.discarded,
+            salvage.is_partial(),
+        )?;
+        out.close().map_err(|(_, e)| e)?;
+        Ok(salvage)
+    });
+    written.map_err(|e| {
+        let _ = crate::settings::clear_working_file(new);
+        format!("salvage into {}: {e}", new.display())
+    })
+}
+
+fn report_salvage(salvage: &crate::plugins::store::Salvage, aside: &Path) {
+    // Debug-quoted: each url and key comes from a plugin.
+    let left_out: Vec<String> = salvage
+        .discarded
+        .iter()
+        .map(|d| format!("{:?} ({})", d.url, d.reason))
+        .chain(
+            salvage
+                .lost_storage
+                .iter()
+                .map(|(namespace, key)| format!("the value {key:?} of {namespace:?}")),
+        )
+        .collect();
+    crate::verr!(
+        "[PLUGINS] plugins.db was damaged, a copy is kept as {}; {} plugins kept, left out: {}{}",
+        aside.display(),
+        salvage.kept,
+        if left_out.is_empty() {
+            "nothing".to_string()
+        } else {
+            left_out.join(", ")
+        },
+        if salvage.complete {
+            ""
+        } else {
+            "; some rows could not be reached and are gone unnamed"
+        }
+    );
 }
 
 /// The copies an earlier reset named and the page never told of, read from the file about to be
