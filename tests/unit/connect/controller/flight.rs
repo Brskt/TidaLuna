@@ -237,6 +237,51 @@ fn pending_request(
     })
 }
 
+/// The oldest followers past the cap are evicted and answered superseded, with no failure
+/// announced.
+#[tokio::test]
+async fn a_looping_caller_holds_at_most_the_followers_cap_and_the_newest_waits() {
+    const PAST_THE_CAP: usize = 2;
+    let flights = Arc::new(ConnectFlights::new());
+    let hooks_run = Arc::new(AtomicUsize::new(0));
+    let request = || {
+        let hooks_run = hooks_run.clone();
+        pending_request(&flights, "tidal", move |_| {
+            hooks_run.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let leader = request();
+    tokio::task::yield_now().await;
+    let mut followers = Vec::new();
+    for _ in 0..MAX_FOLLOWERS + PAST_THE_CAP {
+        followers.push(request());
+        tokio::task::yield_now().await;
+    }
+    let waiting = followers.split_off(PAST_THE_CAP);
+
+    for evicted in followers {
+        let mut settled = tokio::time::timeout(Duration::from_secs(5), evicted)
+            .await
+            .expect("an evicted follower is answered")
+            .unwrap();
+        assert!(matches!(settled.result, Err(ConnectFailure::Superseded)));
+        assert!(settled.claim(), "an evicted follower answers itself");
+    }
+    tokio::task::yield_now().await;
+    assert!(!leader.is_finished());
+    assert!(
+        waiting.iter().all(|task| !task.is_finished()),
+        "the newest wait"
+    );
+
+    flights.close();
+    assert_eq!(
+        hooks_run.load(Ordering::SeqCst),
+        1 + MAX_FOLLOWERS,
+        "the exit answers those still waiting, and no evicted one twice"
+    );
+}
+
 /// At exit the runtime drops the pending requests after CEF is gone, and an abort hook that runs
 /// then posts to it. `close` has to answer each one first, once and with its role, and leave the
 /// later drop nothing to run.

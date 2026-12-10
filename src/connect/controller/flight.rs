@@ -7,6 +7,7 @@
 //! under the slot: "still the current attempt" and its install are one critical section. Nothing
 //! that holds the controller or the app state ever takes the slot.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -17,6 +18,11 @@ use super::dial::ConnectFailure;
 
 /// What a connect request ended in: whether the device already held our session (`joined`).
 pub(crate) type ConnectResult = Result<bool, ConnectFailure>;
+
+/// Requests that may wait on the attempt in flight besides its leader. Each holds a task and a
+/// renderer callback until the attempt settles, which a slow device delays; the cap bounds a
+/// looping caller.
+pub(crate) const MAX_FOLLOWERS: usize = 8;
 
 /// What the settle step decided: the answer, and whether TIDAL is told of a failure.
 pub(crate) struct Verdict {
@@ -77,12 +83,47 @@ struct Slot {
     closed: bool,
     /// The abort hook of every request still running, with its part: what `close` answers.
     hooks: Vec<(Weak<Hook>, Part)>,
+    /// Oldest first. A follower of an attempt already settled has been answered. It leaves when
+    /// newer ones push it out or its request ends.
+    followers: VecDeque<Follower>,
+}
+
+/// A request waiting on the attempt in flight, and what tells it a newer one took its place.
+struct Follower {
+    request: Weak<Hook>,
+    evicted: CancellationToken,
+}
+
+impl Slot {
+    /// Admits a follower of the attempt in flight, evicting the oldest past [`MAX_FOLLOWERS`]: the
+    /// newest request always waits, as TIDAL's `takeLatest` keeps its newest pick.
+    fn admit_follower(&mut self, hook: &Arc<Hook>) -> CancellationToken {
+        self.followers
+            .retain(|follower| follower.request.strong_count() > 0);
+        if self.followers.len() >= MAX_FOLLOWERS
+            && let Some(oldest) = self.followers.pop_front()
+        {
+            oldest.evicted.cancel();
+        }
+        let evicted = CancellationToken::new();
+        self.followers.push_back(Follower {
+            request: Arc::downgrade(hook),
+            evicted: evicted.clone(),
+        });
+        evicted
+    }
 }
 
 /// The role a request takes in the attempt for its device.
 enum Join {
-    Lead { id: u64, cancel: Arc<Cancel> },
-    Follow(watch::Receiver<Option<ConnectResult>>),
+    Lead {
+        id: u64,
+        cancel: Arc<Cancel>,
+    },
+    Follow {
+        done: watch::Receiver<Option<ConnectResult>>,
+        evicted: CancellationToken,
+    },
     Closed,
 }
 
@@ -186,6 +227,7 @@ impl ConnectFlights {
                 flight: None,
                 closed: false,
                 hooks: Vec::new(),
+                followers: VecDeque::new(),
             }),
         }
     }
@@ -211,13 +253,13 @@ impl ConnectFlights {
                     part: Part::Follower,
                 },
             },
-            Join::Follow(done) => {
+            Join::Follow { done, evicted } => {
                 let armed = Armed {
                     hook,
                     part: Part::Follower,
                 };
                 Settled {
-                    result: wait_for(done).await,
+                    result: wait_for(done, evicted).await,
                     announce: false,
                     armed,
                 }
@@ -254,7 +296,8 @@ impl ConnectFlights {
             if flight.fullname == fullname {
                 let done = flight.done.subscribe();
                 slot.hooks.push((Arc::downgrade(hook), Part::Follower));
-                return Join::Follow(done);
+                let evicted = slot.admit_follower(hook);
+                return Join::Follow { done, evicted };
             }
             // The older request loses: its waiters are answered here, its leader wakes on `cancel`.
             flight.cancel.fire(ConnectFailure::Superseded);
@@ -354,10 +397,19 @@ impl ConnectFlights {
     }
 }
 
-async fn wait_for(mut done: watch::Receiver<Option<ConnectResult>>) -> ConnectResult {
-    match done.wait_for(Option::is_some).await {
-        Ok(settled) => settled.clone().unwrap_or(Err(ConnectFailure::Aborted)),
-        Err(_) => Err(ConnectFailure::Aborted),
+/// The attempt's answer, or `Superseded` once newer requests evicted this one. An answer that
+/// comes with the eviction wins: it is the truer of the two.
+async fn wait_for(
+    mut done: watch::Receiver<Option<ConnectResult>>,
+    evicted: CancellationToken,
+) -> ConnectResult {
+    tokio::select! {
+        biased;
+        settled = done.wait_for(Option::is_some) => match settled {
+            Ok(settled) => settled.clone().unwrap_or(Err(ConnectFailure::Aborted)),
+            Err(_) => Err(ConnectFailure::Aborted),
+        },
+        () = evicted.cancelled() => Err(ConnectFailure::Superseded),
     }
 }
 
