@@ -222,7 +222,7 @@ pub(crate) fn install(
     code: &str,
     hash: &str,
 ) -> Result<(), String> {
-    if is_name_taken(conn, name, url) {
+    if is_name_taken(conn, name, url).map_err(|e| format!("DB error: {e}"))? {
         return Err(format!(
             "Plugin '{name}' already installed at a different URL. Uninstall it first."
         ));
@@ -528,28 +528,49 @@ pub(crate) fn get_name_by_url(conn: &mut Connection, url: &str) -> Option<String
 
 /// Check if another installed plugin (different URL) already has this name. Case is ignored:
 /// Windows and macOS give `Foo` and `foo` one data dir (each would read the other's data).
-pub(crate) fn is_name_taken(conn: &Connection, name: &PluginName, exclude_url: &str) -> bool {
+/// A failed read is an error, never "free": the table has no unique name to refuse the insert.
+pub(crate) fn is_name_taken(
+    conn: &Connection,
+    name: &PluginName,
+    exclude_url: &str,
+) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) FROM plugins
          WHERE name = ?1 COLLATE NOCASE AND url != ?2 AND installed = 1",
         params![name.as_str(), exclude_url],
         |row| row.get::<_, i32>(0),
     )
-    .unwrap_or(0)
-        > 0
+    .map(|count| count > 0)
 }
 
 /// Another installed plugin whose name differs from `name` by case only: a pair installed before
 /// `is_name_taken` ignored case. Read where a data dir is handed out, which such a pair would share.
-pub(crate) fn case_twin_installed(conn: &mut Connection, name: &PluginName) -> bool {
+pub(crate) fn case_twin_installed(
+    conn: &mut Connection,
+    name: &PluginName,
+) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) FROM plugins
          WHERE name = ?1 COLLATE NOCASE AND name != ?1 AND installed = 1",
         params![name.as_str()],
         |row| row.get::<_, i32>(0),
     )
-    .unwrap_or(0)
-        > 0
+    .map(|count| count > 0)
+}
+
+/// The manifest of the installed plugin named `name`, `None` when there is no such row. A read
+/// that fails is an `Err`, never an empty manifest.
+pub(crate) fn manifest_of(
+    conn: &mut Connection,
+    name: &PluginName,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension as _;
+    conn.query_row(
+        "SELECT manifest FROM plugins WHERE name = ?1 AND installed = 1",
+        params![name.as_str()],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 pub(crate) struct EnabledPlugin {

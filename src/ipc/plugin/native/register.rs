@@ -240,7 +240,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
             Err(e) => Err(StateRefusal::NotRead(e.to_string())),
         };
 
-        let (manifest_json, decisions) = match read {
+        let (manifest, decisions) = match read {
             Ok(pair) => pair,
             Err(StateRefusal::InsideTheApp) => {
                 crate::verr!(
@@ -259,6 +259,20 @@ pub(in crate::ipc::plugin) fn handle_register_native(
                     &callback,
                     403,
                     "registerNative: another installed plugin has this name in another case",
+                );
+                return;
+            }
+            // Without an answer, a case twin could share this folder unseen: the folder is not
+            // handed out.
+            Err(StateRefusal::TwinUnreadable(e)) => {
+                crate::verr!(
+                    "[NATIVE] Could not check {:?} for a case twin: {e}",
+                    declared_name.as_str()
+                );
+                ipc_callback_err(
+                    &callback,
+                    500,
+                    "registerNative: could not read plugin state",
                 );
                 return;
             }
@@ -288,6 +302,17 @@ pub(in crate::ipc::plugin) fn handle_register_native(
                 return;
             }
         };
+        // Only the trust dialog shows the manifest, and its author block is the plugin's own
+        // claim: an unreadable manifest leaves that block out, with the reason in the log.
+        let manifest_json = manifest
+            .unwrap_or_else(|e| {
+                crate::verr!(
+                    "[NATIVE] Could not read the manifest of {:?}: {e}",
+                    declared_name.as_str()
+                );
+                None
+            })
+            .unwrap_or_default();
         let trust_grants =
             TrustGrants::from_decisions(decisions.into_iter().map(|d| (d.module, d.granted)));
 
@@ -462,37 +487,41 @@ enum StateRefusal {
     InsideTheApp,
     /// Another installed plugin's name differs only by case: one folder where case is ignored.
     SharedByCase,
+    /// The check for a case twin could not read the store.
+    TwinUnreadable(rusqlite::Error),
     TrustUnreadable(rusqlite::Error),
     NotQueued(crate::db::QueueFull),
     /// The read never answered: the check before it or the actor failed.
     NotRead(String),
 }
 
-/// The manifest and the trust decisions the registration needs, read under `ticket`.
+/// Reads, under `ticket`, the manifest and the trust decisions the registration needs.
 async fn read_state(
     ticket: crate::db::Ticket,
     declared: &PluginName,
     plugin: &str,
     hash: &str,
-) -> Result<(String, Vec<crate::native_runtime::trust::TrustDecision>), StateRefusal> {
+) -> Result<
+    (
+        rusqlite::Result<Option<String>>,
+        Vec<crate::native_runtime::trust::TrustDecision>,
+    ),
+    StateRefusal,
+> {
     let (declared, plugin, hash) = (declared.clone(), plugin.to_string(), hash.to_string());
     let reading = crate::state::db()
         .read_with(ticket, move |pc, sc| {
             // A case twin installed before names were unique in any case shares this folder
             // wherever the file system ignores case.
-            if crate::plugins::store::case_twin_installed(pc, &declared) {
+            if crate::plugins::store::case_twin_installed(pc, &declared)
+                .map_err(StateRefusal::TwinUnreadable)?
+            {
                 return Err(StateRefusal::SharedByCase);
             }
-            let manifest_json: String = pc
-                .query_row(
-                    "SELECT manifest FROM plugins WHERE name = ?1 AND installed = 1",
-                    rusqlite::params![declared.as_str()],
-                    |row| row.get(0),
-                )
-                .unwrap_or_default();
+            let manifest = crate::plugins::store::manifest_of(pc, &declared);
             let decisions = crate::native_runtime::trust::load_trust(sc, &plugin, &hash)
                 .map_err(StateRefusal::TrustUnreadable)?;
-            Ok((manifest_json, decisions))
+            Ok((manifest, decisions))
         })
         .map_err(StateRefusal::NotQueued)?;
     reading

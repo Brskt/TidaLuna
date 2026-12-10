@@ -33,8 +33,9 @@ pub(crate) fn parse_luna_meta(manifest: &str) -> Result<Option<LunaMeta>, String
 }
 
 /// Return names of installed plugins that depend on `plugin_name`.
-/// Fail-closed: if any installed manifest has an invalid `luna` field, returns Err
-/// (we cannot guarantee the plugin isn't a dependant -> block the operation).
+/// Fail-closed: if any other installed row cannot be read, or its manifest has an invalid `luna`
+/// field, returns Err (we cannot guarantee the plugin isn't a dependant -> block the operation).
+/// The plugin's own row is not scanned: damaged, it would block its own removal for good.
 pub(crate) fn find_dependants(
     conn: &mut Connection,
     plugin_name: &str,
@@ -43,7 +44,7 @@ pub(crate) fn find_dependants(
 }
 
 /// Return names of installed AND enabled plugins that depend on `plugin_name`.
-/// Fail-closed on invalid manifests.
+/// Fail-closed on unreadable rows and invalid manifests, as [`find_dependants`].
 pub(crate) fn find_enabled_dependants(
     conn: &mut Connection,
     plugin_name: &str,
@@ -57,18 +58,18 @@ fn find_dependants_inner(
     enabled_only: bool,
 ) -> Result<Vec<String>, String> {
     let sql = if enabled_only {
-        "SELECT name, manifest FROM plugins WHERE installed = 1 AND enabled = 1"
+        "SELECT name, manifest FROM plugins WHERE installed = 1 AND enabled = 1 AND name != ?1"
     } else {
-        "SELECT name, manifest FROM plugins WHERE installed = 1"
+        "SELECT name, manifest FROM plugins WHERE installed = 1 AND name != ?1"
     };
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| format!("Failed to query plugins: {e}"))?;
     let rows: Vec<(String, String)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map(params![plugin_name], |row| Ok((row.get(0)?, row.get(1)?)))
         .map_err(|e| format!("Failed to query plugins: {e}"))?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|e| format!("Failed to read plugins: {e}"))?;
 
     let mut dependants = Vec::new();
     for (name, manifest) in &rows {
