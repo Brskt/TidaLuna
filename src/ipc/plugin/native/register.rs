@@ -158,7 +158,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
     };
 
     // Reserved before Bun is touched; a caller looping fresh module names cannot grow its module
-    // table. Held for the whole registration since the ledger only writes once Bun answers;
+    // table. Held for the whole registration: the ledger only writes once Bun answers, and
     // unawaited concurrent calls would otherwise all pass the check first.
     let reservation = match PendingRegistration::reserve(&name, &declared_name) {
         Ok(reservation) => reservation,
@@ -537,8 +537,8 @@ struct RegisterAttempt {
     trust_grants: TrustGrants,
     manifest_json: String,
     data_dir: String,
-    /// The plugin this attempt was admitted for, and which load of it. Re-read at the mint, since
-    /// admission happened before an unbounded wait.
+    /// The plugin this attempt was admitted for, and which load of it. Admission came before an
+    /// unbounded wait: the mint checks this load is still the plugin's current one.
     plugin_url: String,
     load_id: u64,
     /// What the load's ack watchdog reads, while the load still waits on its ack.
