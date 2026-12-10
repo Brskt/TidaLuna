@@ -16,8 +16,6 @@
 //! let _conn = server.accept().await;  // wait for the SUT to dial in, and keep it open
 //! ```
 
-#![cfg(test)]
-
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
