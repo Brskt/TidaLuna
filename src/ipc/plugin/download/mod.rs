@@ -77,8 +77,10 @@ struct Request {
     #[serde(rename = "encryptionType", default)]
     encryption_type: String,
     path: String,
+    // Kept as text and read once the download is admitted: a waiting request holds the bytes the
+    // queue counted for it, never a tree.
     #[serde(default)]
-    tags: Option<serde_json::Value>,
+    tags: Option<Box<serde_json::value::RawValue>>,
 }
 
 pub(super) fn handle_download(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
@@ -266,8 +268,8 @@ async fn run(
     // Read before the first byte: the tags go at the head of the file. `codecs` calls real FLAC
     // non-FLAC (why upstream dropped the check) and BTS does carry AAC: the container decides, and
     // a non-FLAC BTS stream is written through untagged rather than failing the download.
-    let tags = match req.tags.as_ref() {
-        Some(meta) => Some(read_tags(Some(meta)).await),
+    let tags = match req.tags.as_deref() {
+        Some(meta) => Some(read_tags(meta).await?),
         None => None,
     };
     let form = if req.manifest_mime_type == DASH_MIME {

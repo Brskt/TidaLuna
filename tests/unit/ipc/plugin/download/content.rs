@@ -155,3 +155,42 @@ fn a_body_that_only_dresses_up_as_an_audio_container_is_refused() {
         assert!(!is_audio_container(&body), "{what}");
     }
 }
+
+fn comments_of(json: &str) -> Vec<(String, String)> {
+    serde_json::from_str::<TagMeta>(json).unwrap().comments()
+}
+
+/// A plugin's tags reach the file as text fields only: every other shape is left out, nested or
+/// not, and unknown keys cost nothing.
+#[test]
+fn tags_keep_text_and_drop_every_other_shape() {
+    let comments = comments_of(
+        r#"{"tags":{"title":"T","artist":["A",1,[2],{"x":[3]},"","B"],"genres":"G","bpm":120,"n":null,"o":{"k":[{}]},"e":"","bad=name":"x"},"extra":[{"":0}]}"#,
+    );
+    assert_eq!(
+        comments,
+        [
+            ("ARTIST", "A"),
+            ("ARTIST", "B"),
+            ("GENRE", "G"),
+            ("TITLE", "T")
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+}
+
+/// A `tags` or `coverUrl` of the wrong type reads as empty, never refused: a download with odd tags
+/// still writes the track.
+#[test]
+fn wrong_container_types_read_as_nothing() {
+    for json in [
+        r#"{"tags":5,"coverUrl":5}"#,
+        r#"{"tags":[{"a":"b"}],"coverUrl":["x"]}"#,
+        r#"{"tags":"x","coverUrl":{"a":1}}"#,
+        r#"{"tags":null,"coverUrl":null}"#,
+    ] {
+        let meta: TagMeta = serde_json::from_str(json).unwrap();
+        assert!(meta.cover_url.is_none(), "{json}");
+        assert!(meta.comments().is_empty(), "{json}");
+    }
+}

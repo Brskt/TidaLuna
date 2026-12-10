@@ -1,5 +1,10 @@
 use super::net::fetch_cover;
 use crate::audio::flac_tags::Picture;
+use anyhow::Context;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::collections::BTreeMap;
+use std::fmt;
 
 /// What a body's first bytes say it is. Judged on bytes, never the file name: `fileExtension()`
 /// answers `flac` for every BTS manifest including AAC, which arrives as ISO-BMFF.
@@ -143,47 +148,190 @@ fn vorbis_field(key: &str) -> String {
     key.to_uppercase()
 }
 
-/// A cover that cannot be fetched is logged and skipped: the track is still worth writing.
-pub(super) async fn read_tags(
-    meta: Option<&serde_json::Value>,
-) -> (Vec<(String, String)>, Option<Picture>) {
-    let Some(meta) = meta else {
-        return (Vec::new(), None);
-    };
+/// One tag value as the renderer sends it. Text and lists of texts are kept, any other shape is
+/// named for the log and dropped without a tree behind it.
+enum Field {
+    Text(String),
+    /// Empty and non-text items are already left out.
+    List(Vec<String>),
+    Null,
+    Other(&'static str),
+}
 
-    let mut comments = Vec::new();
-    if let Some(fields) = meta.get("tags").and_then(|t| t.as_object()) {
-        for (key, value) in fields {
-            let field = vorbis_field(key);
+struct FieldVisitor;
+
+impl<'de> Visitor<'de> for FieldVisitor {
+    type Value = Field;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Field, E> {
+        Ok(Field::Text(text.to_owned()))
+    }
+
+    fn visit_string<E>(self, text: String) -> Result<Field, E> {
+        Ok(Field::Text(text))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Field, E> {
+        Ok(Field::Other("a boolean"))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Field, E> {
+        Ok(Field::Other("a number"))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Field, E> {
+        Ok(Field::Other("a number"))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Field, E> {
+        Ok(Field::Other("a number"))
+    }
+
+    fn visit_unit<E>(self) -> Result<Field, E> {
+        Ok(Field::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Field, A::Error> {
+        let mut texts = Vec::new();
+        while let Some(item) = seq.next_element::<Field>()? {
+            if let Field::Text(text) = item
+                && !text.is_empty()
+            {
+                texts.push(text);
+            }
+        }
+        Ok(Field::List(texts))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Field, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Field::Other("an object"))
+    }
+}
+
+/// Hand-written: an untagged enum would first copy the whole value into a tree to pick a variant.
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Field, D::Error> {
+        deserializer.deserialize_any(FieldVisitor)
+    }
+}
+
+/// The object holding the fields. Any other shape is drained without a tree.
+struct FieldsVisitor;
+
+impl<'de> Visitor<'de> for FieldsVisitor {
+    type Value = BTreeMap<String, Field>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(BTreeMap::new())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(BTreeMap::new())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(BTreeMap::new())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(BTreeMap::new())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(BTreeMap::new())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(BTreeMap::new())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(BTreeMap::new())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = BTreeMap::new();
+        while let Some((key, value)) = map.next_entry::<String, Field>()? {
+            fields.insert(key, value);
+        }
+        Ok(fields)
+    }
+}
+
+/// A `tags` value that is not an object reads as no fields.
+fn fields_only<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Field>, D::Error> {
+    deserializer.deserialize_any(FieldsVisitor)
+}
+
+/// A `coverUrl` that is not a string reads as no cover.
+fn text_only<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    match Field::deserialize(deserializer)? {
+        Field::Text(url) => Ok(Some(url)),
+        _ => Ok(None),
+    }
+}
+
+/// What `plugin.download` reads out of the `tags` it is sent: the Vorbis fields and the cover url.
+/// A `serde_json::Value` here would let a plugin build a tree many times the size of its text.
+#[derive(Deserialize)]
+struct TagMeta {
+    #[serde(default, deserialize_with = "fields_only")]
+    tags: BTreeMap<String, Field>,
+    #[serde(rename = "coverUrl", default, deserialize_with = "text_only")]
+    cover_url: Option<String>,
+}
+
+impl TagMeta {
+    fn comments(self) -> Vec<(String, String)> {
+        let mut comments = Vec::new();
+        for (key, value) in self.tags {
+            let field = vorbis_field(&key);
             if !valid_field_name(&field) {
                 crate::vprintln!("[DOWNLOAD] Skipping tag with an unusable field name {key:?}");
                 continue;
             }
             match value {
-                serde_json::Value::String(text) if !text.is_empty() => {
-                    comments.push((field, text.clone()));
-                }
+                Field::Text(text) if !text.is_empty() => comments.push((field, text)),
                 // Vorbis repeats a field for multiple values rather than joining them.
-                serde_json::Value::Array(items) => {
-                    for item in items.iter().filter_map(|i| i.as_str()) {
-                        if !item.is_empty() {
-                            comments.push((field.clone(), item.to_string()));
-                        }
-                    }
+                Field::List(texts) => {
+                    comments.extend(texts.into_iter().map(|text| (field.clone(), text)));
                 }
-                serde_json::Value::Null => {}
-                other => {
-                    crate::vprintln2!("[DOWNLOAD] Skipping tag {field} of unusable shape: {other}")
+                Field::Null => {}
+                Field::Text(_) => {
+                    crate::vprintln2!("[DOWNLOAD] Skipping tag {field} of unusable shape: \"\"")
+                }
+                Field::Other(shape) => {
+                    crate::vprintln2!("[DOWNLOAD] Skipping tag {field} of unusable shape: {shape}")
                 }
             }
         }
+        comments
     }
+}
 
-    let picture = match meta.get("coverUrl").and_then(|u| u.as_str()) {
+/// A cover that cannot be fetched is logged and skipped: the track is still worth writing.
+/// A `meta` that is a number or a string fails the download.
+pub(super) async fn read_tags(
+    meta: &serde_json::value::RawValue,
+) -> anyhow::Result<(Vec<(String, String)>, Option<Picture>)> {
+    let meta: TagMeta = serde_json::from_str(meta.get()).context("bad download tags")?;
+    let picture = match meta.cover_url.as_deref() {
         Some(url) if !url.is_empty() => fetch_cover(url).await,
         _ => None,
     };
-    (comments, picture)
+    Ok((meta.comments(), picture))
 }
 
 #[cfg(test)]
