@@ -22,6 +22,7 @@ use crate::connect::controller::server_info::{
 use crate::connect::controller::session::ControllerSessionEvent;
 use crate::connect::types::{Hearing, Notice, Payload, ServerInfo, controller_notification};
 use crate::connect::ws::client::WsClient;
+use crate::connect::ws::send_error::SendError;
 use crate::ipc::plugin::{ipc_callback_err, ipc_callback_ok};
 use crate::platform::secure_store::StoredTokenState;
 
@@ -163,21 +164,21 @@ async fn await_delivery(
     ctrl: &Mutex<TidalConnectController>,
     queued: Queued,
     timeout: Duration,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, SendError> {
     match queued.reply.wait(timeout).await {
         Ok(response) => Ok(response),
         Err(e) => {
             ctrl.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .release_server_info(&queued.delivery);
-            Err(e.to_string())
+            Err(e)
         }
     }
 }
 
 /// `await_delivery` on the app's controller.
-async fn await_queued(queued: Queued) -> Result<serde_json::Value, String> {
-    let ctrl = existing_controller().ok_or_else(|| "Not connected".to_string())?;
+async fn await_queued(queued: Queued) -> Result<serde_json::Value, SendError> {
+    let ctrl = existing_controller().ok_or(SendError::NoSession)?;
     await_delivery(&ctrl, queued, CMD_TIMEOUT).await
 }
 
@@ -218,7 +219,7 @@ pub(super) fn answer_queued(queued: Queued, callback: IpcCallback) {
         let answer = match await_queued(queued).await {
             Ok(response) => serde_json::to_string(&response).unwrap_or_default(),
             Err(e) => {
-                ipc_callback_err(&callback, 500, &e);
+                ipc_callback_err(&callback, e.status(), &e.to_string());
                 return;
             }
         };
@@ -241,11 +242,9 @@ pub(super) fn send_device_cmd_simple(command: &'static str, callback: IpcCallbac
     send_device_cmd(serde_json::json!({"command": command}), callback);
 }
 
-async fn run_device_cmd(cmd: serde_json::Value) -> Result<serde_json::Value, String> {
-    let ws = get_session_ws().ok_or_else(|| "Not connected".to_string())?;
-    ws.send_command(cmd, CMD_TIMEOUT)
-        .await
-        .map_err(|e| e.to_string())
+async fn run_device_cmd(cmd: serde_json::Value) -> Result<serde_json::Value, SendError> {
+    let ws = get_session_ws().ok_or(SendError::NoSession)?;
+    ws.send_command(cmd, CMD_TIMEOUT).await
 }
 
 pub(super) fn send_device_cmd(cmd: serde_json::Value, callback: IpcCallback) {
@@ -256,7 +255,7 @@ pub(super) fn send_device_cmd(cmd: serde_json::Value, callback: IpcCallback) {
                     let json = serde_json::to_string(&response).unwrap_or_default();
                     ipc_callback_ok(&callback, &json);
                 }
-                Err(e) => ipc_callback_err(&callback, 500, &e),
+                Err(e) => ipc_callback_err(&callback, e.status(), &e.to_string()),
             }
         });
     } else {

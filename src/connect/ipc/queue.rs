@@ -66,6 +66,6 @@ pub(super) fn update_quality(msg: &IpcMessage, callback: IpcCallback) {
         ServerInfoClaim::Held => ipc_callback_ok(&callback, "\"ok\""),
         ServerInfoClaim::NoSession => send_device_cmd(handout.command, callback),
         ServerInfoClaim::Queued(queued) => answer_queued(queued, callback),
-        ServerInfoClaim::Failed(e) => ipc_callback_err(&callback, 500, &e),
+        ServerInfoClaim::Failed(e) => ipc_callback_err(&callback, e.status(), &e.to_string()),
     }
 }

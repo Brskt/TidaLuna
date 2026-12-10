@@ -53,6 +53,44 @@ async fn disconnecting_announces_the_end_only_when_one_is_owed() {
     assert!(!ended(&mut idle), "nothing was ever announced");
 }
 
+/// One end per call would crowd the heartbeat's Pings out of the write queue. A session moved to a
+/// new socket ends anew.
+#[tokio::test]
+async fn a_looping_disconnect_queues_one_end_of_each_kind_per_socket() {
+    let mut server = crate::connect::testing::MockWsServer::new().await.unwrap();
+    let (mut ctrl, _first) = live_on("id", &mut server).await;
+    let session = ctrl.session.as_mut().expect("a live session");
+    assert!(matches!(session.queue_end(false), EndQueue::Queued));
+    for _ in 0..3 {
+        assert!(matches!(session.queue_end(false), EndQueue::AlreadyQueued));
+    }
+    assert!(matches!(session.queue_end(true), EndQueue::Queued));
+
+    let plan = ctrl.resume_plan("d").expect("a live session has a plan");
+    let (ws, _second) = dial(&mut server).await;
+    if let Err(failure) = ctrl.adopt_resumed(ws, &device("d"), &plan) {
+        panic!("{}", failure.message());
+    }
+    let session = ctrl.session.as_mut().expect("the session moved");
+    assert!(matches!(session.queue_end(false), EndQueue::Queued));
+}
+
+#[tokio::test]
+async fn an_end_the_queue_refused_goes_out_once_there_is_room() {
+    let (ws, mut queue) = WsClient::stalled();
+    while ws
+        .queue_raw(serde_json::json!({ "command": "filler" }))
+        .is_ok()
+    {}
+    let (mut session, _) =
+        ControllerSession::started(Arc::new(ws), 1, device("d"), "s".into(), false);
+    assert!(matches!(session.queue_end(false), EndQueue::Lost(_)));
+
+    while queue.try_recv().is_ok() {}
+
+    assert!(matches!(session.queue_end(false), EndQueue::Queued));
+}
+
 /// A socket dialled to `server`, kept open by the connection it returns.
 async fn dial(
     server: &mut crate::connect::testing::MockWsServer,

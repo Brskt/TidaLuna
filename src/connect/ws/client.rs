@@ -8,9 +8,11 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::connect::consts;
 use crate::connect::ws::budget::{InboundBudget, Share};
 use crate::connect::ws::close::{CLOSE_DEADLINE, ReadEnd, answer_close, read_to_end};
-use crate::connect::ws::pending::{PendingRequests, Resolution};
+use crate::connect::ws::pending::{PendingRequests, Registered, Resolution};
+use crate::connect::ws::send_error::{Full, SendError};
 
 type WsRead = futures_util::stream::SplitStream<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
@@ -42,6 +44,24 @@ impl WsClientEvent {
     }
 }
 
+#[cfg(test)]
+impl WsClient {
+    /// A connected client whose writer never runs: its queue fills until the test reads it. Needs a
+    /// runtime, for the heartbeat handle it holds.
+    pub(crate) fn stalled() -> (Self, mpsc::Receiver<WsMessage>) {
+        let (write_tx, write_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
+        let client = Self {
+            write_tx,
+            pending: Arc::new(PendingRequests::new()),
+            connected: Arc::new(AtomicBool::new(true)),
+            cancel: CancellationToken::new(),
+            closing: CancellationToken::new(),
+            _heartbeat_task: AbortOnDropHandle::new(tokio::spawn(async {})),
+        };
+        (client, write_rx)
+    }
+}
+
 /// Cap on a frame from a device. A device only notifies (one track's metadata, a server error's
 /// body), and parsed, a frame weighs up to 105 times its text.
 const MAX_DEVICE_FRAME_BYTES: usize = 256 * 1024;
@@ -54,22 +74,27 @@ const DEVICE_INBOUND_BUDGET_BYTES: usize = MAX_DEVICE_FRAME_BYTES;
 /// caller for the OS connect timeout. Half of what a command then gets (`CMD_TIMEOUT`).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+const WRITE_QUEUE_CAPACITY: usize = 64;
+
+/// Places on the write queue that commands never take, kept free for the Pings queued before the
+/// heartbeat's verdict and for one end session per `stopCasting` value.
+const RESERVED_FRAMES: usize = consts::MAX_UNANSWERED_PINGS as usize + 2;
+
+const _: () = assert!(RESERVED_FRAMES < WRITE_QUEUE_CAPACITY);
+
 /// The answer to a command already on the write queue.
 pub(crate) struct PendingReply {
-    request_id: u32,
     rx: tokio::sync::oneshot::Receiver<serde_json::Value>,
-    pending: Arc<PendingRequests>,
+    /// Gives the request's place back however the reply ends: answered, timed out, or dropped.
+    _place: Registered,
 }
 
 impl PendingReply {
-    pub(crate) async fn wait(self, timeout_dur: Duration) -> anyhow::Result<serde_json::Value> {
+    pub(crate) async fn wait(self, timeout_dur: Duration) -> Result<serde_json::Value, SendError> {
         match tokio::time::timeout(timeout_dur, self.rx).await {
             Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => Err(anyhow::anyhow!("Request cancelled (connection closed)")),
-            Err(_) => {
-                self.pending.remove(self.request_id);
-                Err(anyhow::anyhow!("Request timed out"))
-            }
+            Ok(Err(_)) => Err(SendError::Cancelled),
+            Err(_) => Err(SendError::TimedOut),
         }
     }
 }
@@ -132,7 +157,7 @@ impl WsClient {
         let budget = InboundBudget::new(DEVICE_INBOUND_BUDGET_BYTES, MAX_DEVICE_FRAME_BYTES)?;
         let connected = Arc::new(AtomicBool::new(true));
         let pending = Arc::new(PendingRequests::new());
-        let (write_tx, write_rx) = mpsc::channel::<WsMessage>(64);
+        let (write_tx, write_rx) = mpsc::channel::<WsMessage>(WRITE_QUEUE_CAPACITY);
         let cancel = CancellationToken::new();
         let closing = CancellationToken::new();
 
@@ -198,18 +223,20 @@ impl WsClient {
     }
 
     /// Registers `command` as a request and serializes it with its requestId.
-    fn prepare(&self, mut command: serde_json::Value) -> anyhow::Result<(PendingReply, WsMessage)> {
+    fn prepare(
+        &self,
+        mut command: serde_json::Value,
+    ) -> Result<(PendingReply, WsMessage), SendError> {
         if !self.connected.load(Ordering::Relaxed) {
-            anyhow::bail!("WebSocket not connected");
+            return Err(SendError::NotConnected);
         }
-        let (request_id, rx) = self.pending.register();
-        command["requestId"] = serde_json::Value::from(request_id);
-        let reply = PendingReply {
-            request_id,
-            rx,
-            pending: self.pending.clone(),
-        };
-        // A failed serialization drops `reply`, which the registry reclaims on its next pass.
+        let (place, rx) = self
+            .pending
+            .register()
+            .ok_or(SendError::Full(Full::Registry))?;
+        command["requestId"] = serde_json::Value::from(place.id());
+        let reply = PendingReply { rx, _place: place };
+        // A failed serialization drops `reply`, which gives its place back.
         let msg = WsMessage::Text(serde_json::to_string(&command)?.into());
         Ok((reply, msg))
     }
@@ -219,53 +246,66 @@ impl WsClient {
         &self,
         command: serde_json::Value,
         timeout_dur: Duration,
-    ) -> anyhow::Result<serde_json::Value> {
+    ) -> Result<serde_json::Value, SendError> {
         let (reply, msg) = self.prepare(command)?;
-        self.write_tx
-            .send(msg)
-            .await
-            .map_err(|_| anyhow::anyhow!("WebSocket write channel closed"))?;
+        self.enqueue_command(msg)?;
         reply.wait(timeout_dur).await
     }
 
     /// Puts a command on the write queue without waiting: the caller fixes its place on the wire
     /// in a critical section of its own and awaits the answer outside it. A full queue fails the
     /// command rather than blocking.
-    pub fn queue_command(&self, command: serde_json::Value) -> anyhow::Result<PendingReply> {
+    pub fn queue_command(&self, command: serde_json::Value) -> Result<PendingReply, SendError> {
         let (reply, msg) = self.prepare(command)?;
-        self.try_enqueue(msg)?;
+        self.enqueue_command(msg)?;
         Ok(reply)
+    }
+
+    /// A command never waits for room: past the places kept for the heartbeat and the session end,
+    /// the queue refuses it.
+    fn enqueue_command(&self, msg: WsMessage) -> Result<(), SendError> {
+        let mut places = self
+            .write_tx
+            .try_reserve_many(RESERVED_FRAMES + 1)
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(()) => SendError::Full(Full::Queue),
+                mpsc::error::TrySendError::Closed(()) => SendError::Closed,
+            })?;
+        // One place carries the command; the rest are given back as `places` drops.
+        let Some(place) = places.next() else {
+            return Err(SendError::Full(Full::Queue));
+        };
+        place.send(msg);
+        Ok(())
     }
 
     /// Puts a message without requestId on the write queue without waiting, as `queue_command`
     /// does.
-    pub fn queue_raw(&self, message: serde_json::Value) -> anyhow::Result<()> {
+    pub fn queue_raw(&self, message: serde_json::Value) -> Result<(), SendError> {
         self.try_enqueue(self.raw_frame(&message)?)
     }
 
-    fn try_enqueue(&self, msg: WsMessage) -> anyhow::Result<()> {
+    fn try_enqueue(&self, msg: WsMessage) -> Result<(), SendError> {
         self.write_tx.try_send(msg).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => anyhow::anyhow!("WebSocket write queue full"),
-            mpsc::error::TrySendError::Closed(_) => {
-                anyhow::anyhow!("WebSocket write channel closed")
-            }
+            mpsc::error::TrySendError::Full(_) => SendError::Full(Full::Queue),
+            mpsc::error::TrySendError::Closed(_) => SendError::Closed,
         })
     }
 
-    fn raw_frame(&self, message: &serde_json::Value) -> anyhow::Result<WsMessage> {
+    fn raw_frame(&self, message: &serde_json::Value) -> Result<WsMessage, SendError> {
         if !self.connected.load(Ordering::Relaxed) {
-            anyhow::bail!("WebSocket not connected");
+            return Err(SendError::NotConnected);
         }
         Ok(WsMessage::Text(serde_json::to_string(message)?.into()))
     }
 
     /// Send a message without requestId (fire-and-forget, e.g. startSession).
-    pub async fn send_raw(&self, message: serde_json::Value) -> anyhow::Result<()> {
+    pub async fn send_raw(&self, message: serde_json::Value) -> Result<(), SendError> {
         let msg = self.raw_frame(&message)?;
         self.write_tx
             .send(msg)
             .await
-            .map_err(|_| anyhow::anyhow!("WebSocket write channel closed"))?;
+            .map_err(|_| SendError::Closed)?;
         Ok(())
     }
 

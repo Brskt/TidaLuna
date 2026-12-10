@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::connect::types::{MdnsDevice, SessionCommand, SessionNotification};
 use crate::connect::ws::client::WsClient;
+use crate::connect::ws::send_error::SendError;
 
 /// What the page last heard of the device's player, as it heard it. It lives in the session and
 /// ends with it: a `PLAYING` of a device the user left cannot survive to steer the next one.
@@ -45,8 +46,10 @@ pub(crate) enum ControllerSessionEvent {
 /// What became of an end session command put on the write queue.
 pub(crate) enum EndQueue {
     Queued,
+    /// The same end is queued on this socket already: a repeat tells the device nothing.
+    AlreadyQueued,
     /// The frame could not be queued (full queue, socket down, or a command that did not serialize).
-    Lost(anyhow::Error),
+    Lost(SendError),
 }
 
 /// A session to move onto a new socket, live or kept after a loss or a suspension, as it stood when
@@ -66,6 +69,9 @@ pub(crate) struct ControllerSession {
     /// The controller's `connection_gen` when `ws` was installed.
     pub(super) connection: u64,
     pub(super) playback: DevicePlayback,
+    /// The ends queued on `ws`, one per `stopCasting` value. A looping disconnect would otherwise
+    /// queue one per call, overrunning the places the write queue reserves for them.
+    ends_queued: [bool; 2],
 }
 
 impl ControllerSession {
@@ -93,23 +99,39 @@ impl ControllerSession {
             ws,
             connection,
             playback: DevicePlayback::default(),
+            ends_queued: [false; 2],
         };
         (session, event)
+    }
+
+    /// Moves the session onto `ws` at `connection` and forgets the queued ends: they were queued on
+    /// the old socket, not this one.
+    pub(super) fn move_to(&mut self, ws: Arc<WsClient>, connection: u64) {
+        self.ws = ws;
+        self.connection = connection;
+        self.ends_queued = [false; 2];
     }
 
     /// Puts the end session command on the socket's write queue, in the caller's own step: nothing
     /// is spawned; the socket can be released right after, and the command is written before its
     /// Close.
-    pub fn queue_end(&self, stop_casting: bool) -> EndQueue {
+    pub fn queue_end(&mut self, stop_casting: bool) -> EndQueue {
+        let queued = &mut self.ends_queued[usize::from(stop_casting)];
+        if *queued {
+            return EndQueue::AlreadyQueued;
+        }
         let cmd = SessionCommand::EndSession {
             session_id: self.current.session_id.clone(),
             stop_casting,
         };
         match serde_json::to_value(&cmd)
-            .map_err(anyhow::Error::from)
+            .map_err(SendError::from)
             .and_then(|command| self.ws.queue_raw(command))
         {
-            Ok(()) => EndQueue::Queued,
+            Ok(()) => {
+                *queued = true;
+                EndQueue::Queued
+            }
             Err(e) => EndQueue::Lost(e),
         }
     }

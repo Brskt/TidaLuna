@@ -46,7 +46,7 @@ pub(crate) async fn run<F, Fut>(
 
     // A peer that misses this many consecutive Pong windows is declared dead,
     // approximating `PING_TIMEOUT_MS` without coupling the wait to the cadence.
-    let max_missed = (consts::PING_TIMEOUT_MS / consts::PING_INTERVAL_MS).max(1);
+    let max_missed = consts::MAX_UNANSWERED_PINGS;
     let mut missed: u64 = 0;
 
     loop {

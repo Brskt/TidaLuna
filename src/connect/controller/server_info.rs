@@ -7,6 +7,7 @@ use crate::connect::types::{
     AuthInfo, OAuthAuthInfo, OAuthFormParameters, OAuthParameters, OAuthServerInfo, ServerInfo,
 };
 use crate::connect::ws::client::PendingReply;
+use crate::connect::ws::send_error::SendError;
 use crate::ui::nav::{HOST_API, HOST_AUTH, HOST_QUEUE, PATH_CONTENT, PATH_OAUTH_TOKEN, PATH_QUEUE};
 
 fn https(host: &str, path: &str) -> String {
@@ -83,7 +84,7 @@ pub(crate) enum ServerInfoClaim {
     /// answer does not come.
     Queued(Queued),
     /// Recorded and taken back: the frame could not be queued.
-    Failed(String),
+    Failed(SendError),
 }
 
 /// The last `updateServerInfo` delivery to the session's device. TIDAL sends one per

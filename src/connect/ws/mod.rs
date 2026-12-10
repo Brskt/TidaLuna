@@ -4,6 +4,7 @@ pub(crate) mod close;
 pub(crate) mod heartbeat;
 pub(crate) mod intake;
 pub(crate) mod pending;
+pub(crate) mod send_error;
 pub(crate) mod server;
 pub(crate) mod tls;
 pub(crate) mod writer;

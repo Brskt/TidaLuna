@@ -244,6 +244,71 @@ async fn parked_writer() -> (
     (ws, peer)
 }
 
+fn a_command() -> serde_json::Value {
+    serde_json::json!({ "command": "next" })
+}
+
+/// A flood of commands still leaves room for every heartbeat Ping up to its verdict and for both
+/// session ends, but for nothing beyond those.
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_commands_leaves_the_heartbeat_and_both_session_ends_their_places() {
+    let (ws, mut queue) = WsClient::stalled();
+    let mut held = Vec::new();
+    let refused = loop {
+        match ws.queue_command(a_command()) {
+            Ok(reply) => held.push(reply),
+            Err(refused) => break refused,
+        }
+    };
+    assert!(
+        matches!(refused, SendError::Full(Full::Queue)),
+        "{refused:?}"
+    );
+
+    // A separate `alive` flag: the heartbeat verdict clears it, and clearing the client's own flag
+    // would make it refuse the ends below.
+    let alive = Arc::new(AtomicBool::new(true));
+    crate::connect::ws::heartbeat::run(ws.write_tx.clone(), Arc::default(), alive, || async {})
+        .await;
+    for _ in 0..2 {
+        ws.queue_raw(serde_json::json!({ "command": "endSession" }))
+            .expect("a place is kept for an end");
+    }
+    assert!(
+        ws.queue_raw(serde_json::json!({ "command": "endSession" }))
+            .is_err()
+    );
+
+    let pings = std::iter::from_fn(|| queue.try_recv().ok())
+        .filter(|frame| matches!(frame, WsMessage::Ping(_)))
+        .count();
+    assert_eq!(pings, consts::MAX_UNANSWERED_PINGS as usize);
+}
+
+/// Past `MAX_IN_FLIGHT` the next command is refused with the 503 the renderer reads; abandoning an
+/// answer frees a place.
+#[tokio::test]
+async fn a_connection_holds_at_most_its_cap_of_unanswered_commands() {
+    let (ws, mut queue) = WsClient::stalled();
+    let mut held = Vec::new();
+    for _ in 0..crate::connect::ws::pending::MAX_IN_FLIGHT {
+        held.push(
+            ws.queue_command(a_command())
+                .expect("a place under the cap"),
+        );
+        while queue.try_recv().is_ok() {}
+    }
+
+    let Err(refused) = ws.queue_command(a_command()) else {
+        panic!("a command past the cap was taken");
+    };
+    assert!(matches!(refused, SendError::Full(Full::Registry)));
+    assert_eq!(refused.status(), 503);
+
+    held.pop();
+    assert!(ws.queue_command(a_command()).is_ok());
+}
+
 /// The read side ends on the peer's Close while the writer is parked: nothing can be written after
 /// it, and the end of reading frees the writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

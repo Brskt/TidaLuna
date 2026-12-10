@@ -249,8 +249,7 @@ impl TidalConnectController {
         self.connection_gen = self.connection_gen.wrapping_add(1);
         let conn_gen = self.connection_gen;
         session.ws.shutdown();
-        session.ws = ws;
-        session.connection = conn_gen;
+        session.move_to(ws, conn_gen);
         let started = session.resumed();
         Ok(Adopted {
             conn_gen,
@@ -301,7 +300,7 @@ impl TidalConnectController {
     /// this layer speaks the protocol, the IPC layer above talks to the renderer.
     #[must_use = "dropping the event leaves the renderer believing it is still connected"]
     pub fn disconnect(&mut self, stop_casting: bool) -> Option<ControllerSessionEvent> {
-        if let Some(ref session) = self.session
+        if let Some(session) = self.session.as_mut()
             && let EndQueue::Lost(e) = session.queue_end(stop_casting)
         {
             crate::verr!(
@@ -551,7 +550,7 @@ impl TidalConnectController {
             Ok(reply) => ServerInfoClaim::Queued(Queued { delivery, reply }),
             Err(e) => {
                 self.server_info.release(&delivery);
-                ServerInfoClaim::Failed(e.to_string())
+                ServerInfoClaim::Failed(e)
             }
         }
     }
