@@ -15,10 +15,11 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::ui::nav::PageKind;
+use crate::util::slot_pool::{Slot, SlotPool};
 use crate::video::cover::CoverKey;
 use crate::video::deadline::Deadline;
 
@@ -196,38 +197,6 @@ fn requester_refusal(frame_url: Option<&str>) -> Option<&'static str> {
             Some("the requesting frame is not a TIDAL page")
         }
         Some(_) => None,
-    }
-}
-
-/// A fixed number of slots, each held by the value that took it until that value drops.
-struct SlotPool {
-    used: AtomicUsize,
-    max: usize,
-}
-
-struct Slot(&'static SlotPool);
-
-impl SlotPool {
-    const fn new(max: usize) -> Self {
-        Self {
-            used: AtomicUsize::new(0),
-            max,
-        }
-    }
-
-    fn try_acquire(&'static self) -> Option<Slot> {
-        self.used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Slot(self))
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

@@ -225,7 +225,8 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             ipc_callback_ok(&callback, &crate::video::codec::state_json());
         }
         // A clip asks for the codec: held until the supervisor's step settled (a download under way
-        // included), then answered with its snapshot.
+        // included), then answered with its snapshot. Past the asks that may wait, the snapshot as
+        // it stands is sent at once. A supervisor that is gone answers 503.
         "settings.video_codec_ask" => {
             crate::state::rt_handle().spawn(async move {
                 match crate::video::codec::settled_state().await {
@@ -235,8 +236,8 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             });
         }
         // Live: the supervisor follows once free (a download under way finishes first) and answers
-        // with its snapshot after the step that took this click, holding the query that long. A
-        // decode already running is not interrupted mid-frame.
+        // with its snapshot after the step that took this click; a click replaced by a later one is
+        // answered 409 at once. A decode already running is not interrupted mid-frame.
         "settings.set_video_codec" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(false);
             crate::state::db().post(move |_, conn| {
@@ -246,7 +247,12 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             crate::vprintln!("[VIDEO]   Codec set to {enabled}");
             crate::state::rt_handle().spawn(async move {
                 match answered.await {
-                    Ok(view) => ipc_callback_json(&callback, &view),
+                    Ok(Ok(view)) => ipc_callback_json(&callback, &view),
+                    Ok(Err(crate::video::codec::Superseded)) => ipc_callback_err(
+                        &callback,
+                        409,
+                        "video codec switch superseded by a newer one",
+                    ),
                     Err(_) => {
                         ipc_callback_err(&callback, 503, "the video codec service has stopped")
                     }

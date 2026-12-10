@@ -425,23 +425,51 @@ async fn fifty_cold_asks_share_one_download() {
 
 #[tokio::test(start_paused = true)]
 async fn a_page_ask_found_a_download_under_way_is_answered_after_it() {
+    static ASKS: SlotPool = SlotPool::new(8);
     let io = FakeIo::new(secs(5), never_fails);
     let supervisor = supervising(&io);
 
-    let view = supervisor.ask_settled().await.unwrap();
+    let view = supervisor.ask_settled_within(&ASKS).await.unwrap();
 
     assert_eq!(view.phase, PhaseView::Ready);
+}
+
+/// The fetch outlasts any floor: every ask that reached the task would be one more download.
+#[tokio::test(start_paused = true)]
+async fn a_page_ask_past_the_cap_costs_the_task_no_step() {
+    static ASKS: SlotPool = SlotPool::new(2);
+    let long = secs(DAY);
+    let io = FakeIo::new(long, not_found);
+    let supervisor = supervising(&io);
+    tokio::time::sleep(long + secs(1)).await;
+    assert_eq!(phase(&supervisor), failed_phase(FailureClass::Refused));
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let asking = supervisor.clone();
+            tokio::spawn(async move { asking.ask_settled_within(&ASKS).await })
+        })
+        .collect();
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+
+    supervisor.ask_settled_within(&ASKS).await.unwrap();
+    for ask in waiting {
+        ask.await.unwrap().unwrap();
+    }
+    tokio::time::sleep(long + secs(1)).await;
+
+    assert_eq!(io.count(|s| &s.fetches), 3);
 }
 
 /// Held: answered at once with the reason, no wait and no fetch. Past the floor the same ask retries.
 #[tokio::test(start_paused = true)]
 async fn a_page_ask_on_a_held_failure_answers_at_once_then_retries_past_the_floor() {
+    static ASKS: SlotPool = SlotPool::new(8);
     let io = FakeIo::new(secs(1), not_found);
     let supervisor = supervising(&io);
     live(&supervisor, false, 5).await;
 
     let before = tokio::time::Instant::now();
-    let held = supervisor.ask_settled().await.unwrap();
+    let held = supervisor.ask_settled_within(&ASKS).await.unwrap();
     assert_eq!(tokio::time::Instant::now(), before);
     assert_eq!(
         held.phase,
@@ -453,7 +481,7 @@ async fn a_page_ask_on_a_held_failure_answers_at_once_then_retries_past_the_floo
     assert_eq!(io.count(|s| &s.fetches), 1);
 
     live(&supervisor, false, 30).await;
-    supervisor.ask_settled().await.unwrap();
+    supervisor.ask_settled_within(&ASKS).await.unwrap();
     assert_eq!(io.count(|s| &s.fetches), 2);
 }
 
@@ -537,8 +565,8 @@ async fn a_burst_of_toggles_on_a_failure_retries_once_or_not_at_all() {
     }
 }
 
-/// Folding a burst must not carry a switch past an ask queued behind it: the ask is answered
-/// after the retry the first click made, and the click behind it retries nothing more.
+/// A second click replaces the first in the waiting switch, which keeps its place ahead of the
+/// ask queued between them. The one retry answers the click, then the ask; no second retry runs.
 #[tokio::test(start_paused = true)]
 async fn an_ask_between_two_switches_is_answered_after_the_first_retry() {
     fn refused_once(attempt: usize, _: std::time::Duration) -> Option<FetchError> {
@@ -573,13 +601,41 @@ async fn a_switch_off_during_a_download_is_answered_after_it_and_keeps_its_file(
     live(&supervisor, false, 5).await;
     assert_eq!(phase(&supervisor), Phase::Downloading);
 
-    let answer = supervisor.set_enabled(false).await.expect("answered");
+    let answer = supervisor
+        .set_enabled(false)
+        .await
+        .expect("answered")
+        .expect("not superseded");
     live(&supervisor, false, 60).await;
 
     assert!(!answer.enabled);
     assert_eq!(answer.phase, PhaseView::Off);
     assert_eq!(phase(&supervisor), Phase::Unavailable(Unavailable::Off));
     assert!(io.0.installed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(io.count(|s| &s.fetches), 1);
+}
+
+/// The first switch is answered after the step that took it; the second, after a later step that
+/// sees the switch off.
+#[tokio::test(start_paused = true)]
+async fn a_switch_during_the_step_of_the_one_before_gets_a_step_of_its_own() {
+    let io = FakeIo::new(secs(40), never_fails);
+    let rt = tokio::runtime::Handle::current();
+    let supervisor = std::sync::Arc::new(Supervisor::start(&rt, io.clone(), false));
+    live(&supervisor, false, 5).await;
+    assert_eq!(phase(&supervisor), Phase::Unavailable(Unavailable::Off));
+
+    let first = supervisor.set_enabled(true);
+    live(&supervisor, false, 5).await;
+    assert_eq!(phase(&supervisor), Phase::Downloading);
+    let second = supervisor.set_enabled(false);
+
+    let first = first.await.expect("answered").expect("not superseded");
+    let second = second.await.expect("answered").expect("not superseded");
+    assert!(first.enabled);
+    assert_eq!(first.phase, PhaseView::Ready);
+    assert!(!second.enabled);
+    assert_eq!(second.phase, PhaseView::Off);
     assert_eq!(io.count(|s| &s.fetches), 1);
 }
 

@@ -5,6 +5,8 @@ use super::install::{
     start_decoder, verify_installed,
 };
 use super::{FailureClass, off_runtime};
+use crate::util::closable::{Closable, CloseOnDrop};
+use crate::util::slot_pool::SlotPool;
 
 /// Where the decoder stands, as last settled. The supervisor's task is its only writer: the
 /// `watch::Sender` lives in that task alone, and nothing else in the process can publish.
@@ -484,45 +486,27 @@ impl<I: Io> Core<I> {
 enum Wake {
     Ask(tokio::sync::oneshot::Sender<Result<PathBuf, NoDecoder>>),
     Recheck,
-    /// The switch moved. The task reads `wanted` as a level; a burst of toggles settles once, on
-    /// the last position. The sender gets the snapshot after the step that took the wake; dropped
-    /// unanswered, it refuses the click.
-    Switch(SwitchReply),
+    /// A switch waits in the slot. Sent only when the slot goes from empty to filled: at most one
+    /// is queued at a time, in the place of a burst's first switch.
+    Switch,
 }
 
-type SwitchReply = tokio::sync::oneshot::Sender<SnapshotView>;
+/// A later switch took the place of this one before the task reached it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Superseded;
 
-/// The task's end of the wake channel. A switch is a level, and the ones queued back to back are
-/// one retry (each would otherwise plan its own `Verify` and fetch a failure once per click).
-/// Only a run is folded; a switch behind an ask or a recheck keeps its place.
-struct Wakes {
-    rx: tokio::sync::mpsc::UnboundedReceiver<Wake>,
-    /// The first message after a run of switches, already taken off the channel.
-    held: Option<Wake>,
-}
+/// The answer to one click: the snapshot after the step that took it, or `Superseded`. A sender
+/// dropped unanswered means the task is gone.
+type SwitchReply = tokio::sync::oneshot::Sender<Result<SnapshotView, Superseded>>;
 
-impl Wakes {
-    async fn recv(&mut self) -> Option<Wake> {
-        match self.held.take() {
-            Some(wake) => Some(wake),
-            None => self.rx.recv().await,
-        }
-    }
+/// The one switch waiting for the task. A switch is a level: a later one replaces the waiting one,
+/// which is answered `Superseded` at once. A click made during a step waits for a step of its own.
+/// Closed once the task ends; nobody is left to answer a switch.
+type SwitchSlot = std::sync::Arc<Closable<Option<SwitchReply>>>;
 
-    /// Folds the switches queued right behind the one just taken, keeping their senders: each is
-    /// answered after the one step the run plans.
-    fn fold_switches(&mut self, replies: &mut Vec<SwitchReply>) {
-        while let Ok(wake) = self.rx.try_recv() {
-            match wake {
-                Wake::Switch(reply) => replies.push(reply),
-                other => {
-                    self.held = Some(other);
-                    break;
-                }
-            }
-        }
-    }
-}
+/// Held by the task from its creation. However the task ends, even unpolled, the waiting answer
+/// is dropped (its click learns the task is gone) and later switches find the slot closed.
+type CloseSlot = CloseOnDrop<Option<SwitchReply>, SwitchSlot>;
 
 /// The handle every caller holds. It carries a `Receiver` and the ways to wake the task, never the
 /// `Sender`. Its entries are plain `send`, `store` and `notify_one`, callable from CEF's IO
@@ -532,6 +516,7 @@ struct Supervisor {
     wakes: tokio::sync::mpsc::UnboundedSender<Wake>,
     demand: std::sync::Arc<tokio::sync::Notify>,
     wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    slot: SwitchSlot,
 }
 
 impl Supervisor {
@@ -542,30 +527,49 @@ impl Supervisor {
             phase: Phase::Starting,
         });
         let (wakes, rx) = tokio::sync::mpsc::unbounded_channel();
-        let rx = Wakes { rx, held: None };
         let demand = std::sync::Arc::new(tokio::sync::Notify::new());
         let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(wanted));
+        let slot = SwitchSlot::default();
         rt.spawn(supervise(
             Core::new(io),
             tx,
             rx,
             demand.clone(),
             wanted.clone(),
+            CloseSlot::new(slot.clone()),
         ));
         Self {
             state,
             wakes,
             demand,
             wanted,
+            slot,
         }
     }
 
     /// A download under way finishes first: the task is busy with it, and `Off` follows.
-    fn set_enabled(&self, on: bool) -> tokio::sync::oneshot::Receiver<SnapshotView> {
+    fn set_enabled(
+        &self,
+        on: bool,
+    ) -> tokio::sync::oneshot::Receiver<Result<SnapshotView, Superseded>> {
         let (reply, answered) = tokio::sync::oneshot::channel();
         self.wanted.store(on, std::sync::atomic::Ordering::Release);
-        // A task already gone hands the wake back with its sender, dropped here: the refusal.
-        let _ = self.wakes.send(Wake::Switch(reply));
+        let deposited = self.slot.deposit(reply, |waiting, reply| {
+            let replaced = waiting.replace(reply);
+            if replaced.is_none() {
+                let _ = self.wakes.send(Wake::Switch);
+            }
+            replaced
+        });
+        match deposited {
+            // The replaced click is answered outside the lock.
+            Ok(Some(replaced)) => {
+                let _ = replaced.send(Err(Superseded));
+            }
+            Ok(None) => {}
+            // The task is gone: dropping `reply` here refuses the click.
+            Err(reply) => drop(reply),
+        }
         answered
     }
 
@@ -588,8 +592,12 @@ impl Supervisor {
     }
 
     /// A page's ask: the demand step runs, and the answer is the snapshot it settled on, whatever
-    /// the phase says (the page words the refusal). Only a supervisor that is gone refuses.
-    async fn ask_settled(&self) -> Result<SnapshotView, NoDecoder> {
+    /// the phase says (the page words the refusal). Only a supervisor that is gone refuses. Beyond
+    /// the asks `pool` lets wait, it answers at once with the snapshot as it stands.
+    async fn ask_settled_within(&self, pool: &'static SlotPool) -> Result<SnapshotView, NoDecoder> {
+        let Some(_waiting) = pool.try_acquire() else {
+            return Ok(view(&self.state.borrow()));
+        };
         match self.ask().await {
             Ok(_) | Err(NoDecoder::Unavailable(_)) => Ok(view(&self.state.borrow())),
             Err(NoDecoder::Stopped) => Err(NoDecoder::Stopped),
@@ -616,9 +624,10 @@ impl Supervisor {
 async fn supervise<I: Io>(
     mut core: Core<I>,
     tx: tokio::sync::watch::Sender<Snapshot>,
-    mut wakes: Wakes,
+    mut wakes: tokio::sync::mpsc::UnboundedReceiver<Wake>,
     demand: std::sync::Arc<tokio::sync::Notify>,
     wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    close: CloseSlot,
 ) {
     let wanted = || wanted.load(std::sync::atomic::Ordering::Acquire);
     core.step(&tx, wanted(), Why::Boot).await;
@@ -639,12 +648,11 @@ async fn supervise<I: Io>(
                     let _ = reply.send(answer(&tx.borrow().phase));
                 }
                 Some(Wake::Recheck) => core.step(&tx, wanted(), Why::Recheck).await,
-                Some(Wake::Switch(first)) => {
-                    let mut replies = vec![first];
-                    wakes.fold_switches(&mut replies);
+                Some(Wake::Switch) => {
+                    let reply = close.get().with(Option::take);
                     core.step(&tx, wanted(), Why::Switch).await;
-                    for reply in replies {
-                        let _ = reply.send(view(&tx.borrow()));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(view(&tx.borrow())));
                     }
                 }
             },
@@ -694,10 +702,15 @@ pub(crate) async fn decoder() -> Result<PathBuf, NoDecoder> {
     }
 }
 
-/// A clip's ask from the page: answered with the settled snapshot after the demand step.
+/// Page asks that may wait on the task at once, a policy value: one per clip a page adopts while
+/// the codec is not ready, plus asks the page gave up on. Cover jobs are not counted.
+static PAGE_ASKS: SlotPool = SlotPool::new(8);
+
+/// A clip's ask from the page: answered with the settled snapshot after the demand step, or with
+/// the snapshot as it stands once [`PAGE_ASKS`] are all waiting.
 pub(crate) async fn settled_state() -> Result<SnapshotView, NoDecoder> {
     match SUPERVISOR.get() {
-        Some(supervisor) => supervisor.ask_settled().await,
+        Some(supervisor) => supervisor.ask_settled_within(&PAGE_ASKS).await,
         None => Err(NoDecoder::Stopped),
     }
 }
@@ -712,7 +725,9 @@ pub(crate) fn note_demand() {
 
 /// The user's switch, live. Off keeps the installed file (Firefox removes nothing either); on
 /// again only verifies it.
-pub(crate) fn set_enabled(on: bool) -> tokio::sync::oneshot::Receiver<SnapshotView> {
+pub(crate) fn set_enabled(
+    on: bool,
+) -> tokio::sync::oneshot::Receiver<Result<SnapshotView, Superseded>> {
     match SUPERVISOR.get() {
         Some(supervisor) => supervisor.set_enabled(on),
         // Never started: the sender dropped here is the refusal.
