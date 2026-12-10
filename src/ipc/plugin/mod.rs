@@ -341,8 +341,8 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
 /// argument for so long. It is listed now that `transpile::lower_import` binds that import to a
 /// per-plugin copy. A route still arriving unattributed is refused.
 ///
-/// Matched exactly, not by prefix: `plugin.fetch_package` installs a plugin before one exists to
-/// hold a capability.
+/// Matched by prefix for `plugin.storage.*` and exactly for the other channels: `plugin.fetch` must
+/// not capture `plugin.fetch_package`, which is served before any plugin holds a capability.
 fn attributed_route(channel: &str) -> Option<AttributedRoute> {
     if channel.starts_with("plugin.storage.") {
         Some(AttributedRoute::Storage)
