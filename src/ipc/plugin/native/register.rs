@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 
 use super::grants::{Sentinel, Standing, TrustGrants, Unanswered, save_answers};
 use super::{
-    MAX_MODULES_PER_PLUGIN, PENDING_TRUST, PendingRegistration, TRUST_ROWS,
-    clear_pending_trust_for_module, native_data_dirs, prompt_ended_unanswered, trust_row,
+    MAX_ATTEMPTS_PER_MODULE, MAX_MODULES_PER_PLUGIN, PENDING_TRUST, PendingRegistration,
+    ReserveRefused, TRUST_ROWS, clear_pending_trust_for_module, native_data_dirs,
+    prompt_ended_unanswered, trust_row,
 };
 
 fn compute_code_hash(code: &str) -> String {
@@ -125,18 +126,34 @@ pub(in crate::ipc::plugin) fn handle_register_native(
     // Reserved before Bun is touched; a caller looping fresh module names cannot grow its module
     // table. Held for the whole registration since the ledger only writes once Bun answers;
     // unawaited concurrent calls would otherwise all pass the check first.
-    let Some(reservation) = PendingRegistration::reserve(&name, &declared_name) else {
-        crate::vprintln!(
-            "[NATIVE] Refused registerNative for '{name}': at the {MAX_MODULES_PER_PLUGIN} module bound"
-        );
-        ipc_callback_err(
-            &callback,
-            403,
-            &format!(
-                "registerNative: '{plugin_prefix}' already holds {MAX_MODULES_PER_PLUGIN} modules"
-            ),
-        );
-        return;
+    let reservation = match PendingRegistration::reserve(&name, &declared_name) {
+        Ok(reservation) => reservation,
+        Err(ReserveRefused::ModuleBound) => {
+            crate::vprintln!(
+                "[NATIVE] Refused registerNative for '{name}': at the {MAX_MODULES_PER_PLUGIN} module bound"
+            );
+            ipc_callback_err(
+                &callback,
+                403,
+                &format!(
+                    "registerNative: '{plugin_prefix}' already holds {MAX_MODULES_PER_PLUGIN} modules"
+                ),
+            );
+            return;
+        }
+        // Transient pressure, not a policy: the attempts in flight settle and the caller may
+        // ask again.
+        Err(ReserveRefused::AttemptBound) => {
+            crate::vprintln!(
+                "[NATIVE] Refused registerNative for '{name}': {MAX_ATTEMPTS_PER_MODULE} attempts in flight"
+            );
+            ipc_callback_err(
+                &callback,
+                503,
+                "registerNative: too many registrations in flight",
+            );
+            return;
+        }
     };
 
     crate::vprintln!(

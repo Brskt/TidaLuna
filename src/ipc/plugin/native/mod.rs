@@ -161,6 +161,24 @@ fn channel_token(entry: &mut ModuleEntry, code_hash: &str) -> Option<String> {
 /// that child without limit. A plugin ships a fixed, tiny set of `.native.ts` files.
 const MAX_MODULES_PER_PLUGIN: usize = 8;
 
+/// A policy value; it also bounds the trust writes one click queues, one per attempt waiting on
+/// the dialog. While that many attempts wait on an open dialog, a further attempt on the module is
+/// refused until the user answers or closes it.
+const MAX_ATTEMPTS_PER_MODULE: usize = 8;
+
+fn admits_attempt(in_flight: usize) -> bool {
+    in_flight < MAX_ATTEMPTS_PER_MODULE
+}
+
+/// Why `reserve` gave no slot: two bounds, each worded for its own refusal.
+#[derive(Debug)]
+enum ReserveRefused {
+    /// The plugin holds [`MAX_MODULES_PER_PLUGIN`] other modules.
+    ModuleBound,
+    /// This module has [`MAX_ATTEMPTS_PER_MODULE`] attempts in flight.
+    AttemptBound,
+}
+
 /// One attempt's claim on a module, held from dispatch until it settles. Released by `Drop`. No exit
 /// path (Bun error, denied trust, dropped response channel) can leak one.
 struct PendingRegistration {
@@ -171,22 +189,26 @@ struct PendingRegistration {
 }
 
 impl PendingRegistration {
-    /// Claim `name` for this attempt, or `None` if the plugin is at the bound.
-    ///
-    /// A module the plugin already holds or is already acquiring needs no new slot; anything else
-    /// counts against the bound. One lock for the whole decision leaves nothing to settle underneath.
-    fn reserve(name: &str, owner: &PluginName) -> Option<Self> {
+    /// Claim `name` for this attempt, or say which bound refuses it. A module already held needs no
+    /// new slot, only an attempt under its own bound; a new module counts against the module bound.
+    /// One lock for the whole decision leaves nothing to settle underneath.
+    fn reserve(name: &str, owner: &PluginName) -> Result<Self, ReserveRefused> {
         let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        if !modules.contains_key(name)
-            && !admits_new_module(modules.keys().map(String::as_str), owner)
-        {
-            return None;
+        match modules.get(name) {
+            Some(entry) if !admits_attempt(entry.in_flight) => {
+                return Err(ReserveRefused::AttemptBound);
+            }
+            Some(_) => {}
+            None if !admits_new_module(modules.keys().map(String::as_str), owner) => {
+                return Err(ReserveRefused::ModuleBound);
+            }
+            None => {}
         }
         let entry = modules
             .entry(name.to_string())
             .or_insert_with(ModuleEntry::fresh);
         entry.in_flight += 1;
-        Some(Self {
+        Ok(Self {
             module: name.to_string(),
             epoch: entry.epoch,
         })

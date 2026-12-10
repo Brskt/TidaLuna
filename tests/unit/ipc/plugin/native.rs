@@ -168,14 +168,38 @@ fn a_plugin_at_its_bound_can_reserve_a_module_it_already_holds() {
         .collect();
 
     assert!(
-        PendingRegistration::reserve("ReserveAtBound/extra.native.ts", &at_bound).is_none(),
+        matches!(
+            PendingRegistration::reserve("ReserveAtBound/extra.native.ts", &at_bound),
+            Err(ReserveRefused::ModuleBound)
+        ),
         "a ninth distinct module is refused"
     );
     let again = PendingRegistration::reserve(&names[0], &at_bound);
-    assert!(again.is_some(), "a module already held needs no new slot");
+    assert!(again.is_ok(), "a module already held needs no new slot");
 
     drop(again);
     drop(held);
+}
+
+/// A plugin looping `registerNative` on one name holds a waiter, a dialog answer and a trust write
+/// per attempt; the attempts per module are bounded, and a finished attempt gives its place back.
+#[test]
+fn a_module_cannot_hold_unlimited_attempts() {
+    let module = "AttemptBound/x.native.ts";
+    let plugin = owner("AttemptBound");
+    let held: Vec<_> = (0..MAX_ATTEMPTS_PER_MODULE)
+        .map(|_| PendingRegistration::reserve(module, &plugin).expect("under the bound"))
+        .collect();
+
+    assert!(matches!(
+        PendingRegistration::reserve(module, &plugin),
+        Err(ReserveRefused::AttemptBound)
+    ));
+    drop(held);
+    assert!(
+        PendingRegistration::reserve(module, &plugin).is_ok(),
+        "the places came back"
+    );
 }
 
 fn entry_with(in_flight: usize, with_channel: bool) -> ModuleEntry {
