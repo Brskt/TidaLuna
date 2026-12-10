@@ -133,6 +133,40 @@ fn a_setting_written_into_a_full_queue_lands_before_the_flush() {
     assert_eq!(*written.lock().unwrap(), Some(3));
 }
 
+/// Admits `source`'s whole allowance; fails the test if a place that should have been given back is
+/// still held.
+fn fill_allowance(db: &DbActor, source: &str) -> Vec<Ticket> {
+    (0..admission::PER_SOURCE_OPS)
+        .map(|_| {
+            db.admit(source, UNWEIGHED)
+                .expect("a place was not given back")
+        })
+        .collect()
+}
+
+/// An abandoned read is skipped, but an abandoned write runs, because dropping it would lose it
+/// silently. Both give their place back.
+#[test]
+fn an_abandoned_read_is_skipped_and_an_abandoned_write_runs() {
+    let (db, _dir) = actor();
+    let release = hold(&db);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+
+    let read = Arc::clone(&ran);
+    drop(db.read_admitted("plugin", UNWEIGHED, move |_, _| {
+        read.lock().unwrap().push("read")
+    }));
+    let write = Arc::clone(&ran);
+    drop(db.write_admitted("plugin", UNWEIGHED, move |_, _| {
+        write.lock().unwrap().push("write")
+    }));
+    drop(release);
+    db.flush();
+
+    assert_eq!(*ran.lock().unwrap(), ["write"]);
+    fill_allowance(&db, "plugin");
+}
+
 /// Runs `work` on its own thread and panics with `stuck` if it does not finish within the bound; a
 /// hang becomes a failure. A panic inside `work` is re-raised as is.
 fn within_bound(stuck: &str, work: impl FnOnce() + Send + 'static) {
@@ -148,6 +182,38 @@ fn within_bound(stuck: &str, work: impl FnOnce() + Send + 'static) {
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{stuck}"),
     }
+}
+
+/// An admitted write is refused by a full queue or a spent allowance; a decided write is subject to
+/// neither, and runs even if abandoned.
+#[test]
+fn a_decided_write_lands_in_a_full_queue_under_a_spent_allowance() {
+    within_bound("a decided write waited", || {
+        let (db, _dir) = actor();
+        let release = hold(&db);
+        for _ in 0..QUEUE_CAPACITY {
+            db.post(|_, _| {});
+        }
+        let _spent = fill_allowance(&db, "plugin");
+        let ran = Arc::new(Mutex::new(Vec::new()));
+
+        let awaited = Arc::clone(&ran);
+        let reading = db.write_decided(move |_, _| {
+            awaited.lock().unwrap().push("awaited");
+            7
+        });
+        let abandoned = Arc::clone(&ran);
+        drop(db.write_decided(move |_, _| abandoned.lock().unwrap().push("abandoned")));
+        drop(release);
+        db.flush();
+
+        assert_eq!(*ran.lock().unwrap(), ["awaited", "abandoned"]);
+        let answered = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(reading);
+        assert_eq!(answered, Ok(7));
+    });
 }
 
 // How `DbActor::open` meets a plugins.db it cannot use. settings.db has its own repair, tested

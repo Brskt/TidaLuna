@@ -1,9 +1,17 @@
 use rusqlite::{Connection, ErrorCode};
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::task::{Context, Poll};
 use std::thread::{JoinHandle, ThreadId};
+use tokio::sync::oneshot;
+
+mod admission;
+
+pub(crate) use admission::{Refusal, Ticket, UNWEIGHED};
 
 pub(crate) type BoxedFn = Box<dyn FnOnce(&mut Connection, &mut Connection) + Send + 'static>;
 
@@ -20,6 +28,19 @@ enum Msg {
 /// operation, one write per setting, every permitted blocking call and the quit path's senders.
 /// The user's decided writes, bounded by their caller, take the room left over, then the overflow.
 pub(crate) const QUEUE_CAPACITY: usize = 1024;
+
+/// Blocking calls that may hold a place in the queue at once; one more waits for a permit, out of
+/// it. The callers it holds: the pass lock's holder (1), the UI thread (1), the boot (1), the
+/// launch check's lane (4), the manual update check (1) and an update's apply (1).
+const CALLS_AT_ONCE: usize = 9;
+
+/// Threads that may block on a full queue at quit without a permit: on an orderly quit, the
+/// `quit-flush` thread and the main thread. A forced one (repeated signal, watchdog, a refusal to
+/// start) adds a few more, which the margin absorbs; a sender over it only waits.
+const QUIT_SENDERS: usize = 2;
+
+const _: () =
+    assert!(admission::TOTAL_OPS + Setting::COUNT + CALLS_AT_ONCE + QUIT_SENDERS <= QUEUE_CAPACITY);
 
 /// A setting whose newest value is all that counts: [`DbActor::post_latest`] keeps at most one
 /// write per setting waiting.
@@ -77,11 +98,51 @@ impl Overflow {
     }
 }
 
+/// The permits of [`CALLS_AT_ONCE`]: a blocking call takes one before it queues and gives it back
+/// once answered; a call past the budget waits here, not in the queue.
+struct Gate {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            free: Mutex::new(CALLS_AT_ONCE),
+            freed: Condvar::new(),
+        }
+    }
+}
+
+impl Gate {
+    /// The permit is created under the lock that decremented the count, leaving no window for an
+    /// unwind in between; dropping it restores the count, on unwind too.
+    fn acquire(&self) -> Permit<'_> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        Permit(self)
+    }
+}
+
+struct Permit<'a>(&'a Gate);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     overflow: Overflow,
     /// The newest write of each setting not yet run.
     latest: Mutex<[Option<BoxedFn>; Setting::COUNT]>,
+    admission: admission::Admission,
+    gate: Gate,
 }
 
 impl Shared {
@@ -90,6 +151,98 @@ impl Shared {
     }
 }
 
+/// Why an operation was not queued: refused at admission, or the queue had no room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unadmitted {
+    Refused(Refusal),
+    QueueFull,
+}
+
+impl From<Refusal> for Unadmitted {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<QueueFull> for Unadmitted {
+    fn from(_: QueueFull) -> Self {
+        Self::QueueFull
+    }
+}
+
+impl std::fmt::Display for Unadmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::QueueFull => QueueFull.fmt(f),
+        }
+    }
+}
+
+/// The queue had no room for an operation already admitted; the operation is dropped and its
+/// ticket released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QueueFull;
+
+impl std::fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the database queue is full")
+    }
+}
+
+/// An admitted operation that never answered: the actor stopped, dropped it, or it panicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dropped;
+
+impl std::fmt::Display for Dropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the database dropped the operation")
+    }
+}
+
+/// The result of an admitted operation, ready once the actor has run it. Polling it again after
+/// completion panics, as the underlying oneshot receiver does.
+pub(crate) struct Reading<R>(oneshot::Receiver<R>);
+
+impl<R> Future for Reading<R> {
+    type Output = Result<R, Dropped>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().0)
+            .poll(cx)
+            .map_err(|_| Dropped)
+    }
+}
+
+/// What the actor does, on its turn, with an operation whose caller stopped awaiting.
+#[derive(Clone, Copy)]
+enum IfAbandoned {
+    /// A read: nobody is left to use it.
+    Skip,
+    /// A write: dropping it would lose it silently.
+    Run,
+}
+
+/// Wraps `f` for the actor to run, answering through the [`Reading`]. An admitted operation also
+/// moves in its ticket, which goes back when `f` has run, is skipped, or is dropped unrun.
+fn packaged<F, R>(ticket: Option<Ticket>, if_abandoned: IfAbandoned, f: F) -> (BoxedFn, Reading<R>)
+where
+    F: FnOnce(&mut Connection, &mut Connection) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    let run: BoxedFn = Box::new(move |plugins, settings| {
+        if matches!(if_abandoned, IfAbandoned::Skip) && tx.is_closed() {
+            return;
+        }
+        let result = f(plugins, settings);
+        // Release the ticket before answering: the caller this wakes may admit the next operation
+        // at once.
+        drop(ticket);
+        let _ = tx.send(result);
+    });
+    (run, Reading(rx))
+}
 
 /// What kept a database from opening, as far as the user can act on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,7 +619,9 @@ impl DbActor {
 
     /// Execute a closure on the database actor thread with both connections.
     ///
-    /// Prefer [`call_plugins`] or [`call_settings`] for single-DB operations.
+    /// Prefer [`call_plugins`] or [`call_settings`] for single-DB operations. Waits for one of
+    /// [`CALLS_AT_ONCE`] permits first. A caller a plugin can multiply uses an admitted operation
+    /// instead.
     ///
     /// # Panics
     ///
@@ -481,6 +636,9 @@ impl DbActor {
             std::thread::current().id() != self.actor.id,
             "DbActor::call() invoked from the db-actor thread - this would deadlock"
         );
+        // Taken after the check: from the actor thread, waiting for a permit would hang on holders
+        // that wait for the actor, instead of panicking.
+        let _permit = self.shared.gate.acquire();
         let (resp_tx, resp_rx) = mpsc::sync_channel::<R>(0);
         self.tx
             .send(Msg::Run(Box::new(move |pc, sc| {
@@ -505,6 +663,16 @@ impl DbActor {
             // Nothing awaits a post; this log is the only place the loss can surface.
             crate::verr!("[DB]     Queued operation dropped: the db-actor has stopped");
         }
+    }
+
+    /// Queue `f` unless the queue is full: then it is dropped unrun and false is returned. Never
+    /// waits. A stopped actor drops `f` too, with true returned: `f` must answer its caller when
+    /// dropped as well as when run, like the reply of `answer_from_db`.
+    pub fn try_post<F>(&self, f: F) -> bool
+    where
+        F: FnOnce(&mut Connection, &mut Connection) + Send + 'static,
+    {
+        self.try_send_run(Box::new(f)).is_ok()
     }
 
     /// Returns the run when the queue is full. A stopped actor drops it and logs the loss, as
@@ -556,6 +724,84 @@ impl DbActor {
                 }
             }));
         }
+    }
+
+    /// Reserves a place for one operation of `bytes` from `source` (a plugin's id, `""` for the
+    /// page), or returns the refusal. The place lasts until the ticket drops: move it into the
+    /// operation.
+    pub fn admit(&self, source: &str, bytes: usize) -> Result<Ticket, Refusal> {
+        self.shared.admission.admit(source, bytes)
+    }
+
+    /// Admit a read of `bytes` from `source` and queue it, never waiting: its result comes through
+    /// the [`Reading`]. A read nobody awaits any more is skipped when its turn comes.
+    pub fn read_admitted<F, R>(
+        &self,
+        source: &str,
+        bytes: usize,
+        f: F,
+    ) -> Result<Reading<R>, Unadmitted>
+    where
+        F: FnOnce(&mut Connection, &mut Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let ticket = self.admit(source, bytes)?;
+        Ok(self.read_with(ticket, f)?)
+    }
+
+    /// [`read_admitted`](DbActor::read_admitted) with a ticket taken earlier, for a caller that
+    /// admits before doing work that a refusal would waste.
+    pub fn read_with<F, R>(&self, ticket: Ticket, f: F) -> Result<Reading<R>, QueueFull>
+    where
+        F: FnOnce(&mut Connection, &mut Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.queue_admitted(ticket, IfAbandoned::Skip, f)
+    }
+
+    /// [`read_admitted`](DbActor::read_admitted) for a write, which runs even once nobody awaits
+    /// it.
+    pub fn write_admitted<F, R>(
+        &self,
+        source: &str,
+        bytes: usize,
+        f: F,
+    ) -> Result<Reading<R>, Unadmitted>
+    where
+        F: FnOnce(&mut Connection, &mut Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let ticket = self.admit(source, bytes)?;
+        Ok(self.queue_admitted(ticket, IfAbandoned::Run, f)?)
+    }
+
+    /// Queue a write the user decided, whose result comes through the [`Reading`]. Never waits
+    /// and never refuses, whatever plugins have queued: the caller bounds how many it sends, as
+    /// the attempt bound of `registerNative` does for its trust writes. Runs even unawaited.
+    pub fn write_decided<F, R>(&self, f: F) -> Reading<R>
+    where
+        F: FnOnce(&mut Connection, &mut Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let (run, reading) = packaged(None, IfAbandoned::Run, f);
+        self.defer(run);
+        reading
+    }
+
+    fn queue_admitted<F, R>(
+        &self,
+        ticket: Ticket,
+        if_abandoned: IfAbandoned,
+        f: F,
+    ) -> Result<Reading<R>, QueueFull>
+    where
+        F: FnOnce(&mut Connection, &mut Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let (run, reading) = packaged(Some(ticket), if_abandoned, f);
+        self.try_send_run(run)
+            .map(|()| reading)
+            .map_err(|_| QueueFull)
     }
 
     /// Block until every operation queued before this call has finished.
