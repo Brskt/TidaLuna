@@ -609,10 +609,6 @@ wrap_task! {
     impl Task {
         fn execute(&self) {
             crate::app_state::with_state(|state| {
-                if let Some(ref mut mc) = state.media_controls {
-                    // The Connect controller hands over title, artist and length only
-                    mc.set_metadata(&self.title, &self.artist, "", None, self.duration_secs);
-                }
                 // Recorded together because the controller hands them over together. The
                 // frontend echoes this track back as a `player.metadata` frame after a
                 // network round trip; without the id, that frame could not tell the length
@@ -634,6 +630,11 @@ wrap_task! {
                     id: self.track_id.clone(),
                     ..Default::default()
                 });
+            });
+            // Runs after the state write and outside its lock, like the page's own announcement.
+            // Only title, artist and length are announced; the album and the cover are left out.
+            crate::app_state::with_media_controls(|mc| {
+                mc.set_metadata(&self.title, &self.artist, "", None, self.duration_secs);
             });
         }
     }

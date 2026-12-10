@@ -313,7 +313,11 @@ impl ThumbBar {
     }
 
     pub fn set_playing(&self, playing: bool) {
-        self.playing.set(playing);
+        // Each update is a COM call into explorer on the UI thread, and every state change requests
+        // one.
+        if self.playing.replace(playing) == playing {
+            return;
+        }
         let buttons = make_buttons(self.icons[0], self.center_icon(), self.icons[3]);
         unsafe {
             ((*self.vtbl).thumb_bar_update_buttons)(self.taskbar, self.hwnd, 3, buttons.as_ptr());

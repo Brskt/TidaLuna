@@ -870,6 +870,20 @@ where
     })
 }
 
+/// Runs `f` on the OS media controls with no `AppState` lock held: their COM calls dispatch sent
+/// messages, which may reach `with_state`. The controls leave the state for the call; `f` is
+/// skipped, and the skip logged, when the state holds none, absent or out with another caller.
+pub(crate) fn with_media_controls(
+    f: impl FnOnce(&mut crate::platform::media_controls::OsMediaControls),
+) {
+    let Some(Some(mut controls)) = with_state(|state| state.media_controls.take()) else {
+        crate::vprintln!("[MEDIA]  Media controls absent or in use, announcement skipped");
+        return;
+    };
+    f(&mut controls);
+    with_state(|state| state.media_controls = Some(controls));
+}
+
 pub(crate) fn exec_js_on_frame(frame: &Frame, js: &str) {
     let code = CefString::from(js);
     let url = CefString::from("");
