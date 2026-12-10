@@ -285,7 +285,7 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// Cap on fetched plugin code (`.mjs`). Generous for a bundled plugin; bounds
 /// memory if a plugin host returns an arbitrarily large body.
-const MAX_CODE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CODE_BYTES: usize = 16 * 1024 * 1024;
 
 /// [`read_capped`] with its fault told for a plugin source: the cap as an `OverCap`, a transport
 /// failure named for `what`, a timeout kept typed for `SourceFault::of`.

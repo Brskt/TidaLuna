@@ -1,4 +1,5 @@
 use crate::app_state::{IpcCallback, IpcMessage};
+use crate::ipc::plugin::source::MAX_CODE_BYTES;
 use crate::ipc::plugin::trust_prompt::recordable;
 use crate::ipc::plugin::{ipc_callback_err, ipc_callback_ok};
 use crate::native_runtime::NativeRuntime;
@@ -17,6 +18,12 @@ fn compute_code_hash(code: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(code.trim().as_bytes());
     base16ct::lower::encode_string(&hasher.finalize())
+}
+
+/// A module comes inline in its plugin's code, capped before it is stored: a longer one was built
+/// at run time, and is refused before it is copied, hashed or sent to Bun.
+fn admits_code(len: usize) -> bool {
+    len <= MAX_CODE_BYTES
 }
 
 /// Initialize the native runtime (Bun child process) if not already running.
@@ -53,16 +60,20 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let code = msg
-        .args
-        .get(1)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let code = msg.args.get(1).and_then(|v| v.as_str()).unwrap_or("");
     if name.is_empty() || code.is_empty() {
         ipc_callback_err(&callback, 400, "registerNative: missing name or code");
         return;
     }
+    if !admits_code(code.len()) {
+        ipc_callback_err(
+            &callback,
+            413,
+            &format!("registerNative: the code exceeds {MAX_CODE_BYTES} bytes"),
+        );
+        return;
+    }
+    let code = code.to_string();
 
     // "DiscordRPC/discord.native.ts" -> "DiscordRPC"
     // "@scope/pkg/foo.native.ts" -> "@scope/pkg"
