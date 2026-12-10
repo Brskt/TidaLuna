@@ -2,13 +2,15 @@ use super::trust_prompt::Prompts;
 use super::uninstall::CleanupScope;
 use super::{ipc_callback_err, ipc_callback_ok};
 use crate::app_state::{IpcCallback, IpcMessage};
+use crate::native_runtime::Retired;
 use crate::plugins::name::PluginName;
-use crate::state::NATIVE_RUNTIME;
+use crate::state::NATIVE_HOSTS;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+mod gone;
 mod grants;
 mod register;
 
@@ -110,6 +112,8 @@ static NEXT_ENTRY_EPOCH: AtomicU64 = AtomicU64::new(1);
 struct ModuleEntry {
     /// Which incarnation of the entry this is. Never reused, unlike the module name.
     epoch: u64,
+    /// The plugin whose process runs this module, as admitted at reservation.
+    owner: PluginName,
     /// Attempts in flight for this module. The entry outlives every one of them; no attempt can
     /// retire a module another is still acquiring.
     in_flight: usize,
@@ -121,9 +125,10 @@ struct ModuleEntry {
 }
 
 impl ModuleEntry {
-    fn fresh() -> Self {
+    fn fresh(owner: PluginName) -> Self {
         Self {
             epoch: NEXT_ENTRY_EPOCH.fetch_add(1, Ordering::Relaxed),
+            owner,
             in_flight: 0,
             channel: None,
             loaded: false,
@@ -137,6 +142,10 @@ struct Channel {
     /// register result. Plugin code never sees the difference.
     token: String,
     code_hash: String,
+    /// Calls on this channel awaiting Bun. Counted here, not on the entry: new code replaces the
+    /// channel under the same entry, and an old call finishing must not free a slot of the new
+    /// channel.
+    calls: usize,
 }
 
 /// `None` if the RNG is unavailable: fail closed rather than fall back to a guessable channel.
@@ -152,6 +161,7 @@ fn channel_token(entry: &mut ModuleEntry, code_hash: &str) -> Option<String> {
     entry.channel = Some(Channel {
         token: token.clone(),
         code_hash: code_hash.to_string(),
+        calls: 0,
     });
     Some(token)
 }
@@ -186,6 +196,7 @@ struct PendingRegistration {
     /// The ledger entry this attempt reserved. A reinstall's entry under the same name is
     /// another one.
     epoch: u64,
+    owner: PluginName,
 }
 
 impl PendingRegistration {
@@ -206,11 +217,12 @@ impl PendingRegistration {
         }
         let entry = modules
             .entry(name.to_string())
-            .or_insert_with(ModuleEntry::fresh);
+            .or_insert_with(|| ModuleEntry::fresh(owner.clone()));
         entry.in_flight += 1;
         Ok(Self {
             module: name.to_string(),
             epoch: entry.epoch,
+            owner: owner.clone(),
         })
     }
 
@@ -221,8 +233,8 @@ impl PendingRegistration {
     }
 
     /// Run `send` under the ledger's lock, only while this attempt's entry is still the ledger's.
-    /// An uninstall removes the entry and queues its unload under that lock: a send lands ahead of
-    /// the unload or is refused, never after it to load a module just taken down.
+    /// An uninstall removes the entry and stops the plugin's process under that lock: a send lands
+    /// ahead of the stop or is refused, never after it to load a module just taken down.
     fn send_if_current<T>(&self, send: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = modules
@@ -252,28 +264,53 @@ impl PendingRegistration {
 impl Drop for PendingRegistration {
     fn drop(&mut self) {
         let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the lock, as a clear unloads: a later attempt's register lands behind this unload.
-        if release(&mut modules, &self.module, self.epoch) {
-            unload_in_child(&self.module);
+        // Under the lock, as a clear does: a later register lands behind the stop or unload below.
+        let released = release(&mut modules, &self.module, self.epoch, &self.owner);
+        if released.owner_left {
+            NATIVE_HOSTS.stop(&self.owner, Retired::Left);
+        } else if released.unload {
+            unload_in_child(&self.owner, &self.module);
         }
     }
 }
 
+struct Released {
+    /// The entry left with Bun holding its code: the caller unloads it there.
+    unload: bool,
+    /// The owner holds no entry any more: its process has nothing left to run.
+    owner_left: bool,
+}
+
 /// Settle one attempt on `module`. An attempt that never produced a channel leaves nothing behind:
-/// the slot goes back with the last one. True when the entry left with Bun holding its code; the
-/// caller unloads it there. Pure over the map it is given.
-fn release(modules: &mut HashMap<String, ModuleEntry>, module: &str, epoch: u64) -> bool {
+/// the slot goes back with the last one. Pure over the map it is given.
+fn release(
+    modules: &mut HashMap<String, ModuleEntry>,
+    module: &str,
+    epoch: u64,
+    owner: &PluginName,
+) -> Released {
+    let owner_left = |modules: &HashMap<String, ModuleEntry>| {
+        !modules.keys().any(|m| module_belongs_to(m, owner))
+    };
     // An entry that is gone, or is another incarnation's, is not this attempt's to settle: an
     // uninstall cleared it while the attempt was in flight, and a reinstall may have made a new
     // one whose own attempts would otherwise be miscounted here.
     let Some(entry) = modules.get_mut(module).filter(|entry| entry.epoch == epoch) else {
-        return false;
+        return Released {
+            unload: false,
+            owner_left: owner_left(modules),
+        };
     };
     entry.in_flight = entry.in_flight.saturating_sub(1);
-    if entry.in_flight > 0 || entry.channel.is_some() {
-        return false;
+    let unload = if entry.in_flight > 0 || entry.channel.is_some() {
+        false
+    } else {
+        modules.remove(module).is_some_and(|entry| entry.loaded)
+    };
+    Released {
+        unload,
+        owner_left: owner_left(modules),
     }
-    modules.remove(module).is_some_and(|entry| entry.loaded)
 }
 
 /// Has this plugin room for one more distinct module? Counts the ledger's own entries, unique by
@@ -287,19 +324,70 @@ fn admits_new_module<'a>(held: impl Iterator<Item = &'a str>, owner: &PluginName
         < MAX_MODULES_PER_PLUGIN
 }
 
-/// An empty token never resolves; a bare `__LunaNative.` cannot match. Scanned rather than indexed
-/// by token: the ledger holds at most `MAX_MODULES_PER_PLUGIN` per plugin. A scan per call is
-/// cheaper than keeping a second token-to-module index in step.
-fn module_for_native_channel(token: &str) -> Option<String> {
-    if token.is_empty() {
-        return None;
+/// A call holds a waiter until Bun answers; a call whose export never settles holds it until the
+/// process ends. The bound caps that memory but frees none.
+const MAX_CALLS_PER_MODULE: usize = 64;
+
+fn admits_call(held: usize) -> bool {
+    held < MAX_CALLS_PER_MODULE
+}
+
+#[derive(Debug)]
+enum Refused {
+    UnknownChannel,
+    TooManyCalls,
+}
+
+/// One call's hold on its channel, from the token's resolution until Bun answers. Released by
+/// `Drop` only on the channel it was taken on.
+struct CallSlot {
+    module: String,
+    owner: PluginName,
+    epoch: u64,
+    token: String,
+}
+
+impl CallSlot {
+    /// Resolves the token and takes a slot under one lock. A bare `__LunaNative.` gives an empty
+    /// token, which never resolves. Scans the ledger rather than keeping a second index in step:
+    /// it holds at most `MAX_MODULES_PER_PLUGIN` per plugin.
+    fn begin(token: &str) -> Result<Self, Refused> {
+        if token.is_empty() {
+            return Err(Refused::UnknownChannel);
+        }
+        let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        let (module, epoch, owner, channel) = modules
+            .iter_mut()
+            .find_map(|(module, entry)| {
+                let channel = entry.channel.as_mut().filter(|c| c.token == token)?;
+                Some((module, entry.epoch, entry.owner.clone(), channel))
+            })
+            .ok_or(Refused::UnknownChannel)?;
+        if !admits_call(channel.calls) {
+            return Err(Refused::TooManyCalls);
+        }
+        channel.calls += 1;
+        Ok(Self {
+            module: module.clone(),
+            owner,
+            epoch,
+            token: token.to_string(),
+        })
     }
-    NATIVE_MODULES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(_, entry)| entry.channel.as_ref().is_some_and(|c| c.token == token))
-        .map(|(module, _)| module.clone())
+}
+
+impl Drop for CallSlot {
+    fn drop(&mut self) {
+        let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(channel) = modules
+            .get_mut(&self.module)
+            .filter(|entry| entry.epoch == self.epoch)
+            .and_then(|entry| entry.channel.as_mut())
+            .filter(|channel| channel.token == self.token)
+        {
+            channel.calls = channel.calls.saturating_sub(1);
+        }
+    }
 }
 
 /// The module a pending-trust key is for. Keys are "module::rows", and rows come from
@@ -362,15 +450,13 @@ fn prompt_ended_unanswered(callback: &IpcCallback, module: &str, dependency: &st
 
 /// Drop a plugin's channel tokens on uninstall: a leftover renderer closure would keep invoking
 /// exports whose grants were just withdrawn. Not on disable, where the cleanup handler still runs.
-/// Also unloads each module from Bun, where it would live on; the ordering is in `send_if_current`.
+/// Also ends the plugin's process, or its modules would live on (ordering: `send_if_current`).
 pub(super) fn clear_native_channels(scope: &CleanupScope) {
-    clear_native_channels_with(scope, unload_in_child);
-}
-
-fn clear_native_channels_with(scope: &CleanupScope, mut unload: impl FnMut(&str)) {
     let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
-    for module in remove_scope(&mut modules, scope) {
-        unload(&module);
+    remove_scope(&mut modules, scope);
+    match scope {
+        CleanupScope::All => NATIVE_HOSTS.stop_all(Retired::Left),
+        CleanupScope::Plugin(owner) => NATIVE_HOSTS.stop(owner, Retired::Left),
     }
 }
 
@@ -393,15 +479,13 @@ fn remove_scope(modules: &mut HashMap<String, ModuleEntry>, scope: &CleanupScope
     }
 }
 
-/// Ask the child to unload one module and forget its cookies. Nothing awaits the answer: the
-/// entry has left the ledger already. Without a child (no native plugin ever registered) there is
-/// nothing to unload.
-fn unload_in_child(module: &str) {
-    crate::native_runtime::forget_module_cookies(module);
-    let Some(runtime) = NATIVE_RUNTIME.get() else {
-        return;
-    };
-    if let Err(e) = runtime.send_command(serde_json::json!({ "type": "cleanup", "name": module })) {
+/// Ask the owner's process to unload one module. Nothing awaits the answer: the entry has left the
+/// ledger already.
+fn unload_in_child(owner: &PluginName, module: &str) {
+    if let Err(e) = NATIVE_HOSTS.send(
+        owner,
+        serde_json::json!({ "type": "cleanup", "name": module }),
+    ) {
         crate::verr!("[NATIVE] Could not unload '{module}' from Bun: {e}");
     }
 }
@@ -426,11 +510,20 @@ pub(super) fn handle_native_call(msg: &IpcMessage, callback: IpcCallback) {
     // The channel carries the token Rust issued at registration, not the module name: a
     // plugin cannot reach a module it did not register by naming it.
     let token = msg.channel.strip_prefix("__LunaNative.").unwrap_or("");
-    let Some(module_name) = module_for_native_channel(token) else {
-        // Gated, and without the token: the caller is told, and the token must not reach the log.
-        crate::vprintln!("[NATIVE] Refused a call on an unissued channel");
-        ipc_callback_err(&callback, 403, "unknown native channel");
-        return;
+    let slot = match CallSlot::begin(token) {
+        Ok(slot) => slot,
+        Err(Refused::UnknownChannel) => {
+            // Gated, and without the token: the caller is told, and the token must not reach the
+            // log.
+            crate::vprintln!("[NATIVE] Refused a call on an unissued channel");
+            ipc_callback_err(&callback, 403, "unknown native channel");
+            return;
+        }
+        Err(Refused::TooManyCalls) => {
+            crate::vprintln!("[NATIVE] Refused a call: {MAX_CALLS_PER_MODULE} already in flight");
+            ipc_callback_err(&callback, 503, "too many native calls in flight");
+            return;
+        }
     };
     let export_name = msg
         .args
@@ -440,18 +533,13 @@ pub(super) fn handle_native_call(msg: &IpcMessage, callback: IpcCallback) {
         .to_string();
     let call_args: Vec<serde_json::Value> = msg.args.iter().skip(1).cloned().collect();
 
-    let Some(runtime) = NATIVE_RUNTIME.get() else {
-        ipc_callback_err(&callback, 500, "Native runtime not initialized");
-        return;
-    };
-
     let cmd = serde_json::json!({
         "type": "call",
-        "name": module_name,
+        "name": slot.module,
         "fn": export_name,
         "args": call_args,
     });
-    let rx = match runtime.send_command(cmd) {
+    let rx = match NATIVE_HOSTS.send(&slot.owner, cmd) {
         Ok(rx) => rx,
         Err(e) => {
             ipc_callback_err(&callback, 500, &e);
@@ -459,11 +547,14 @@ pub(super) fn handle_native_call(msg: &IpcMessage, callback: IpcCallback) {
         }
     };
     crate::state::rt_handle().spawn(async move {
-        match rx.await {
-            Ok(Ok(response)) => {
+        let answer = rx.await;
+        // Held until Bun answers or its process ends.
+        drop(slot);
+        match answer {
+            Ok(Ok(mut response)) => {
                 let val = response
-                    .get("result")
-                    .cloned()
+                    .get_mut("result")
+                    .map(serde_json::Value::take)
                     .unwrap_or(serde_json::Value::Null);
                 ipc_callback_ok(&callback, &val.to_string());
             }

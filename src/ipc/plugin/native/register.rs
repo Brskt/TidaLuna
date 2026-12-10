@@ -2,8 +2,11 @@ use crate::app_state::{IpcCallback, IpcMessage};
 use crate::ipc::plugin::source::MAX_CODE_BYTES;
 use crate::ipc::plugin::trust_prompt::recordable;
 use crate::ipc::plugin::{ipc_callback_err, ipc_callback_ok};
-use crate::native_runtime::NativeRuntime;
-use crate::state::{NATIVE_RUNTIME, NATIVE_RUNTIME_INIT};
+use crate::native_runtime::Host;
+use crate::plugins::name::PluginName;
+use crate::state::NATIVE_HOSTS;
+
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -26,27 +29,22 @@ fn admits_code(len: usize) -> bool {
     len <= MAX_CODE_BYTES
 }
 
-/// Initialize the native runtime (Bun child process) if not already running.
-fn ensure_native_runtime() -> Result<&'static NativeRuntime, String> {
-    if let Some(rt) = NATIVE_RUNTIME.get() {
-        return Ok(rt);
-    }
-    let _guard = NATIVE_RUNTIME_INIT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(rt) = NATIVE_RUNTIME.get() {
-        return Ok(rt);
-    }
+/// The owner's Bun process, started if it has none running.
+fn ensure_native_runtime(owner: &PluginName) -> Result<Arc<Host>, String> {
     let front = crate::frontend::load::get().ok_or_else(|| {
         "Failed to start native runtime: the front files were not loaded".to_string()
     })?;
-    let rt = NativeRuntime::spawn(crate::state::rt_handle(), &front.native_host)
-        .map_err(|e| format!("Failed to start native runtime: {e}"))?;
-    crate::vprintln!("[NATIVE] Bun process started");
-    if NATIVE_RUNTIME.set(rt).is_err() {
-        panic!("NATIVE_RUNTIME already initialized under init lock");
-    }
-    Ok(NATIVE_RUNTIME.get().unwrap())
+    NATIVE_HOSTS.ensure(owner, || {
+        let gone_owner = owner.clone();
+        let host = Host::spawn(
+            crate::state::rt_handle(),
+            &front.native_host,
+            owner.clone(),
+            Arc::new(move |why| super::gone::host_gone(gone_owner.clone(), why)),
+        )?;
+        crate::vprintln!("[NATIVE] Bun process started for '{}'", owner.as_str());
+        Ok(host)
+    })
 }
 
 pub(in crate::ipc::plugin) fn handle_register_native(
@@ -173,10 +171,10 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         code.len()
     );
 
-    // Spawns the Bun child the first time a session needs one, on this thread. It stays here on
-    // purpose: a `OnceLock` makes it once-per-process and it waits on nothing afterwards, while
-    // moving the spawn out of a tokio runtime context is what crashed it before.
-    let runtime = match ensure_native_runtime() {
+    // Spawns the plugin's Bun child on this thread when it has none running. It stays here on
+    // purpose: `--no-orphans` ties Bun to its spawning thread on Linux, and this thread lives as
+    // long as the app (see `Host::spawn_with`).
+    let runtime = match ensure_native_runtime(&declared_name) {
         Ok(rt) => rt,
         Err(e) => {
             ipc_callback_err(&callback, 500, &e);
@@ -280,7 +278,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         let trust_grants =
             TrustGrants::from_decisions(decisions.into_iter().map(|d| (d.module, d.granted)));
 
-        let scanned = scanned_rows(runtime, &code).await;
+        let scanned = scanned_rows(&runtime, &code).await;
         if let Some(progress) = &progress {
             progress.step();
         }
@@ -316,8 +314,8 @@ pub(in crate::ipc::plugin) fn handle_register_native(
 /// The rows `code` names in a literal `require`, from a scan Bun runs without
 /// evaluating anything. A hint: a scan that fails or misses a name leaves it to the sentinel,
 /// one row at a time, and the gate in Bun decides what loads either way.
-async fn scanned_rows(runtime: &NativeRuntime, code: &str) -> Vec<&'static str> {
-    let Ok(rx) = runtime.send_command(serde_json::json!({ "type": "scan", "code": code })) else {
+async fn scanned_rows(runtime: &Host, code: &str) -> Vec<&'static str> {
+    let Ok(rx) = runtime.send(serde_json::json!({ "type": "scan", "code": code })) else {
         return Vec::new();
     };
     let Ok(Ok(response)) = rx.await else {
@@ -479,11 +477,7 @@ struct RegisterAttempt {
 }
 
 /// Send register command to Bun, handle TRUST_REQUIRED sentinel.
-fn do_register(
-    runtime: &'static NativeRuntime,
-    mut attempt: RegisterAttempt,
-    callback: IpcCallback,
-) {
+fn do_register(runtime: Arc<Host>, mut attempt: RegisterAttempt, callback: IpcCallback) {
     let trust_json = attempt.trust_grants.to_json();
     // Carried per registration rather than in the child's environment: the sandbox can
     // withhold a register field from an untrusted plugin, and cannot withhold an env var
@@ -503,7 +497,7 @@ fn do_register(
     // register line is written, and the one place that checks its entry first.
     let rx = match attempt
         .reservation
-        .send_if_current(|| runtime.send_command(cmd))
+        .send_if_current(|| runtime.send(cmd).inspect(|_| runtime.arm()))
     {
         Ok(rx) => rx,
         Err(e) => {

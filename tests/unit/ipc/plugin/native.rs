@@ -41,6 +41,58 @@ fn minted(module: &str, hash: &str) -> String {
         .expect("entropy available")
 }
 
+/// The module a call on `token` reaches, through the call path itself.
+fn reached(token: &str) -> Option<String> {
+    CallSlot::begin(token).ok().map(|slot| slot.module.clone())
+}
+
+fn calls_on(module: &str) -> Option<usize> {
+    NATIVE_MODULES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(module)
+        .and_then(|entry| entry.channel.as_ref())
+        .map(|channel| channel.calls)
+}
+
+/// New code for a module replaces its channel while calls on the old one are still out: those
+/// returning must not free the slots of calls on the new one, or the bound stops holding.
+#[test]
+fn a_call_slot_of_a_replaced_channel_does_not_free_the_new_one() {
+    let module = "Slots/x.native.ts";
+    let old = CallSlot::begin(&minted(module, "h1")).expect("a live channel");
+    let new = CallSlot::begin(&minted(module, "h2")).expect("a live channel");
+
+    drop(old);
+
+    assert_eq!(
+        calls_on(module),
+        Some(1),
+        "the stale slot must leave the new channel's count alone"
+    );
+    drop(new);
+}
+
+/// Every call in flight holds a waiter until Bun answers; a plugin firing calls that never return
+/// would grow the waiters without limit.
+#[test]
+fn a_module_at_its_call_bound_refuses_the_next_call_until_one_returns() {
+    let token = minted("CallBound/x.native.ts", "h");
+    let mut held: Vec<CallSlot> = (0..MAX_CALLS_PER_MODULE)
+        .map(|_| CallSlot::begin(&token).expect("under the bound"))
+        .collect();
+
+    assert!(matches!(
+        CallSlot::begin(&token),
+        Err(Refused::TooManyCalls)
+    ));
+    held.pop();
+    assert!(
+        CallSlot::begin(&token).is_ok(),
+        "a returned call frees its slot"
+    );
+}
+
 /// The channel must not be derivable from the module name: it used to be `__LunaNative.{name}`;
 /// any plugin could type another's name to call its native exports.
 #[test]
@@ -49,7 +101,7 @@ fn the_channel_token_is_not_the_module_name() {
     assert!(!token.contains("TokenShape"));
     assert!(!token.contains("secret"));
     assert_eq!(
-        module_for_native_channel(&token).as_deref(),
+        reached(&token).as_deref(),
         Some("TokenShape/secret.native.ts")
     );
 }
@@ -58,7 +110,7 @@ fn the_channel_token_is_not_the_module_name() {
 fn a_module_name_is_not_a_channel() {
     minted("NameGuess/secret.native.ts", "hash");
     assert!(
-        module_for_native_channel("NameGuess/secret.native.ts").is_none(),
+        reached("NameGuess/secret.native.ts").is_none(),
         "guessing the name must not reach the module"
     );
 }
@@ -106,8 +158,8 @@ fn uninstalling_clears_every_token_the_plugin_held() {
 
     clear_native_channels(&CleanupScope::Plugin(owner("Gone")));
 
-    assert!(module_for_native_channel(&a).is_none());
-    assert!(module_for_native_channel(&b).is_none());
+    assert!(reached(&a).is_none());
+    assert!(reached(&b).is_none());
 }
 
 /// Different code is a real supersession: trust is keyed by code hash, and Bun's one slot now holds
@@ -116,11 +168,8 @@ fn uninstalling_clears_every_token_the_plugin_held() {
 fn re_registering_different_code_revokes_the_previous_token() {
     let old = minted("Reload/x.native.ts", "hash-old");
     let new = minted("Reload/x.native.ts", "hash-new");
-    assert!(module_for_native_channel(&old).is_none());
-    assert_eq!(
-        module_for_native_channel(&new).as_deref(),
-        Some("Reload/x.native.ts")
-    );
+    assert!(reached(&old).is_none());
+    assert_eq!(reached(&new).as_deref(), Some("Reload/x.native.ts"));
 }
 
 /// Minting a fresh token per call evicted the one already handed to a concurrent caller, leaving it
@@ -131,7 +180,7 @@ fn the_same_registration_hands_back_the_same_token() {
     let second = minted("Twice/x.native.ts", "hash-same");
     assert_eq!(first, second);
     assert_eq!(
-        module_for_native_channel(&first).as_deref(),
+        reached(&first).as_deref(),
         Some("Twice/x.native.ts"),
         "the token handed to the first caller must stay live"
     );
@@ -148,10 +197,7 @@ fn a_registration_outlived_by_an_uninstall_mints_nothing() {
 
     assert!(reservation.mint("hash").is_err());
     let reinstalled = minted(module, "hash");
-    assert_eq!(
-        module_for_native_channel(&reinstalled).as_deref(),
-        Some(module)
-    );
+    assert_eq!(reached(&reinstalled).as_deref(), Some(module));
 }
 
 /// A plugin at its bound re-registering a module it already holds takes no new slot: refusing it
@@ -203,12 +249,13 @@ fn a_module_cannot_hold_unlimited_attempts() {
 }
 
 fn entry_with(in_flight: usize, with_channel: bool) -> ModuleEntry {
-    let mut entry = ModuleEntry::fresh();
+    let mut entry = ModuleEntry::fresh(owner("Entry"));
     entry.in_flight = in_flight;
     if with_channel {
         entry.channel = Some(Channel {
             token: "t".to_string(),
             code_hash: "h".to_string(),
+            calls: 0,
         });
     }
     entry
@@ -267,9 +314,35 @@ fn an_attempt_that_loaded_a_module_but_got_no_channel_unloads_it_as_it_goes() {
     ] {
         let epoch = entry.epoch;
         let mut modules = HashMap::from([(module.to_string(), entry)]);
-        assert_eq!(release(&mut modules, module, epoch), unloads, "{what}");
+        assert_eq!(
+            release(&mut modules, module, epoch, &owner("Orphan")).unload,
+            unloads,
+            "{what}"
+        );
         assert_eq!(modules.contains_key(module), kept, "{what}");
     }
+}
+
+/// A release whose entry an uninstall already cleared must still report whether its plugin holds
+/// anything; returning early would leave its process running with no entry to stop it.
+#[test]
+fn a_stale_release_still_reports_the_owner_gone() {
+    let stale = entry_with(1, false);
+    let epoch = stale.epoch;
+    let mut modules: HashMap<String, ModuleEntry> = HashMap::new();
+    let r = release(&mut modules, "Stale/x.native.ts", epoch, &owner("Stale"));
+    assert!(!r.unload);
+    assert!(
+        r.owner_left,
+        "no entry left for the owner: its process must go"
+    );
+
+    modules.insert("Stale/y.native.ts".to_string(), entry_with(0, true));
+    let r = release(&mut modules, "Stale/x.native.ts", epoch, &owner("Stale"));
+    assert!(
+        !r.owner_left,
+        "another module of the owner keeps its process"
+    );
 }
 
 /// A register queued for Bun marks its module as one Bun may run: unmarked, the attempt's release
@@ -292,20 +365,21 @@ fn a_module_counts_as_loaded_once_its_register_is_queued() {
     drop(reservation);
 }
 
-/// An uninstall unloads each module it clears, through the body `clear_native_channels` runs.
+/// An uninstall must stop the plugin's process; otherwise its modules would keep running.
 #[test]
-fn uninstalling_unloads_each_module_it_cleared() {
-    let _a = minted("Unload/one.native.ts", "hash");
-    let reservation =
-        PendingRegistration::reserve("Unload/two.native.ts", &owner("Unload")).expect("admitted");
+fn uninstalling_stops_the_plugins_process() {
+    let host = crate::native_runtime::Host::detached(owner("Unload"), std::sync::Arc::new(|_| {}));
+    let held = host.clone();
+    NATIVE_HOSTS
+        .ensure(&owner("Unload"), move || Ok(held))
+        .expect("the table takes the host");
 
-    let mut unloaded = Vec::new();
-    clear_native_channels_with(&CleanupScope::Plugin(owner("Unload")), |module| {
-        unloaded.push(module.to_string())
-    });
-    unloaded.sort();
-    assert_eq!(unloaded, ["Unload/one.native.ts", "Unload/two.native.ts"]);
-    drop(reservation);
+    clear_native_channels(&CleanupScope::Plugin(owner("Unload")));
+
+    assert!(
+        !host.is_live(),
+        "the plugin's process outlived its uninstall"
+    );
 }
 
 /// The trust dialog can sit open past an uninstall; its retry would then write a register line for
@@ -317,7 +391,7 @@ fn a_register_admitted_before_an_uninstall_is_not_sent_after_it() {
             .expect("admitted");
     assert_eq!(reservation.send_if_current(|| Ok(1)), Ok(1));
 
-    clear_native_channels_with(&CleanupScope::Plugin(owner("LateRegister")), |_| {});
+    clear_native_channels(&CleanupScope::Plugin(owner("LateRegister")));
 
     let mut sent = false;
     let refused = reservation.send_if_current(|| {
@@ -334,7 +408,7 @@ fn a_register_admitted_before_an_uninstall_is_not_sent_after_it() {
 fn a_reinstall_is_not_taken_for_the_attempt_that_preceded_it() {
     let name = "Reinstall/x.native.ts";
     let stale = PendingRegistration::reserve(name, &owner("Reinstall")).expect("admitted");
-    clear_native_channels_with(&CleanupScope::Plugin(owner("Reinstall")), |_| {});
+    clear_native_channels(&CleanupScope::Plugin(owner("Reinstall")));
     let fresh = PendingRegistration::reserve(name, &owner("Reinstall")).expect("admitted");
 
     assert!(stale.send_if_current(|| Ok(())).is_err());

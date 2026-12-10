@@ -400,6 +400,14 @@ impl PluginManager {
             .collect()
     }
 
+    /// `owner`'s loads out of one [`Self::loaded_loads`] snapshot.
+    pub(crate) fn loads_of(&self, owner: &super::name::PluginName) -> Vec<(String, u64)> {
+        self.loaded_loads()
+            .into_iter()
+            .filter(|(url, _)| self.name_for_url(url) == Some(owner))
+            .collect()
+    }
+
     /// Retire every load this manager has live, and name them.
     ///
     /// The bulk form is the point: naming the loads and dropping them in one call lets a session

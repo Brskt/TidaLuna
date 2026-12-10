@@ -63,6 +63,17 @@ fn retiring_every_load_names_exactly_what_it_dropped() {
     );
 }
 
+/// A dead process's loads are named at its death, and only that plugin's loads are named.
+#[test]
+fn loads_of_names_only_one_owners_loads() {
+    let mut mgr = PluginManager::new();
+    let url_a = "https://a.invalid/a.mjs";
+    let id_a = mgr.mark_loading(url_a, &named("A"), 1, "cap-a", 0);
+    mgr.mark_loading("https://b.invalid/b.mjs", &named("B"), 2, "cap-b", 0);
+
+    assert_eq!(mgr.loads_of(&named("A")), vec![(url_a.to_string(), id_a)]);
+}
+
 /// Readiness is read through the transition rather than through a field: `mark_ready` only
 /// matches a LOADING entry; a second one finding nothing to promote is the manager saying
 /// the first moved the state. That pins the machine, where a peek only pinned a value.

@@ -301,6 +301,10 @@ pub(super) async fn watch_ack(url: String, load_id: u64, ticket: Ticket) {
     }
 }
 
+/// The reason a load's card shows when its plugin's native process ended. Worded neutrally: Bun
+/// itself can crash without any fault of the plugin.
+pub(super) const NATIVE_STOPPED: &str = "Not loaded: its native process stopped";
+
 /// Whether a load that stopped on its own still owes its notice, read under the pass lock: a page
 /// change or a newer load since would make it wrong.
 pub(super) fn stop_owed(
