@@ -205,9 +205,11 @@ jobs:
         with:
           components: clippy
 
-      # The host script tests spawn bun.
+      # The host script tests spawn bun: the version the app ships, not the latest.
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
 
       # Without this key the Connect receiver is compiled out, clippy and tests alike.
       - name: Write TIDAL Connect private key

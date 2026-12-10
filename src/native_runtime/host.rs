@@ -553,3 +553,6 @@ async fn watch(host: Arc<Host>, limits: Limits) {
     }
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/native_runtime/host.rs"]
+mod tests;

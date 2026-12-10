@@ -49,9 +49,9 @@ pub(crate) fn rt_handle() -> &'static tokio::runtime::Handle {
 
 pub(crate) static DB: std::sync::OnceLock<crate::db::DbActor> = std::sync::OnceLock::new();
 
-pub(crate) static NATIVE_RUNTIME: std::sync::OnceLock<crate::native_runtime::NativeRuntime> =
-    std::sync::OnceLock::new();
-pub(crate) static NATIVE_RUNTIME_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One Bun process per plugin that registered a native module.
+pub(crate) static NATIVE_HOSTS: std::sync::LazyLock<crate::native_runtime::Hosts> =
+    std::sync::LazyLock::new(Default::default);
 
 pub(crate) fn db() -> &'static crate::db::DbActor {
     DB.get().expect("DB actor not initialized")

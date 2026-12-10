@@ -12,7 +12,7 @@ const MAX_LEN: usize = 214;
 /// `name` or `@scope/name`; each part is ASCII alphanumerics, space or `._+-`, starts with an
 /// alphanumeric, ends with neither `.` nor a space (Windows drops both), has no `..` and is no
 /// device name. ASCII only, so that SQLite's `NOCASE` folds what case-blind file systems fold.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PluginName(String);
 
 /// Why a name was refused, worded for the user who installed the plugin.

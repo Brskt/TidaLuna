@@ -12,7 +12,7 @@ use std::process::Command;
 /// layout the app uses at runtime, so the probe runs the shipped interpreter when one
 /// is built. Falls back to the name alone - production refuses that on purpose, but a
 /// checkout with no `dist/` still has to be able to run its own tests.
-fn bun_path(root: &Path) -> PathBuf {
+pub(super) fn bun_path(root: &Path) -> PathBuf {
     let name = if cfg!(windows) { "bun.exe" } else { "bun" };
     super::find_binary(&root.join("dist"), name).unwrap_or_else(|| PathBuf::from(name))
 }
