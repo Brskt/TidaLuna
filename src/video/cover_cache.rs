@@ -6,6 +6,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::video::cover::CoverKey;
@@ -163,9 +164,49 @@ impl CoverCache {
     }
 }
 
-/// The user's "Clear cache", beside the audio cache's: off the UI thread it is called from.
+const IDLE: u8 = 0;
+const SWEEPING: u8 = 1;
+/// A sweep runs, and a Clear came after it started: the same task sweeps once more.
+const AGAIN: u8 = 2;
+
+static CLEARING: AtomicU8 = AtomicU8::new(IDLE);
+
+/// The user's "Clear cache", beside the audio cache's; it runs off the UI thread. One task runs at
+/// a time and sweeps again for any Clear made during its sweep: a flood of Clears holds one
+/// blocking thread instead of one each, and none goes unswept.
 pub(crate) fn queue_clear() {
-    crate::state::rt_handle().spawn_blocking(|| COVER_CACHE.clear());
+    let before = CLEARING.update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        if state == IDLE { SWEEPING } else { AGAIN }
+    });
+    if before == IDLE {
+        crate::state::rt_handle().spawn_blocking(sweep_until_settled);
+    }
+}
+
+fn sweep_until_settled() {
+    let _unstuck = Unstuck;
+    loop {
+        COVER_CACHE.clear();
+        if CLEARING
+            .compare_exchange(SWEEPING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+        // A Clear came during that sweep; the next sweep starts after that Clear and covers it.
+        CLEARING.store(SWEEPING, Ordering::Release);
+    }
+}
+
+/// Resets the running mark after a panic; left set, it would turn every later Clear away.
+struct Unstuck;
+
+impl Drop for Unstuck {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            CLEARING.store(IDLE, Ordering::Release);
+        }
+    }
 }
 
 #[cfg(test)]
