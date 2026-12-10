@@ -4,6 +4,7 @@
 
 use super::path_probe::DIALOG_PATHS;
 use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
+use crate::platform::clipboard::WriteFault;
 use crate::state::{NotAdmitted, Pool};
 use crate::app_state::{IpcCallback, IpcMessage, is_safe_open_url, open_in_os};
 use crate::ui::destination_dialog::{Native, Refusal, Request, choose_destination, classify};
@@ -28,6 +29,54 @@ const MAX_BOX_TEXT_BYTES: u64 = 64 << 10;
 static PLUGIN_BOXES: LazyLock<Pool> =
     LazyLock::new(|| Pool::with_queue_cap(BOXES_OPEN_AT_ONCE, BOXES_WAITING));
 
+/// `clipboardWriteText(text) -> Promise<void>`: resolved once the text is written, as Electron
+/// does. A non-string is refused: `IpcMessage::arg` would read it as an empty text, which would
+/// clear the clipboard.
+pub(super) fn handle_clipboard_write_text(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
+    let Some(text) = msg.args.first().and_then(Value::as_str) else {
+        ipc_callback_err(&callback, 400, "clipboardWriteText: text must be a string");
+        return;
+    };
+    let written = match crate::platform::clipboard::write_text(text.to_owned()) {
+        Ok(written) => written,
+        Err(fault @ WriteFault::Busy) => {
+            ipc_callback_err(
+                &callback,
+                503,
+                &format!("clipboardWriteText refused: {fault}"),
+            );
+            return;
+        }
+        Err(fault) => {
+            ipc_callback_err(
+                &callback,
+                500,
+                &format!("clipboardWriteText failed: {fault}"),
+            );
+            return;
+        }
+    };
+    if park_query(query_id, callback).is_none() {
+        return;
+    }
+    crate::state::rt_handle().spawn(async move {
+        let written = written.await;
+        let Some(callback) = take_ipc_callback(query_id) else {
+            return;
+        };
+        match written {
+            Ok(Ok(())) => ipc_callback_ok(&callback, "null"),
+            Ok(Err(why)) => {
+                ipc_callback_err(&callback, 500, &format!("clipboardWriteText failed: {why}"));
+            }
+            Err(_) => {
+                let why = "clipboardWriteText failed: the clipboard thread stopped";
+                ipc_callback_err(&callback, 500, why);
+            }
+        }
+    });
+}
+
 struct MessageBox {
     title: String,
     message: String,
@@ -48,10 +97,6 @@ impl MessageBox {
             })
             .map(|_| ())
     }
-/// `clipboardWriteText(text) -> Promise<void>`
-pub(super) fn handle_clipboard_write_text(msg: &IpcMessage, callback: IpcCallback) {
-    crate::platform::clipboard::write_text(msg.arg(0).to_string());
-    ipc_callback_ok(&callback, "null");
 }
 
 /// Shows `dialog` once a place is free, then hands the button pressed (`None`: closed unanswered)

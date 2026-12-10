@@ -162,7 +162,7 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             proxy::handle_proxy_head_dispatch(&msg, query_id, callback);
         }
         "__Luna.clipboardWriteText" => {
-            lib_native::handle_clipboard_write_text(&msg, callback);
+            lib_native::handle_clipboard_write_text(&msg, query_id, callback);
         }
         "__Luna.openExternal" => {
             lib_native::handle_open_external(&msg, callback);
