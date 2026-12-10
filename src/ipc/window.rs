@@ -1,4 +1,5 @@
 use crate::app_state::{AppState, IpcMessage, Opener, open_in_os, toggle_devtools, with_state};
+use crate::db::Setting;
 use crate::ui::activation::ACTIVATION;
 use crate::ui::app_window::AppWindow;
 use crate::ui::flush::{FlushBatch, run_flush_batch, take_flush_batch};
@@ -149,7 +150,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         "settings.close_to_tray" => {
             crate::vprintln!("[TRAY]   IPC settings.close_to_tray received");
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(false);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::CloseToTray, move |_, conn| {
                 crate::settings::save_close_to_tray(conn, enabled);
             });
             if enabled {
@@ -162,7 +163,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
                     state.close_to_tray = created;
                 });
                 if !created {
-                    crate::state::db().post(|_, conn| {
+                    crate::state::db().post_latest(Setting::CloseToTray, |_, conn| {
                         crate::settings::save_close_to_tray(conn, false);
                     });
                     crate::app_state::eval_js(
@@ -183,7 +184,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         #[cfg(target_os = "windows")]
         "settings.volume_sync" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::VolumeSync, move |_, conn| {
                 crate::settings::save_volume_sync(conn, enabled);
             });
             crate::app_state::with_state(|state| {
@@ -196,7 +197,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
             // Persist the ASIO toggle (the mode switch itself rides on `player.devices.set`;
             // this only saves the preference, re-seeded into the frontend on next boot).
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(false);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::Asio, move |_, conn| {
                 crate::settings::save_asio(conn, enabled);
             });
             crate::vprintln!("[PLAYER] ASIO mode persisted: {enabled}");
@@ -212,14 +213,14 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         }
         "updater.set_auto_check" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::UpdateAutoCheck, move |_, conn| {
                 crate::settings::save_update_auto_check(conn, enabled);
             });
             crate::vprintln!("[UPDATER] Auto-check set to {enabled}");
         }
         "settings.set_plugin_update_at_boot" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::PluginUpdateAtBoot, move |_, conn| {
                 crate::settings::save_plugin_update_at_boot(conn, enabled);
             });
             crate::vprintln!("[PLUGIN] Update check at launch set to {enabled}");
@@ -231,7 +232,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
             // normalizations have to agree.
             let channel = msg.arg(0).to_string();
             let now = crate::updater::UpdateChannel::from_setting(&channel);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::UpdateChannel, move |_, conn| {
                 crate::settings::save_update_channel(conn, &channel);
             });
             crate::updater::channel_changed(now);
@@ -244,7 +245,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(crate::logging::MAX_LOG_LEVEL as u64) as u8;
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::LogLevel, move |_, conn| {
                 crate::settings::save_log_level(conn, level);
             });
             crate::logging::set_log_level(level);
@@ -258,7 +259,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         }
         "settings.set_console" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(false);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::Console, move |_, conn| {
                 crate::settings::save_console(conn, enabled);
             });
             crate::vprintln!("[LOGGING] Console window set to {enabled} (applies on restart)");
@@ -292,7 +293,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
                         as u8
                 })
                 .unwrap_or(0);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::Crossfade, move |_, conn| {
                 crate::settings::save_crossfade_enabled(conn, enabled);
                 crate::settings::save_crossfade_secs(conn, secs);
             });
@@ -304,7 +305,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         }
         // The page's confirmation that the banner of `settings.store_repair` is on the screen.
         "settings.store_repair_ack" => {
-            crate::state::db().post(|plugins, settings| {
+            crate::state::db().post_latest(Setting::StoreRepairAck, |plugins, settings| {
                 crate::db::acknowledge_repairs(plugins, settings);
             });
         }

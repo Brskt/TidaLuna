@@ -97,6 +97,59 @@ fn closing_runs_what_was_queued() {
     assert_eq!(written, 7, "the write queued before the close was lost");
 }
 
+/// Blocks the actor on a job that waits for the returned sender, and returns once the actor has
+/// started it. Sending on the sender, or dropping it, releases the actor.
+fn hold(db: &DbActor) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    db.post(move |_, _| {
+        let _ = started_tx.send(());
+        let _ = held.recv();
+    });
+    started.recv().expect("the actor runs the holder");
+    release
+}
+
+/// The quit path's flush would otherwise return with the change unwritten.
+#[test]
+fn a_setting_written_into_a_full_queue_lands_before_the_flush() {
+    let (db, _dir) = actor();
+    let release = hold(&db);
+    for _ in 0..QUEUE_CAPACITY {
+        db.post(|_, _| {});
+    }
+    let written = Arc::new(Mutex::new(None));
+
+    let full = db.clone();
+    let into = Arc::clone(&written);
+    within_bound("it waited on the actor", move || {
+        full.post_latest(Setting::LogLevel, move |_, _| {
+            *into.lock().unwrap() = Some(3)
+        });
+    });
+    release.send(()).expect("the holder waits");
+    db.flush();
+
+    assert_eq!(*written.lock().unwrap(), Some(3));
+}
+
+/// Runs `work` on its own thread and panics with `stuck` if it does not finish within the bound; a
+/// hang becomes a failure. A panic inside `work` is re-raised as is.
+fn within_bound(stuck: &str, work: impl FnOnce() + Send + 'static) {
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        work();
+        let _ = done_tx.send(());
+    });
+    match done.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(worker.join().expect_err("it ended without reporting done"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{stuck}"),
+    }
+}
+
 // How `DbActor::open` meets a plugins.db it cannot use. settings.db has its own repair, tested
 // beside it.
 

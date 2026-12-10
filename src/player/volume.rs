@@ -180,33 +180,20 @@ impl OutputLevel {
 /// newest level, not one write per step of a dragged slider or phone.
 pub(super) struct LevelStore {
     pub(super) db: crate::db::DbActor,
-    /// The newest level no queued write has taken yet: `Some` exactly while one write is queued.
-    pub(super) unsaved: std::sync::Arc<std::sync::Mutex<Option<OutputLevel>>>,
 }
 
 impl LevelStore {
-    /// Called under the `OutputLevel` lock, so levels arrive here in the order they were set.
+    /// Called under the `OutputLevel` lock and, in the app, the `AppState` lock; the write never
+    /// waits on the actor. Levels arrive in the order they were set, and the newest lands.
     fn save(&self, level: OutputLevel) {
-        if self
-            .unsaved
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(level)
-            .is_some()
-        {
-            return;
-        }
-        let unsaved = std::sync::Arc::clone(&self.unsaved);
-        self.db.post(move |_, settings| {
-            let level = unsaved.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(level) = level {
+        self.db
+            .post_latest(crate::db::Setting::OutputLevel, move |_, settings| {
                 crate::settings::save_output_level(
                     settings,
                     level.volume.as_percent(),
                     level.audible.as_percent(),
                 );
-            }
-        });
+            });
     }
 }
 

@@ -28,6 +28,7 @@ pub(crate) use native::native_data_dirs;
 pub(crate) use scrub::scrub_real_tokens;
 
 use crate::app_state::{IpcCallback, IpcMessage, PendingQuery, with_state};
+use crate::db::Setting;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
@@ -242,7 +243,7 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
         // answered 409 at once. A decode already running is not interrupted mid-frame.
         "settings.set_video_codec" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(false);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::VideoCodec, move |_, conn| {
                 crate::settings::save_video_codec_enabled(conn, enabled);
             });
             let answered = crate::video::codec::set_enabled(enabled);
@@ -278,7 +279,7 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
         // once the change is applied, and on nothing else.
         "settings.set_audio_cache_enabled" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::AudioCacheEnabled, move |_, conn| {
                 crate::settings::save_audio_cache_enabled(conn, enabled);
             });
             crate::player::cache::queue_switch(enabled, Some(audio_cache_completion(callback)));
@@ -302,7 +303,7 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
                 ipc_callback_err(&callback, 400, "audio cache size is not a number");
                 return;
             };
-            crate::state::db().post(move |_, conn| {
+            crate::state::db().post_latest(Setting::AudioCacheGb, move |_, conn| {
                 crate::settings::save_audio_cache_gb(conn, gb);
             });
             crate::player::cache::queue_resize(

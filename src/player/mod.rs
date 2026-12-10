@@ -198,10 +198,7 @@ impl Player {
             download_cancel: std::sync::Mutex::new(None),
             committed_track,
             output_level: std::sync::Mutex::new(restored.unwrap_or(OutputLevel::START)),
-            level_store: settings.map(|db| LevelStore {
-                db,
-                unsaved: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            }),
+            level_store: settings.map(|db| LevelStore { db }),
             governor,
             normalization,
             device_watch: std::sync::Mutex::new(None),

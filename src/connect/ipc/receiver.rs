@@ -132,7 +132,7 @@ pub(super) fn toggle_mode(toggle: crate::connect::receiver::queue::ModeToggle) {
 pub(super) fn set_always_on(msg: &IpcMessage) {
     let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(true);
     set_receiver_enabled(enabled);
-    crate::state::db().post(move |_, conn| {
+    crate::state::db().post_latest(crate::db::Setting::ReceiverAlwaysOn, move |_, conn| {
         crate::settings::save_receiver_always_on(conn, enabled);
     });
     crate::vprintln!("[connect::ipc] Receiver always-on set to {}", enabled);

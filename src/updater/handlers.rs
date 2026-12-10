@@ -446,7 +446,7 @@ pub(crate) fn handle_updater_dismiss(msg: &crate::app_state::IpcMessage) {
 
     crate::vprintln!("[UPDATER] Dismissed version v{version}");
     let persisted = version.clone();
-    crate::state::db().post(move |_, conn| {
+    crate::state::db().post_latest(crate::db::Setting::UpdateSkipVersion, move |_, conn| {
         crate::settings::save_update_skip_version(conn, &persisted);
     });
 

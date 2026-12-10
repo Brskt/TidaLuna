@@ -1,7 +1,8 @@
 use rusqlite::{Connection, ErrorCode};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 
 pub(crate) type BoxedFn = Box<dyn FnOnce(&mut Connection, &mut Connection) + Send + 'static>;
@@ -9,12 +10,86 @@ pub(crate) type BoxedFn = Box<dyn FnOnce(&mut Connection, &mut Connection) + Sen
 /// What the actor's channel carries.
 enum Msg {
     Run(BoxedFn),
+    /// Nothing to run: the actor drains its overflow on every message, this one included.
+    Wake,
     /// Close both connections once everything queued before it has run, then answer.
     Close(mpsc::SyncSender<()>),
 }
 
-/// Operations the actor's channel holds before a sender waits.
-pub(crate) const QUEUE_CAPACITY: usize = 64;
+/// Operations the actor's channel holds before a sender waits. It has room for every admitted
+/// operation, one write per setting, every permitted blocking call and the quit path's senders.
+/// The user's decided writes, bounded by their caller, take the room left over, then the overflow.
+pub(crate) const QUEUE_CAPACITY: usize = 1024;
+
+/// A setting whose newest value is all that counts: [`DbActor::post_latest`] keeps at most one
+/// write per setting waiting.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Setting {
+    CloseToTray,
+    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+    VolumeSync,
+    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+    Asio,
+    UpdateAutoCheck,
+    PluginUpdateAtBoot,
+    UpdateChannel,
+    LogLevel,
+    Console,
+    Crossfade,
+    VideoCodec,
+    AudioCacheEnabled,
+    AudioCacheGb,
+    ReceiverAlwaysOn,
+    UpdateSkipVersion,
+    StoreRepairAck,
+    /// Stays last: it sizes [`Setting::COUNT`].
+    OutputLevel,
+}
+
+impl Setting {
+    const COUNT: usize = Self::OutputLevel as usize + 1;
+}
+
+/// Runs that did not fit in a full queue; the actor runs them before its next message. A write
+/// that must land neither waits nor is refused, and may overtake messages queued earlier, as a
+/// setting's newest value can.
+#[derive(Default)]
+struct Overflow {
+    runs: Mutex<Vec<BoxedFn>>,
+    /// Set when runs are pushed; the actor clears it on every message and locks only if it was set.
+    waiting: AtomicBool,
+}
+
+impl Overflow {
+    fn push(&self, run: BoxedFn) {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(run);
+        self.waiting.store(true, Ordering::Release);
+    }
+
+    fn drain(&self) -> Vec<BoxedFn> {
+        if !self.waiting.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.runs.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    overflow: Overflow,
+    /// The newest write of each setting not yet run.
+    latest: Mutex<[Option<BoxedFn>; Setting::COUNT]>,
+}
+
+impl Shared {
+    fn latest(&self) -> MutexGuard<'_, [Option<BoxedFn>; Setting::COUNT]> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 
 /// What kept a database from opening, as far as the user can act on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +354,7 @@ pub(crate) fn acknowledge_repairs(plugins: &Connection, settings: &Connection) {
 #[derive(Clone)]
 pub(crate) struct DbActor {
     tx: mpsc::SyncSender<Msg>,
+    shared: Arc<Shared>,
     // Declared after `tx`, which drops first: the join would otherwise wait on a loop this
     // sender keeps open.
     actor: Arc<ActorThread>,
@@ -316,6 +392,8 @@ impl DbActor {
         let (tx, rx) = mpsc::sync_channel::<Msg>(QUEUE_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), OpenError>>(0);
         let data_dir = data_dir.to_owned();
+        let shared = Arc::new(Shared::default());
+        let actor_shared = Arc::clone(&shared);
 
         let handle = std::thread::Builder::new()
             .name("db-actor".into())
@@ -344,23 +422,31 @@ impl DbActor {
                 // A panicking operation is abandoned, not the thread: dead, it would drop every
                 // later write and hang every caller. The unwind rolls back its transaction and
                 // drops its `Stable`, which leaves the connections usable; its other work is lost.
-                let mut asked_to_close = None;
-                while let Ok(msg) = rx.recv() {
-                    let f = match msg {
-                        Msg::Run(f) => f,
-                        Msg::Close(done) => {
-                            asked_to_close = Some(done);
-                            break;
-                        }
-                    };
-                    let run = AssertUnwindSafe(|| f(&mut plugins_conn, &mut settings_conn));
-                    if let Err(payload) = std::panic::catch_unwind(run) {
+                let mut run = |f: BoxedFn| {
+                    let call = AssertUnwindSafe(|| f(&mut plugins_conn, &mut settings_conn));
+                    if let Err(payload) = std::panic::catch_unwind(call) {
                         crate::verr!(
                             "[DB]     A queued operation panicked and was abandoned: {}",
                             crate::platform::refusal::panic_message(&*payload)
                         );
                     }
+                };
+                let mut asked_to_close = None;
+                // The overflow drains ahead of each message: a `flush` or a `Close` answers only
+                // once every run deferred before it was sent has run.
+                while let Ok(msg) = rx.recv() {
+                    actor_shared.overflow.drain().into_iter().for_each(&mut run);
+                    match msg {
+                        Msg::Run(f) => run(f),
+                        Msg::Wake => {}
+                        Msg::Close(done) => {
+                            asked_to_close = Some(done);
+                            break;
+                        }
+                    }
                 }
+                actor_shared.overflow.drain().into_iter().for_each(&mut run);
+                drop(run);
                 close_connection(plugins_conn);
                 close_connection(settings_conn);
                 if let Some(done) = asked_to_close {
@@ -375,7 +461,7 @@ impl DbActor {
             handle: Some(handle),
         });
         init_rx.recv().expect("db-actor init channel closed")?;
-        Ok(Self { tx, actor })
+        Ok(Self { tx, shared, actor })
     }
 
     /// Execute a closure on the database actor thread with both connections.
@@ -406,13 +492,11 @@ impl DbActor {
             .expect("the db-actor dropped the operation: it panicked, or the actor stopped first")
     }
 
-    /// Queue a closure on the actor thread without waiting for its result.
+    /// Queue a closure on the actor thread without waiting for its result, blocking while the queue
+    /// is full (dropping a write would lose it silently). For callers that may wait, like the quit
+    /// path. Runs in submission order, but the overflow's runs go ahead of queued messages.
     ///
-    /// Submission order is execution order: one bounded channel feeds one thread. That is what a
-    /// caller on the CEF UI thread needs, where [`call`](DbActor::call) freezes rendering and
-    /// input for the whole round trip; a handler owing the renderer an answer invokes its IPC
-    /// callback from inside the closure. Bounded, so a caller that outruns the actor by
-    /// [`QUEUE_CAPACITY`] operations waits: dropping a write would lose it silently.
+    /// The UI thread uses [`post_latest`](DbActor::post_latest) or [`try_post`](DbActor::try_post).
     pub fn post<F>(&self, f: F)
     where
         F: FnOnce(&mut Connection, &mut Connection) + Send + 'static,
@@ -420,6 +504,57 @@ impl DbActor {
         if self.tx.send(Msg::Run(Box::new(f))).is_err() {
             // Nothing awaits a post; this log is the only place the loss can surface.
             crate::verr!("[DB]     Queued operation dropped: the db-actor has stopped");
+        }
+    }
+
+    /// Returns the run when the queue is full. A stopped actor drops it and logs the loss, as
+    /// `post` does.
+    fn try_send_run(&self, f: BoxedFn) -> Result<(), BoxedFn> {
+        match self.tx.try_send(Msg::Run(f)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(msg)) => {
+                let Msg::Run(f) = msg else {
+                    unreachable!("only a run was sent")
+                };
+                Err(f)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                crate::verr!("[DB]     Queued operation dropped: the db-actor has stopped");
+                Ok(())
+            }
+        }
+    }
+
+    /// Queue `f`, or hand it to the actor's overflow when the queue is full. Never waits and never
+    /// refuses. It serves a write that must land: one from a caller that cannot wait (the UI
+    /// thread, an `AppState` lock holder), or one the user decided.
+    fn defer(&self, f: BoxedFn) {
+        if let Err(f) = self.try_send_run(f) {
+            self.shared.overflow.push(f);
+            // A full queue needs no wake: it holds a message the actor has yet to take, and the
+            // actor drains the overflow before running that message.
+            let _ = self.tx.try_send(Msg::Wake);
+        }
+    }
+
+    /// Keeps at most one write of `key` waiting: it holds the queue position of the first closure
+    /// but runs the newest one; a read queued in between may see a value submitted after the read.
+    /// Never waits.
+    pub fn post_latest<F>(&self, key: Setting, f: F)
+    where
+        F: FnOnce(&mut Connection, &mut Connection) + Send + 'static,
+    {
+        let mut latest = self.shared.latest();
+        // Queued under the lock, before any other caller can see the slot occupied: a caller that
+        // merely replaces the value, then flushes, finds the write already queued.
+        if latest[key as usize].replace(Box::new(f)).is_none() {
+            let shared = Arc::clone(&self.shared);
+            self.defer(Box::new(move |plugins, settings| {
+                let newest = shared.latest()[key as usize].take();
+                if let Some(write) = newest {
+                    write(plugins, settings);
+                }
+            }));
         }
     }
 
