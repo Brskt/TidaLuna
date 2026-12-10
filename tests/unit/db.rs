@@ -747,6 +747,9 @@ fn a_copy_that_is_gone_is_not_named_but_the_reset_is_still_owed() {
 
     assert_eq!(
         store::pending_reset(&conn).unwrap(),
-        Some(PluginsReset { asides: Vec::new() })
+        Some(PluginsReset {
+            asides: Vec::new(),
+            ..PluginsReset::default()
+        })
     );
 }

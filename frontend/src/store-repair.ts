@@ -35,8 +35,14 @@ export const storeRepairMessage = ({ turnedOff, trust, saved }: StoreRepair): st
     return parts.join(" ");
 };
 
-/** What Rust did to plugins.db at launch (`PluginsReset` in src/plugins/store/mod.rs): the copies of the damaged file. */
-export type PluginsReset = { asides: string[] };
+/** A plugin a repair of plugins.db left out (`DiscardedPlugin` in src/plugins/store/mod.rs). */
+export type DiscardedPlugin = { url: string; name?: string; why: string };
+
+/** What Rust did to plugins.db at launch (`PluginsReset` in src/plugins/store/mod.rs): the copies of the damaged file, whether every repair kept what still read, and what the repairs left out. */
+export type PluginsReset = { asides: string[]; salvaged?: boolean; incomplete?: boolean; discarded?: DiscardedPlugin[] };
+
+// The rest are counted, not named: the banner stays a few lines long.
+const NAMED_AT_MOST = 5;
 
 /** What the page owes the user of the repairs at launch: the settings fields are there only when settings.db was repaired. */
 export type PendingRepairs = Partial<StoreRepair> & { plugins?: PluginsReset };
@@ -44,8 +50,19 @@ export type PendingRepairs = Partial<StoreRepair> & { plugins?: PluginsReset };
 const isSettingsRepair = (pending: PendingRepairs): pending is StoreRepair =>
     pending.turnedOff !== undefined && pending.trust !== undefined && pending.saved !== undefined;
 
-export const pluginsResetMessage = ({ asides }: PluginsReset): string => {
-    const parts = ["TidaLunar replaced its damaged plugin database with an empty one. Your installed plugins and their stored data are gone."];
+export const pluginsResetMessage = ({ asides, salvaged, incomplete, discarded = [] }: PluginsReset): string => {
+    const parts = [
+        salvaged
+            ? "TidaLunar repaired its damaged plugin database and kept the plugins and stored data it could recover."
+            : "TidaLunar replaced its damaged plugin database with an empty one. Your installed plugins and their stored data are gone.",
+    ];
+    if (salvaged && incomplete) parts.push("Some plugins or stored data could not be recovered and may be missing.");
+    if (discarded.length > 0) {
+        const named = discarded.slice(0, NAMED_AT_MOST).map(({ url, name, why }) => `${name ?? url} (${why})`);
+        const more = discarded.length - named.length;
+        const listed = more > 0 ? `${named.join(", ")} and ${more} more` : named.join(", ");
+        parts.push(`These plugins could not be kept and were removed: ${listed}. Install them again; the plugins that depend on them cannot load without them and may need to be turned back on.`);
+    }
     if (asides.length === 1) parts.push(`A copy of the damaged file is kept as ${asides[0]}.`);
     if (asides.length > 1) parts.push(`Copies of the damaged files are kept as ${asides.join(", ")}.`);
     return parts.join(" ");

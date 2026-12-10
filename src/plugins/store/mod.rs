@@ -63,8 +63,26 @@ pub(crate) fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
         );
         CREATE TABLE IF NOT EXISTS reset_notice (
             aside TEXT PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS reset_discarded (
+            url  TEXT PRIMARY KEY,
+            name TEXT,
+            why  TEXT NOT NULL
         );",
     )?;
+
+    // Migration: whether a reset kept what still read, for the page to tell it from an empty store,
+    // and whether it may have lost something it could not name.
+    for column in ["salvaged", "incomplete"] {
+        match conn.execute(
+            &format!("ALTER TABLE reset_notice ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+            [],
+        ) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e),
+        }
+    }
 
     // Migration: ever_dispatched column for zombie cleanup guard
     match conn.execute(
@@ -135,11 +153,39 @@ pub(crate) fn content_hash(code: &str) -> String {
     base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest.to_le_bytes())
 }
 
-/// What the user is told when plugins.db was replaced by an empty store: where the copies of the
-/// damaged files are kept.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// What the user is told of the repairs of plugins.db: where the copies of the damaged files are
+/// kept, and the plugins a repair could not carry over.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub(crate) struct PluginsReset {
     pub(crate) asides: Vec<String>,
+    /// Every repair kept what still read. False once one replaced the store by an empty one.
+    pub(crate) salvaged: bool,
+    /// A repair may have lost something it could not name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) incomplete: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) discarded: Vec<DiscardedPlugin>,
+}
+
+/// A plugin a repair left out, as the page names it: the user installs it again from `url`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct DiscardedPlugin {
+    pub(crate) url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    pub(crate) why: String,
+}
+
+fn recorded_discarded(conn: &Connection) -> rusqlite::Result<Vec<DiscardedPlugin>> {
+    conn.prepare("SELECT url, name, why FROM reset_discarded ORDER BY rowid")?
+        .query_map([], |row| {
+            Ok(DiscardedPlugin {
+                url: row.get(0)?,
+                name: row.get(1)?,
+                why: row.get(2)?,
+            })
+        })?
+        .collect()
 }
 
 /// One copy of a damaged store the user has not been told of. Written into the store that
@@ -170,12 +216,31 @@ pub(crate) fn pending_reset(conn: &Connection) -> rusqlite::Result<Option<Plugin
         .into_iter()
         .filter(|aside| std::path::Path::new(aside).exists())
         .collect();
-    Ok(Some(PluginsReset { asides }))
+    let emptied: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM reset_notice WHERE salvaged = 0)",
+        [],
+        |row| row.get(0),
+    )?;
+    let incomplete: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM reset_notice WHERE incomplete = 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(Some(PluginsReset {
+        asides,
+        salvaged: !emptied,
+        incomplete,
+        discarded: recorded_discarded(conn)?,
+    }))
 }
 
-/// The banner is on the page's screen: the resets are told, and go.
+/// The banner is on the page's screen: the resets are told, and the notice with its list of
+/// plugins left out is deleted in one transaction.
 pub(crate) fn acknowledge_resets(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM reset_notice", []).map(drop)
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM reset_notice", [])?;
+    tx.execute("DELETE FROM reset_discarded", [])?;
+    tx.commit()
 }
 
 /// Mark a plugin as having had its code dispatched at least once.
