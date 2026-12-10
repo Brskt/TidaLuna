@@ -63,6 +63,9 @@ panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 2
+# Backtraces keep their file and line; a debugger loses locals inside dependencies, which
+# opt-level 2 mostly optimizes out anyway. A smaller target/, faster test builds.
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
