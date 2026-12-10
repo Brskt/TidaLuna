@@ -1,5 +1,5 @@
-use crate::app_state::{IpcMessage, Opener, open_in_os, web_url};
-use crate::ipc::player::handle_ipc_message;
+use crate::app_state::{Opener, open_in_os, web_url};
+use crate::ipc::player::{handle_ipc_message, parse_ipc_request};
 use crate::ui::activation::ACTIVATION;
 use cef::wrapper::message_router::{BrowserSideRouter, MessageRouterBrowserSideHandlerCallbacks};
 use cef::*;
@@ -309,16 +309,17 @@ wrap_display_handler! {
                     }
                     // Frame-less bridge: origin can't be established: privileged
                     // channels are refused here (they must use the cefQuery router).
-                    if let Ok(parsed) = IpcMessage::parse(json)
-                        && is_privileged_channel(&parsed.channel)
-                    {
+                    let Some(parsed) = parse_ipc_request(json) else {
+                        return 0;
+                    };
+                    if is_privileged_channel(&parsed.channel) {
                         crate::vprintln!(
                             "[IPC]    Dropped privileged __IPC__ console message: {}",
                             log_safe_channel(&parsed.channel)
                         );
                         return 0;
                     }
-                    handle_ipc_message(json);
+                    handle_ipc_message(&parsed);
                     return 0;
                 }
                 let s = crate::util::redact_signed_params(&s);

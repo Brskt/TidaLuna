@@ -14,19 +14,22 @@ fn should_redact_args(channel: &str) -> bool {
         )
 }
 
-pub(crate) fn handle_ipc_message(request: &str) {
-    let msg = match IpcMessage::parse(request) {
-        Ok(m) => m,
+/// Parses a renderer request, logging the failure once. `None` when it does not parse.
+pub(crate) fn parse_ipc_request(request: &str) -> Option<IpcMessage> {
+    match IpcMessage::parse(request) {
+        Ok(msg) => Some(msg),
         Err(e) => {
             // The failure, never the envelope: it is renderer-supplied and may carry a capability,
             // which must not reach the log. Serde names the offending field and position without
             // echoing a well-formed one (`cap` only appears in the message when it is not a string,
             // which no issued capability is).
             crate::vprintln!("Received an IPC message that does not parse: {e}");
-            return;
+            None
         }
-    };
+    }
+}
 
+pub(crate) fn handle_ipc_message(msg: &IpcMessage) {
     if msg.channel == "player.dbg" {
         // Diagnostic-only; JS gates emission on the log level before it reaches here.
         crate::vprintln2!("[JS-DBG] {:?}", msg.args);
@@ -46,13 +49,13 @@ pub(crate) fn handle_ipc_message(request: &str) {
     }
 
     if msg.channel.starts_with("player.") {
-        handle_player_ipc(&msg);
+        handle_player_ipc(msg);
     } else if msg.channel.starts_with("connect.") {
-        crate::connect::ipc::handle_connect_ipc(&msg);
+        crate::connect::ipc::handle_connect_ipc(msg);
     } else if msg.channel.starts_with("jsrt.") {
-        handle_jsrt_fire_and_forget(&msg);
+        handle_jsrt_fire_and_forget(msg);
     } else {
-        handle_window_ipc(&msg);
+        handle_window_ipc(msg);
     }
 }
 

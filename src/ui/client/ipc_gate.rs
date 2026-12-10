@@ -1,5 +1,4 @@
-use crate::app_state::IpcMessage;
-use crate::ipc::player::handle_ipc_message;
+use crate::ipc::player::{handle_ipc_message, parse_ipc_request};
 use crate::ipc::plugin::{handle_plugin_ipc, ipc_callback_err, ipc_callback_ok};
 use crate::plugins::outbound::MAX_MESSAGE_BYTES;
 use crate::ui::nav::PageKind;
@@ -134,7 +133,7 @@ impl BrowserSideHandler for IpcQueryHandler {
             ipc_callback_err(&callback, 413, "IPC request too large");
             return true;
         }
-        if let Ok(msg) = IpcMessage::parse(request) {
+        if let Some(msg) = parse_ipc_request(request) {
             // Privileged channels: trusted frame only. Refuse req-resp (403); drop
             // fire-and-forget with an ack (no consumer, but the cefQuery must resolve).
             match privileged_gate(
@@ -183,9 +182,10 @@ impl BrowserSideHandler for IpcQueryHandler {
                 }
                 return true;
             }
+
+            handle_ipc_message(&msg);
         }
 
-        handle_ipc_message(request);
         ipc_callback_ok(&callback, "ok");
         true
     }
