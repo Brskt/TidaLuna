@@ -41,8 +41,10 @@ fn enable_in_section(pass: &PassGuard, url: &str, ticket: Ticket) -> Result<(), 
             if let Some(load_id) = marked.filter(|id| Some(*id) != marked_before) {
                 super::inject::undo_injection(url, load_id);
             }
-            revert_enable(url);
-            Err("The plugin could not be enabled".to_string())
+            Err(revert_enable(
+                url,
+                "The plugin could not be enabled".to_string(),
+            ))
         }
     }
 }
@@ -93,26 +95,25 @@ fn enable_admitted(admission: &super::admission::Admission, url: &str) -> Result
         // `enabled` flag it set, undone only when the plugin itself failed: a reload, a logout, a
         // closing window or this machine's failure says nothing about it; the next pass loads it.
         Err(failure) => {
-            if let super::inject::PassDuty::Reconcile = failure.pass_duty() {
-                revert_enable(url);
-            }
-            return Err(failure.reason());
+            return Err(match failure.pass_duty() {
+                super::inject::PassDuty::Reconcile => revert_enable(url, failure.reason()),
+                super::inject::PassDuty::Keep | super::inject::PassDuty::Abandon => {
+                    failure.reason()
+                }
+            });
         }
     };
 
-    // 3. Persistent flag: the code was dispatched; the cleanup guard depends on it.
-    //    If this fails, revert the activation: better a failed enable than an inconsistent flag.
+    // 3. Persistent flag: the code was dispatched; the cleanup guard depends on it. If the write
+    //    fails, the load is undone and the `enabled` flag stays: the failure was this machine's.
     let url_flag = url.to_string();
     let flag =
         db.call_plugins(move |pc| crate::plugins::store::mark_ever_dispatched(pc, &url_flag));
-    if flag.is_err() {
-        crate::vprintln!(
-            "[PLUGIN] Failed to persist ever_dispatched for '{}' - reverting activation",
-            url
-        );
+    if let Err(e) = flag {
+        // Debug-quoted: the url comes from the plugin's own row.
+        crate::verr!("[PLUGIN] Could not record the start of {url:?}: {e}");
         super::inject::undo_injection(url, load_id);
-        revert_enable(url);
-        return Err("Failed to persist dispatch flag".to_string());
+        return Err("Not loaded: its start could not be recorded".to_string());
     }
 
     // 4. Timeout: no ready ack within ACK_IDLE, unload it and tell the page (flag kept)
@@ -125,10 +126,17 @@ fn enable_admitted(admission: &super::admission::Admission, url: &str) -> Result
     Ok(())
 }
 
-fn revert_enable(url: &str) {
-    let url = url.to_string();
-    let _ =
-        crate::state::db().call_plugins(move |pc| crate::plugins::store::disable_failed(pc, &url));
+/// Turns the plugin off after its own failure, and returns what the page is told: the card follows
+/// the row, which a failed write leaves enabled.
+fn revert_enable(url: &str, reason: String) -> String {
+    let urls = vec![url.to_string()];
+    let reconciled =
+        crate::state::db().call_plugins(move |pc| super::jsrt::turn_off_failed(pc, urls));
+    if reconciled.kept_on.is_empty() {
+        reason
+    } else {
+        format!("{reason}; its enabled flag could not be turned off")
+    }
 }
 
 /// Atomic disable: guard dependants -> DB disable -> eval_js cleanup -> mark_unloaded.

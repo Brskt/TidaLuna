@@ -145,12 +145,66 @@ pub(super) fn settle_unresolved(
     settled
 }
 
+/// What turning off the plugins that failed to load left on disk.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Reconciled {
+    /// Their flag written off.
+    pub(super) off: Vec<String>,
+    /// Still enabled on disk: the write failed. Not running either, which the page must be told.
+    pub(super) kept_on: Vec<String>,
+}
+
+/// Turns off each plugin that failed to load. The ones whose flag could not be written share one
+/// line, not one each: past the error budget, a line is dropped for good.
+pub(super) fn turn_off_failed(pc: &mut rusqlite::Connection, urls: Vec<String>) -> Reconciled {
+    let mut reconciled = Reconciled::default();
+    let mut first_error = None;
+    for url in urls {
+        match crate::plugins::store::disable_failed(pc, &url) {
+            Ok(()) => reconciled.off.push(url),
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+                reconciled.kept_on.push(url);
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        // Debug-quoted: each url comes from the plugin's own row.
+        crate::verr!(
+            "[PLUGIN] Could not turn off after a failed load: {}: {e}",
+            debug_list(&reconciled.kept_on)
+        );
+    }
+    reconciled
+}
+
+/// Logs in one line the plugins whose start this pass could not record. Called on every way out
+/// of the pass, an abandoned one included: the failed write is this machine's, whatever page
+/// comes next.
+fn report_unrecorded(error: Option<rusqlite::Error>, urls: &[String]) {
+    if let Some(e) = error {
+        crate::verr!(
+            "[PLUGIN] Could not record the start of {}: {e}",
+            debug_list(urls)
+        );
+    }
+}
+
+fn debug_list(urls: &[String]) -> String {
+    urls.iter()
+        .map(|url| format!("{url:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// How a load pass ended.
 pub(super) enum PassOutcome {
     /// Every plugin was tried; these urls failed and were turned off.
     Completed(Vec<String>),
-    /// The machine could not prepare every plugin: these urls failed; the ones it could not prepare
-    /// and their dependents stay on, the page told.
+    /// The machine could not prepare every plugin: these urls failed and were turned off; the ones
+    /// it could not prepare and their dependents stay on, and the page is told.
     HelperFailed(Vec<String>),
     /// The session or the page changed or closed under the pass.
     Abandoned,
@@ -308,6 +362,10 @@ pub(super) fn run_pass(
     let db = crate::state::db();
     let mut failed_urls = Vec::new();
     let mut helper_failed = false;
+    // Plugins started whose start could not be recorded. The machine failed, not the plugin: the
+    // flag stays on.
+    let mut unrecorded = Vec::new();
+    let mut unrecorded_error = None;
     // Left on and not running, with the reason each card shows.
     let mut stopped: Vec<(String, String)> = Vec::new();
 
@@ -350,6 +408,7 @@ pub(super) fn run_pass(
             // behind to unload it again.
             if with_state(|state| state.ticket()) != Some(ticket) {
                 crate::vprintln!("[PLUGIN] Load pass abandoned: the page or session changed");
+                report_unrecorded(unrecorded_error, &unrecorded);
                 return PassOutcome::Abandoned;
             }
             // Checked here rather than when the row is read: that read skips a row it cannot
@@ -390,18 +449,27 @@ pub(super) fn run_pass(
                                 let flag_ok = db.call_plugins(move |pc| {
                                     crate::plugins::store::mark_ever_dispatched(pc, &url_flag)
                                 });
-                                if flag_ok.is_ok() {
-                                    dispatched_snapshot.push((p.url.clone(), load_id));
-                                    loaded_names.insert(p.name);
-                                    progress = true;
-                                } else {
-                                    // Flag failed; revert to avoid inconsistent state
-                                    crate::vprintln!(
-                                        "[PLUGIN] Failed to persist ever_dispatched for '{}', reverting",
-                                        p.name
-                                    );
-                                    super::inject::undo_injection(&p.url, load_id);
-                                    failed_urls.push(p.url);
+                                match flag_ok {
+                                    Ok(()) => {
+                                        dispatched_snapshot.push((p.url.clone(), load_id));
+                                        loaded_names.insert(p.name);
+                                        progress = true;
+                                    }
+                                    // The load is undone: the cleanup guard reads the flag. The
+                                    // failure was this machine's and says nothing about the plugin.
+                                    Err(e) => {
+                                        super::inject::undo_injection(&p.url, load_id);
+                                        helper_failed = true;
+                                        if unrecorded_error.is_none() {
+                                            unrecorded_error = Some(e);
+                                        }
+                                        unrecorded.push(p.url.clone());
+                                        stopped.push((
+                                            p.url,
+                                            "Not loaded: its start could not be recorded"
+                                                .to_string(),
+                                        ));
+                                    }
                                 }
                             }
                             Err(failure) => match failure.pass_duty() {
@@ -416,6 +484,7 @@ pub(super) fn run_pass(
                                         "[PLUGIN] Load pass abandoned: the page or session changed or closed under '{}'",
                                         p.name
                                     );
+                                    report_unrecorded(unrecorded_error, &unrecorded);
                                     return PassOutcome::Abandoned;
                                 }
                             },
@@ -471,26 +540,32 @@ pub(super) fn run_pass(
     }));
     super::store_move::wait_for(ticket, waiting);
 
+    report_unrecorded(unrecorded_error, &unrecorded);
+
     // 5. Reconciliation: auto-disable plugins that couldn't load
-    if !failed_urls.is_empty() {
-        let urls = failed_urls.clone();
-        db.call_plugins(move |pc| {
-            for url in &urls {
-                if let Err(e) = crate::plugins::store::disable_failed(pc, url) {
-                    crate::vprintln!("[PLUGIN] Failed to auto-disable '{url}': {e}");
-                } else {
-                    // Not gated: the user did not ask for this, and the flag stays off on disk.
-                    // Debug-quoted, since the url comes from the plugin's own row.
-                    crate::verr!("[PLUGIN] Auto-disabled {url:?}: failed to load");
-                }
-            }
-        });
+    let failed = failed_urls.len();
+    let reconciled = if failed_urls.is_empty() {
+        Reconciled::default()
+    } else {
+        db.call_plugins(move |pc| turn_off_failed(pc, failed_urls))
+    };
+    if !reconciled.off.is_empty() {
+        // Not gated: the user did not ask for this, and the flag stays off on disk.
+        crate::verr!(
+            "[PLUGIN] Auto-disabled after a failed load: {}",
+            debug_list(&reconciled.off)
+        );
     }
+    stopped.extend(reconciled.kept_on.into_iter().map(|url| {
+        (
+            url,
+            "Not loaded: it could not be started, and turning it off failed".to_string(),
+        )
+    }));
 
     crate::vprintln!(
-        "[PLUGIN] Startup complete: {} loaded, {} failed",
+        "[PLUGIN] Startup complete: {} loaded, {failed} failed",
         loaded_names.len(),
-        failed_urls.len()
     );
 
     announce_stopped(ticket, stopped);
@@ -500,9 +575,9 @@ pub(super) fn run_pass(
         crate::state::rt_handle().spawn(super::inject::watch_ack(url, load_id, ticket));
     }
     if helper_failed {
-        PassOutcome::HelperFailed(failed_urls)
+        PassOutcome::HelperFailed(reconciled.off)
     } else {
-        PassOutcome::Completed(failed_urls)
+        PassOutcome::Completed(reconciled.off)
     }
 }
 

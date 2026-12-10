@@ -81,7 +81,8 @@ enum Restarted {
     /// The new code failed to load and its flag was written off, as any failed load does.
     Disabled(String),
     /// The old load is gone and nothing new runs, but the flag stays as the user set it: the
-    /// failure was this machine's. The next launch loads the stored version.
+    /// failure was this machine's, or turning the plugin off failed. The next launch loads the
+    /// stored version.
     Stopped(String),
     /// The session or page ended or closed under the restart: nothing is owed and nothing may be
     /// written or said.
@@ -416,10 +417,10 @@ fn restart_in_section(pass: &PassGuard, url: &str) -> Restarted {
         Ok(Err(failure)) => match failure.pass_duty() {
             // The plugin's own failure turns it off as a failed load does.
             PassDuty::Reconcile => {
-                let disable = url.to_string();
-                let _ = crate::state::db()
-                    .call_plugins(move |pc| crate::plugins::store::disable_failed(pc, &disable));
-                return Restarted::Disabled(failure.reason());
+                let urls = vec![url.to_string()];
+                let reconciled = crate::state::db()
+                    .call_plugins(move |pc| super::jsrt::turn_off_failed(pc, urls));
+                return failed_restart(failure.reason(), reconciled.kept_on.is_empty());
             }
             // A machine's failure leaves the flag as the user set it.
             PassDuty::Keep => return Restarted::Stopped(failure.reason()),
@@ -436,6 +437,19 @@ fn restart_in_section(pass: &PassGuard, url: &str) -> Restarted {
     };
     crate::state::rt_handle().spawn(super::inject::watch_ack(url.to_string(), load_id, ticket));
     Restarted::Yes
+}
+
+/// A restart whose new code failed by itself is shown off once its flag is written off. When that
+/// write fails it is shown stopped: a card shown off over an enabled row would stay wrong until the
+/// next launch.
+fn failed_restart(reason: String, written_off: bool) -> Restarted {
+    if written_off {
+        Restarted::Disabled(reason)
+    } else {
+        Restarted::Stopped(format!(
+            "{reason}; its enabled flag could not be turned off"
+        ))
+    }
 }
 
 /// Tells the page of a restart that left the plugin off or stopped.

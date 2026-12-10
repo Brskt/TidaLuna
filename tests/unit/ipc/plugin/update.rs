@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// A restart whose new code failed is shown off only once its flag is off on disk: a card shown
+/// off over an enabled row stays wrong until the next launch.
+#[test]
+fn a_failed_restart_is_shown_off_only_once_its_flag_is_written_off() {
+    assert!(matches!(
+        failed_restart("x".to_string(), true),
+        Restarted::Disabled(why) if why == "x"
+    ));
+    assert!(matches!(
+        failed_restart("x".to_string(), false),
+        Restarted::Stopped(why) if why.contains("could not be turned off")
+    ));
+}
+
 /// A `.json` missing for a moment must not replace a real manifest (its dependencies, its type)
 /// with the one made up for a plugin that never had one; a real `.json` replaces it whatever
 /// keys it keeps.

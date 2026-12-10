@@ -2,6 +2,55 @@
 
 use super::*;
 
+/// A failed load whose flag cannot be written off stays enabled on disk: reported off, its card
+/// would show it off until the next launch. The ones left on share one line of the log.
+#[test]
+fn a_failed_load_whose_flag_stays_on_is_not_reported_off() {
+    let (stuck, off, also_stuck) = ("https://a/stuck", "https://b/off", "https://c/stuck");
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::plugins::store::init_schema(&mut conn).unwrap();
+    for url in [stuck, off, also_stuck] {
+        conn.execute(
+            "INSERT INTO plugins (url, name, manifest, hash, enabled, installed)
+             VALUES (?1, ?1, '{}', 'h', 1, 1)",
+            [url],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "CREATE TRIGGER full BEFORE UPDATE ON plugins WHEN old.url LIKE '%stuck'
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    crate::logging::take_lines();
+
+    let reconciled = turn_off_failed(
+        &mut conn,
+        vec![stuck.to_string(), off.to_string(), also_stuck.to_string()],
+    );
+
+    assert_eq!(
+        reconciled,
+        Reconciled {
+            off: vec![off.to_string()],
+            kept_on: vec![stuck.to_string(), also_stuck.to_string()],
+        }
+    );
+    let enabled = |url: &str| {
+        conn.query_row("SELECT enabled FROM plugins WHERE url = ?1", [url], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!((enabled(stuck), enabled(off)), (1, 0));
+    let lines = crate::logging::take_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains(&format!("{stuck:?}")) && lines[0].contains(&format!("{also_stuck:?}")),
+        "{lines:?}"
+    );
+}
+
 /// When this machine could not prepare a plugin, the plugins stranded behind it are told and keep
 /// their flag: a disable would outlive the glitch. A plugin whose dependency failed by itself is
 /// turned off.
