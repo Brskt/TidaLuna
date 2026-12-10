@@ -233,8 +233,6 @@ fn process_token_response_with(
         crate::ipc::plugin::settle_ended_session(&ended);
     }
 
-    crate::ipc::plugin::scrub_pkce_verifier();
-
     crate::vprintln!(
         "[AUTH]   ResponseFilter captured token ({} chars)",
         at.len()

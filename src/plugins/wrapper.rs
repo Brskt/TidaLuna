@@ -97,7 +97,7 @@ pub fn wrap_plugin_code(
     js.push_str("__pThen.call(\n");
     // Sensitive globals are shadowed as parameters (receive undefined at call site).
     // This only blocks bare identifiers - window.X still works (shared V8 context limitation).
-    js.push_str("(async function(__pid, __cq, __gen, __cap, __bind, localStorage, sessionStorage, XMLHttpRequest, indexedDB, caches, ServiceWorker, importScripts, __pThen, __ackCq, __ackReq, __LUNAR_CAPTURED_TOKEN__, __TIDALUNAR_CREDENTIALS__, __LUNAR_SEND_IPC__, __LUNAR_INVOKE_IPC__, __LUNAR_IPC_LISTENERS__, __LUNAR_IPC_ON__, __LUNAR_IPC_EMIT__, __LUNAR_CONFIG__, __LUNAR_SESSION_DELEGATE__, nativeInterface, cefQuery, __plBind) {\n");
+    js.push_str("(async function(__pid, __cq, __gen, __cap, __bind, localStorage, sessionStorage, XMLHttpRequest, indexedDB, caches, ServiceWorker, importScripts, __pThen, __ackCq, __ackReq, __LUNAR_CAPTURED_TOKEN__, __LUNAR_SEND_IPC__, __LUNAR_INVOKE_IPC__, __LUNAR_IPC_LISTENERS__, __LUNAR_IPC_ON__, __LUNAR_IPC_EMIT__, __LUNAR_CONFIG__, __LUNAR_SESSION_DELEGATE__, nativeInterface, cefQuery, __plBind) {\n");
     js.push_str("'use strict';\n");
 
     // Routes all network requests through Rust via cefQuery.
@@ -282,7 +282,7 @@ if (typeof __exports !== 'undefined') {
     // Arguments: pluginId, cefQuery ref, load_id, capability, the registry's bind, then
     // undefined for all shadowed globals.
     // 10 original shadows (localStorage..importScripts, __pThen, __ackCq, __ackReq)
-    // + 12 security shadows (__LUNAR_CAPTURED_TOKEN__..__LUNAR_SESSION_DELEGATE__, nativeInterface, cefQuery, __plBind)
+    // + 11 security shadows (__LUNAR_CAPTURED_TOKEN__..__LUNAR_SESSION_DELEGATE__, nativeInterface, cefQuery, __plBind)
     js.push_str("})('");
     js.push_str(&escaped_id);
     js.push_str("', window.cefQuery, ");
@@ -293,7 +293,7 @@ if (typeof __exports !== 'undefined') {
     js.push_str(
         ", undefined, undefined, undefined, undefined, undefined, undefined, undefined\
          , undefined, undefined, undefined\
-         , undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined\
+         , undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined\
          , undefined)",
     );
 

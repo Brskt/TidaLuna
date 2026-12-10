@@ -101,7 +101,6 @@ ed25519-dalek = { workspace = true }
 fnv = "1.0.7"
 futures-util = "0.3.34"
 getrandom = { workspace = true }
-oauth2 = { version = "5.0.0", default-features = false }
 oxc = { version = "0.162.0", features = ["semantic", "transformer", "codegen"] }
 pbkdf2 = "0.13.0"
 # Already in the graph through `url`; named here to decode a path segment before

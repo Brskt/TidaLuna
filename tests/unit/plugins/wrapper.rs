@@ -49,7 +49,6 @@ fn test_wrap_shadows_dangerous_apis() {
         "importScripts",
         // Security shadows - bare identifiers only (window.X still accessible)
         "__LUNAR_CAPTURED_TOKEN__",
-        "__TIDALUNAR_CREDENTIALS__",
         "__LUNAR_SEND_IPC__",
         "__LUNAR_INVOKE_IPC__",
         "__LUNAR_IPC_LISTENERS__",

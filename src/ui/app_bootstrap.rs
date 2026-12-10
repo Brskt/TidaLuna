@@ -319,18 +319,6 @@ wrap_browser_process_handler! {
                 }
             }
 
-            let data_dir = crate::state::cache_data_dir();
-            let pkce_credentials = crate::platform::auth::load_or_create_pkce_credentials(&data_dir);
-            let credentials = serde_json::to_value(&pkce_credentials).unwrap_or_else(|e| {
-                crate::verr!("[PKCE]   Failed to encode credentials for JS: {e}");
-                serde_json::json!({
-                    "credentialsStorageKey": "tidal",
-                    "codeChallenge": "",
-                    "redirectUri": crate::ui::nav::REDIRECT_URI,
-                    "codeVerifier": "",
-                })
-            });
-
             let platform = if cfg!(target_os = "linux") {
                 "linux"
             } else if cfg!(target_os = "macos") {
@@ -388,7 +376,6 @@ wrap_browser_process_handler! {
                 crossfade_secs,
                 perf,
                 window_maximized,
-                credentials,
                 rewrite_epoch: crate::ui::module_capture::REWRITE_EPOCH,
                 fragment_deadline: crate::ui::cover_scheme::FRAGMENT_DEADLINE,
                 cover_pass_deadline: crate::ui::cover_scheme::COVER_PASS_DEADLINE,

@@ -246,10 +246,6 @@ async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
     if !committed {
         return;
     }
-    // Outside the state lock, which `eval_js` takes again. A warm boot that only refreshes has no
-    // other early trigger for the scrub.
-    crate::ipc::plugin::scrub_pkce_verifier();
-
     crate::vprintln!("[AUTH]   Proactive refresh complete ({} chars)", at.len());
 }
 

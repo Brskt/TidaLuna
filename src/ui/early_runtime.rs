@@ -28,7 +28,7 @@ pub(crate) struct EarlyRuntimePayload {
 
 /// The renderer config, then the scripts in load order. Anything TIDAL reads while its modules
 /// evaluate belongs here, the only place ordered before them: `init_static` comes first for that.
-/// `cache_heal` stays out, the browser runs it with the credentials.
+/// `cache_heal` stays out: `init_script` runs it at load start, after the epoch globals it reads.
 pub(crate) fn payload_from_frontend(f: &Frontend) -> EarlyRuntimePayload {
     let e = &f.early;
     let body = [

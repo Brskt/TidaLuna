@@ -2,12 +2,6 @@
 // Depends on: sendIpc, _cfg (from ipc.js)
 
 if (!window.nativeInterface) {
-    var creds = window.__TIDALUNAR_CREDENTIALS__ || {
-        credentialsStorageKey: 'tidal',
-        codeChallenge: '',
-        redirectUri: _cfg.redirectUri || 'tidal://login/auth',
-        codeVerifier: ''
-    };
     var noop = function() {};
     var platform = window.__TIDALUNAR_PLATFORM__ || 'win32';
     self.__LUNAR_SESSION_DELEGATE__ = self.__LUNAR_SESSION_DELEGATE__ || null;
@@ -29,7 +23,6 @@ if (!window.nativeInterface) {
         },
         audioHack: { registerDelegate: noop },
         chromecast: undefined,
-        credentials: creds,
         features: { chromecast: false, tidalConnect: true, remoteDesktop: true },
         navigation: { registerDelegate: noop },
         playback: {

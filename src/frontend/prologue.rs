@@ -23,7 +23,6 @@ pub(crate) fn renderer_config_js() -> String {
         "loginHost": nav::HOST_LOGIN,
         "authHost": nav::HOST_AUTH,
         "apiHost": nav::HOST_API,
-        "redirectUri": nav::REDIRECT_URI,
         "loginCallbackPath": "/login/auth",
         "authHosts": [nav::HOST_LOGIN, nav::HOST_AUTH],
         "nativeWindowButtons": cfg!(target_os = "macos"),
@@ -47,7 +46,6 @@ pub(crate) struct InitGlobals {
     pub crossfade_secs: u8,
     pub perf: bool,
     pub window_maximized: bool,
-    pub credentials: serde_json::Value,
     pub rewrite_epoch: u64,
     /// The page abandons a fragment past it, and Rust's decode stops there too.
     pub fragment_deadline: Duration,
@@ -62,7 +60,7 @@ fn millis(d: Duration) -> Value {
 
 pub(crate) fn init_globals_js(g: &InitGlobals) -> String {
     let mut js = String::new();
-    let globals: [(&str, Value); 16] = [
+    let globals: [(&str, Value); 15] = [
         ("PLATFORM", json!(g.platform)),
         ("HOST_VERSION", json!(crate::state::PRODUCT_TOKEN)),
         ("CLOSE_TO_TRAY", json!(g.close_to_tray)),
@@ -79,7 +77,6 @@ pub(crate) fn init_globals_js(g: &InitGlobals) -> String {
             "WINDOW_STATE",
             json!({ "isMaximized": g.window_maximized, "isFullscreen": false }),
         ),
-        ("CREDENTIALS", g.credentials.clone()),
         ("FRAGMENT_DEADLINE_MS", millis(g.fragment_deadline)),
         ("COVER_PASS_DEADLINE_MS", millis(g.cover_pass_deadline)),
     ];

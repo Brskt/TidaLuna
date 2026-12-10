@@ -1,5 +1,5 @@
 use crate::app_state::{eval_js, with_state};
-use crate::ipc::plugin::{ipc_callback_ok, reset_pkce_scrub};
+use crate::ipc::plugin::ipc_callback_ok;
 use cef::*;
 
 /// TIDAL's page cleared its session: it shows the sign-in screen. Only the page is marked; the
@@ -32,7 +32,6 @@ pub(super) fn handle_session_clear(doc: Option<u64>) {
     }
     // Allow the next login to trigger its one-shot cold-boot reload.
     crate::ui::POST_LOGIN_RELOADED.store(false, std::sync::atomic::Ordering::SeqCst);
-    reset_pkce_scrub();
     if held {
         crate::verr!("[AUTH] session_clear held: the page signed out, the session stays");
     }
@@ -59,7 +58,6 @@ pub(super) fn handle_session_hard_reset() {
     // Queued on the same channel as the saves: an erase that overtook a save still in flight
     // would hand the credential back to the next launch after the user logged out.
     crate::platform::secure_store::delete_queued(&data_dir);
-    reset_pkce_scrub();
     crate::vprintln!("[AUTH]   Cleared token state");
 
     if let Some(cm) = cef::cookie_manager_get_global_manager(None) {

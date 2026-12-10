@@ -11,12 +11,6 @@ declare global {
         __TIDALUNAR_PLAYER_PUSH__?: (events: any[]) => void;
         __TIDALUNAR_FRAGMENT_DEADLINE_MS__?: number;
         __TIDALUNAR_COVER_PASS_DEADLINE_MS__?: number;
-        __TIDALUNAR_CREDENTIALS__?: {
-            credentialsStorageKey: string;
-            codeChallenge: string;
-            redirectUri: string;
-            codeVerifier: string;
-        };
         __LUNAR_IPC_EMIT__?: (channel: string, ...args: any[]) => void;
         luna?: any;
         __ipcRenderer?: any;

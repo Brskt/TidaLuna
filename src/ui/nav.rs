@@ -13,7 +13,6 @@ pub(crate) const PATH_CONTENT: &str = "/v1";
 /// The hosts a Connect phone's queue and content servers may name, and the only ones the service
 /// client follows a redirect to. Known from TIDAL's own server info; not proven complete.
 pub(crate) const SERVICE_HOSTS: [&str; 3] = [HOST_API, HOST_QUEUE, HOST_API_HIFI];
-pub(crate) const REDIRECT_URI: &str = "tidal://login/auth";
 /// Where the desktop page receives our callback.
 const PATH_LOGIN_CALLBACK: &str = "/login/auth";
 /// TIDAL's OAuth token endpoint, under the `/v1/` API prefix. The version-less

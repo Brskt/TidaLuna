@@ -47,20 +47,10 @@ installSdkFetchObserver();
 
 // Synchronous initialization: expose nativeInterface immediately for Tidal
 // to detect desktop mode before its own scripts run.
-const credentials: { credentialsStorageKey: string; codeChallenge: string; redirectUri: string; codeVerifier: string } =
-    window.__TIDALUNAR_CREDENTIALS__ || {
-        credentialsStorageKey: "tidal",
-        codeChallenge: "",
-        redirectUri: (window as any).__LUNAR_CONFIG__?.redirectUri ?? "tidal://login/auth",
-        codeVerifier: "",
-    };
-delete window.__TIDALUNAR_CREDENTIALS__;
-
 window.nativeInterface = {
     application: createApplicationController(),
     audioHack: createAudioHack(),
     chromecast: undefined,
-    credentials,
     features: { chromecast: false, tidalConnect: true, remoteDesktop: true },
     navigation: createNavigationController(),
     playback: createPlaybackController(),
