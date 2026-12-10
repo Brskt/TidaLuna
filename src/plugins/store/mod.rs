@@ -3,12 +3,14 @@ use crate::db::{ROUTINE_SYNC, Stable};
 use rusqlite::{Connection, params};
 
 mod dependencies;
+mod salvage;
 mod storage;
 
 pub(crate) use dependencies::{
     LunaMeta, check_dependencies_satisfied, find_dependants, find_enabled_dependants,
     parse_luna_meta,
 };
+pub(crate) use salvage::{Discarded, Salvage, salvage_into};
 pub(crate) use storage::{storage_del, storage_get, storage_keys, storage_set};
 
 #[derive(Debug, serde::Serialize)]
@@ -174,6 +176,39 @@ pub(crate) struct DiscardedPlugin {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
     pub(crate) why: String,
+}
+
+/// A repair that kept what still read: its copy, and each plugin it left out. Written into the
+/// store that replaces the damaged one, as [`record_reset`] is.
+pub(crate) fn record_salvage(
+    conn: &Connection,
+    aside: &str,
+    discarded: &[Discarded],
+    incomplete: bool,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO reset_notice (aside, salvaged, incomplete) VALUES (?1, 1, ?2)",
+        params![aside, incomplete],
+    )?;
+    for plugin in discarded {
+        record_discarded(
+            conn,
+            &DiscardedPlugin {
+                url: plugin.url.clone(),
+                name: plugin.name.clone(),
+                why: plugin.reason.why().to_string(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn record_discarded(conn: &Connection, plugin: &DiscardedPlugin) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO reset_discarded (url, name, why) VALUES (?1, ?2, ?3)",
+        params![plugin.url, plugin.name, plugin.why],
+    )
+    .map(drop)
 }
 
 fn recorded_discarded(conn: &Connection) -> rusqlite::Result<Vec<DiscardedPlugin>> {

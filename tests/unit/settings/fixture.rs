@@ -126,6 +126,39 @@ pub(super) fn ruin_page(path: &Path, page: u64) {
     overwrite(path, (page - 1) * PAGE, &[0xAB; PAGE as usize]);
 }
 
+/// Ruins the `n`th child page of `table`'s root, which has to be an interior page: the rows on the
+/// other pages still read, by rowid.
+pub(crate) fn ruin_table_leaf(path: &Path, table: &str, n: usize) {
+    let root = root_page(path, table);
+    let bytes = std::fs::read(path).unwrap();
+    let base = ((root - 1) * PAGE) as usize;
+    let header = base + if root == 1 { 100 } else { 0 };
+    assert_eq!(bytes[header], 0x05, "the root of {table} is not interior");
+    let cells = usize::from(u16::from_be_bytes([bytes[header + 3], bytes[header + 4]]));
+    assert!(n < cells, "{table} has {cells} children with a cell");
+    let at = header + 12 + 2 * n;
+    let cell = base + usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+    let child = u32::from_be_bytes(bytes[cell..cell + 4].try_into().unwrap());
+    ruin_page(path, u64::from(child));
+}
+
+/// Empties the root of `index`, which has to be a leaf: the rows stay, and a UNIQUE check no longer
+/// sees them, as after an index page lost to the disk.
+pub(crate) fn blind_index(path: &Path, index: &str) {
+    let root = root_page(path, index);
+    let header = (root - 1) * PAGE + if root == 1 { 100 } else { 0 };
+    overwrite(path, header + 3, &[0, 0]);
+}
+
+/// Puts back the root page of `table`, which has to be a leaf, as `snapshot` holds it: the table
+/// reads as it was, and its index as it is now.
+pub(crate) fn restore_root_page(path: &Path, snapshot: &Path, table: &str) {
+    let root = root_page(path, table);
+    let offset = ((root - 1) * PAGE) as usize;
+    let old = std::fs::read(snapshot).unwrap();
+    overwrite(path, offset as u64, &old[offset..offset + PAGE as usize]);
+}
+
 /// Breaks the overflow chain of a value made of `fill` alone, as damage on disk would: a page in
 /// its middle now points past the end of the file.
 pub(crate) fn damage_overflow_chain(path: &Path, fill: u8) {
