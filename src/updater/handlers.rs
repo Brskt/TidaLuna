@@ -1,6 +1,9 @@
 use std::fs;
+use std::sync::atomic::AtomicBool;
 
 use tokio_util::sync::CancellationToken;
+
+use crate::util::one_at_a_time::OneAtATime;
 
 use super::UPDATER_EXE;
 use super::check::check_for_update;
@@ -11,6 +14,14 @@ use super::types::{
     StatusResponse, UPDATER_STATE, UpdaterPhase,
 };
 use super::util::exe_dir;
+
+/// One manual check at a time: a plugin that never awaits the answer would otherwise park a thread
+/// per call on the database's blocking-call permits and send a GitHub request each. The check at
+/// launch has its own flag and takes no turn here.
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+/// One apply between its channel read and its claim; past the claim, the phase refuses another.
+static APPLYING: AtomicBool = AtomicBool::new(false);
 
 /// Handle `updater.check`: manual check triggered by UI.
 ///
@@ -30,7 +41,16 @@ pub(crate) fn handle_updater_check(callback: crate::app_state::IpcCallback) {
         return;
     }
 
+    // Not 409: the settings page reads that code as a check answered for a channel since left, and
+    // discards the answer on the code alone.
+    let Some(one) = OneAtATime::try_acquire(&CHECKING) else {
+        crate::ipc::plugin::ipc_callback_err(&callback, 503, "a check is already running");
+        return;
+    };
+
     crate::state::rt_handle().spawn(async move {
+        // Naming it moves it into the task, which holds it until the check is answered.
+        let _one = one;
         // Read inside the task, not before it: this handler is entered on the CEF UI thread,
         // where waiting on the actor freezes the window for the round trip.
         let channel = match tokio::task::spawn_blocking(|| {
@@ -308,7 +328,17 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
 
     let pid = std::process::id();
 
+    // Answer as `ClaimVerdict::InFlight` does, for the same reason: a surface whose apply is
+    // dropped silently keeps offering a restart.
+    let Some(one) = OneAtATime::try_acquire(&APPLYING) else {
+        crate::vprintln!("[UPDATER] Apply already starting, ignoring this one");
+        crate::app_state::emit_ipc_event("updater.applying");
+        return;
+    };
+
     crate::state::rt_handle().spawn(async move {
+        // Naming it moves it into the task; `drop(one)` below releases it after the claim.
+        let one = one;
         // Read before the claim, and inside the task: this handler is entered on the CEF UI
         // thread, where waiting on the actor freezes the window for the round trip. This is
         // the premise the claim cannot re-derive when it ends: `channel` on the state is
@@ -373,6 +403,7 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
                 }
             }
         }
+        drop(one);
 
         // What the claim took, kept for the release: the version itself travels into the
         // spawn below, which hands it to a child that outlives this task.
