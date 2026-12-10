@@ -120,10 +120,14 @@ pub(super) enum ClaimVerdict {
     InFlight,
     /// Nothing this state staged names that version: there is nothing to apply.
     NotStaged,
+    /// The staged version is a build of a channel the user has since left. The channel change
+    /// on its way takes the phase back; an apply claimed first would have outrun it.
+    ChannelLeft,
 }
 
 impl UpdaterPhase {
-    /// Claim the phase for an apply of `version`.
+    /// Claim the phase for an apply of `version`; `claimed_under` is the channel setting read
+    /// before the claim.
     ///
     /// Only a staged version may be applied: the version travels from the caller straight to
     /// the updater child, which downloads whatever it is handed, so anything able to send the
@@ -131,12 +135,22 @@ impl UpdaterPhase {
     /// race the staging directory and spawn two updater children for the same pid. Split from
     /// the handler, which needs an exe path, a process and a CEF task before this decision, to
     /// keep the rule testable.
-    pub(super) fn claim_apply(&mut self, version: &str) -> ClaimVerdict {
+    ///
+    /// The setting, not the state's channel: a switch sent just before this apply is in the
+    /// setting already, while the state learns of it only once its own task runs.
+    pub(super) fn claim_apply(
+        &mut self,
+        version: &str,
+        claimed_under: UpdateChannel,
+    ) -> ClaimVerdict {
         if matches!(self, UpdaterPhase::Applying(_)) {
             return ClaimVerdict::InFlight;
         }
         if !matches!(self, UpdaterPhase::Ready(v) if v == version) {
             return ClaimVerdict::NotStaged;
+        }
+        if !claimed_under.admits(version) {
+            return ClaimVerdict::ChannelLeft;
         }
         *self = UpdaterPhase::Applying(version.to_string());
         ClaimVerdict::Claimed
@@ -198,7 +212,10 @@ pub(super) enum StagedVerdict {
     /// The user declined this very version, and nothing of this state's is at stake: the
     /// caller deletes the staging.
     Declined,
-    /// An operation holds the phase. The staging belongs to it, and so does the phase.
+    /// A build of a channel the user is not on (a switch left it behind). It is never installable
+    /// here, and the caller deletes it as it does a declined one.
+    OtherChannel,
+    /// An operation holds the phase, and the staging belongs to that operation.
     Busy,
 }
 
@@ -440,7 +457,15 @@ impl UpdaterState {
     ///   mount by `updater.status`, and re-announcing it is not what a reload depends on.
     ///
     /// Only `Idle` holds nothing of its own, the same line `retract_offer` draws.
-    pub(super) fn take_staged(&mut self, version: &str, skipped: Option<&str>) -> StagedVerdict {
+    ///
+    /// The channel is this state's when it has one, else `setting_channel`, the setting the
+    /// scan read: a switch that already passed this lock is newer than any setting read before.
+    pub(super) fn take_staged(
+        &mut self,
+        version: &str,
+        skipped: Option<&str>,
+        setting_channel: UpdateChannel,
+    ) -> StagedVerdict {
         if !matches!(self.phase, UpdaterPhase::Idle) {
             return StagedVerdict::Busy;
         }
@@ -448,6 +473,10 @@ impl UpdaterState {
         // nothing about the staging of another.
         if skipped == Some(version) {
             return StagedVerdict::Declined;
+        }
+        let channel = self.channel.unwrap_or(setting_channel);
+        if !channel.admits(version) {
+            return StagedVerdict::OtherChannel;
         }
         // Recorded with the phase: a switch to this same channel must find it recorded and move
         // nothing.

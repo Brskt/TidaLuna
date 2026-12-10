@@ -38,6 +38,11 @@ impl UpdateChannel {
     pub(crate) fn from_setting(s: &str) -> Self {
         if s == "dev" { Self::Dev } else { Self::Stable }
     }
+
+    /// Stable never takes a CI dev build; dev takes both, as its check offers both.
+    pub(super) fn admits(self, version: &str) -> bool {
+        self == Self::Dev || util::dev_order_key(version).is_none_or(|(_, is_final, _)| is_final)
+    }
 }
 
 const TARGET: &str = {

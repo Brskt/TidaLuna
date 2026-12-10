@@ -231,6 +231,10 @@ pub(crate) fn trigger_update_check() {
                             );
                             retire_staging().map(|r| (r, "a dismissed staging"))
                         }
+                        StagedVerdict::OtherChannel => {
+                            crate::vprintln!("[UPDATER] Staged v{staged} is of another channel");
+                            retire_staging().map(|r| (r, "a staging of another channel"))
+                        }
                         // Whatever holds the phase answers for this install already, and it will
                         // announce its own end. The release list has nothing to add meanwhile.
                         StagedVerdict::Busy => {

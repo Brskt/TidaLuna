@@ -12,14 +12,14 @@ fn a_second_apply_is_refused_while_the_first_is_in_flight() {
     let mut phase = UpdaterPhase::Ready("0.0.17-alpha".to_string());
 
     assert_eq!(
-        phase.claim_apply("0.0.17-alpha"),
+        phase.claim_apply("0.0.17-alpha", UpdateChannel::Stable),
         ClaimVerdict::Claimed,
         "the first apply takes the slot"
     );
     assert!(matches!(phase, UpdaterPhase::Applying(_)));
 
     assert_eq!(
-        phase.claim_apply("0.0.17-alpha"),
+        phase.claim_apply("0.0.17-alpha", UpdateChannel::Stable),
         ClaimVerdict::InFlight,
         "a second updater child would race the first over the live install"
     );
@@ -123,7 +123,7 @@ fn an_apply_is_refused_for_a_version_the_state_never_staged() {
     let mut phase = UpdaterPhase::Ready("2.0.0".to_string());
 
     assert_eq!(
-        phase.claim_apply("0.0.18-pre.dev.5"),
+        phase.claim_apply("0.0.18-pre.dev.5", UpdateChannel::Dev),
         ClaimVerdict::NotStaged,
         "the updater child would install a version nothing ever staged"
     );
@@ -283,7 +283,9 @@ fn a_claim_the_channel_left_behind_is_not_handed_back() {
         offer("0.0.18-pre.dev.5"),
     );
     assert_eq!(
-        state.phase.claim_apply("0.0.18-pre.dev.5"),
+        state
+            .phase
+            .claim_apply("0.0.18-pre.dev.5", UpdateChannel::Dev),
         ClaimVerdict::Claimed,
         "the staged version is on offer"
     );
@@ -313,7 +315,9 @@ fn a_claim_the_channel_still_speaks_for_comes_back() {
         offer("0.0.18-pre.dev.5"),
     );
     assert_eq!(
-        state.phase.claim_apply("0.0.18-pre.dev.5"),
+        state
+            .phase
+            .claim_apply("0.0.18-pre.dev.5", UpdateChannel::Dev),
         ClaimVerdict::Claimed,
         "the staged version is on offer"
     );
@@ -329,7 +333,9 @@ fn a_claim_the_channel_still_speaks_for_comes_back() {
         "the staged bytes are still the right ones"
     );
     assert_eq!(
-        state.phase.claim_apply("0.0.18-pre.dev.5"),
+        state
+            .phase
+            .claim_apply("0.0.18-pre.dev.5", UpdateChannel::Dev),
         ClaimVerdict::Claimed,
         "the retry the release exists to allow is refused"
     );
@@ -343,7 +349,9 @@ fn a_claim_the_channel_still_speaks_for_comes_back() {
 fn a_claim_on_a_staged_build_still_answers_for_its_channel() {
     let mut state = state_holding(UpdaterPhase::Ready("0.0.18-pre.dev.5".to_string()), None);
     assert_eq!(
-        state.phase.claim_apply("0.0.18-pre.dev.5"),
+        state
+            .phase
+            .claim_apply("0.0.18-pre.dev.5", UpdateChannel::Dev),
         ClaimVerdict::Claimed,
         "the staged version is on offer"
     );
@@ -487,7 +495,7 @@ fn a_staged_update_is_adopted_unless_the_user_declined_that_version() {
         let mut state = state_holding(UpdaterPhase::Idle, None);
 
         assert_eq!(
-            state.take_staged(version, skipped),
+            state.take_staged(version, skipped, UpdateChannel::Stable),
             verdict,
             "{version} with {skipped:?} declined"
         );
@@ -511,7 +519,7 @@ fn a_disk_scan_never_takes_a_phase_an_operation_holds() {
         let mut state = state_holding(phase.clone(), None);
 
         assert_eq!(
-            state.take_staged("1.0.0", None),
+            state.take_staged("1.0.0", None, UpdateChannel::Stable),
             StagedVerdict::Busy,
             "a disk scan overwrote {phase:?}"
         );
@@ -520,7 +528,7 @@ fn a_disk_scan_never_takes_a_phase_an_operation_holds() {
         let mut dismissed = state_holding(phase.clone(), None);
 
         assert_eq!(
-            dismissed.take_staged("1.0.0", Some("1.0.0")),
+            dismissed.take_staged("1.0.0", Some("1.0.0"), UpdateChannel::Stable),
             StagedVerdict::Busy,
             "a dismissal deleted the staging {phase:?} is acting on"
         );
@@ -553,6 +561,25 @@ fn a_cancel_stops_a_download_and_nothing_else() {
         assert_eq!(state.phase, after, "{phase:?}");
     }
 }
+
+/// An apply sent right after a switch to stable is claimed before the switch's own task takes
+/// the dev build back, and the updater child installs whatever version it is handed.
+#[test]
+fn an_apply_is_refused_for_a_channel_the_user_left() {
+    let dev = "0.0.23-alpha.dev.3";
+    let mut phase = UpdaterPhase::Ready(dev.to_string());
+
+    assert_eq!(
+        phase.claim_apply(dev, UpdateChannel::Stable),
+        ClaimVerdict::ChannelLeft
+    );
+    assert_eq!(phase, UpdaterPhase::Ready(dev.to_string()));
+    assert_eq!(
+        phase.claim_apply(dev, UpdateChannel::Dev),
+        ClaimVerdict::Claimed
+    );
+}
+
 /// Every phase, and the exact JSON the renderer's own union is written against.
 ///
 /// The match below has no wildcard on purpose. A variant added to `UpdaterPhase` will not

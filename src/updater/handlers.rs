@@ -338,7 +338,7 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
         // `handle_updater_download` already refuses to start on top of.
         {
             let mut state = UPDATER_STATE.lock().await;
-            match state.phase.claim_apply(&version) {
+            match state.phase.claim_apply(&version, claimed_under) {
                 ClaimVerdict::Claimed => {}
                 ClaimVerdict::InFlight => {
                     crate::vprintln!("[UPDATER] Apply already in flight, ignoring this one");
@@ -357,6 +357,17 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
                     crate::app_state::emit_ipc_event_with_args(
                         "updater.error",
                         &["That update is no longer the one staged; check for updates again"],
+                    );
+                    return;
+                }
+                // The setting already names stable while this staged build is a dev build, and the
+                // switch's own task has not run yet: the child installs whatever it is handed, and
+                // nothing after this would stop it.
+                ClaimVerdict::ChannelLeft => {
+                    crate::verr!("[UPDATER] Refused apply of v{version}: the channel was left");
+                    crate::app_state::emit_ipc_event_with_args(
+                        "updater.error",
+                        &["The update channel changed; check for updates again"],
                     );
                     return;
                 }
