@@ -1,17 +1,17 @@
 //! net.fetch RPC: the Bun child emits a net.fetch line on stdout; we HTTP it via
-//! reqwest and write net.fetch.result back. Auth is the cjs trust gate. Each plugin
-//! gets a cookie-isolated client pair (follow + no-redirect); cookies can't link
-//! plugins. In-flight fetches are tracked by reqId for net.fetch.cancel to drop one.
+//! reqwest and write net.fetch.result back. Auth is the cjs trust gate. Each plugin's
+//! process holds its own client pair (follow + no-redirect) over one jar; cookies can't
+//! link plugins. In-flight fetches are tracked by reqId for net.fetch.cancel to drop one.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use base64::Engine;
 use serde_json::Value;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use super::host::Host;
 use crate::plugins::outbound::{MAX_BODY_BYTES, OutboundRequest, PluginFetchError};
 
 /// Per-request timeout.
@@ -30,7 +30,6 @@ pub(crate) enum RedirectMode {
 /// A validated `net.fetch` request.
 pub(crate) struct ParsedFetch {
     pub req_id: Value,
-    pub plugin: String,
     pub request: OutboundRequest,
     pub redirect: RedirectMode,
 }
@@ -50,22 +49,10 @@ fn parse_redirect_mode(req: &Value) -> RedirectMode {
 /// The body cap runs here, before the concurrency semaphore in `run_fetch`.
 pub(crate) fn parse_fetch_request(req: &Value) -> Result<ParsedFetch, (Value, String)> {
     let req_id = req.get("reqId").cloned().unwrap_or(Value::Null);
-    let plugin = req
-        .get("plugin")
-        .and_then(|v| v.as_str())
-        .unwrap_or("?")
-        .to_string();
-    let request = OutboundRequest::from_pairs(req).map_err(|refusal| {
-        crate::vprintln!(
-            "[NATIVE:FETCH] {} REFUSED to {}: {refusal}",
-            plugin,
-            crate::util::refused_host(req.get("url").and_then(|v| v.as_str()).unwrap_or(""))
-        );
-        (req_id.clone(), refusal.to_string())
-    })?;
+    let request = OutboundRequest::from_pairs(req)
+        .map_err(|refusal| (req_id.clone(), refusal.to_string()))?;
     Ok(ParsedFetch {
         req_id,
-        plugin,
         request,
         redirect: parse_redirect_mode(req),
     })
@@ -113,51 +100,35 @@ pub(crate) fn build_error_result(req_id: &Value, msg: &str) -> String {
     .to_string()
 }
 
-/// A plugin's two cookie-jar-sharing clients: one follows redirects, one does
-/// not (for `redirect:'manual'`/`'error'`). Both share the same `Arc<Jar>`; a
-/// plugin's cookies persist regardless of the redirect mode of a given request.
-struct PluginClients {
+/// One process's two clients over one jar: one follows redirects, one does not (for
+/// `redirect:'manual'`/`'error'`). The jar's cookies persist across redirect modes and end with the
+/// process; a reinstalled plugin's new process starts with none.
+pub(super) struct Clients {
     follow: reqwest::Client,
     manual: reqwest::Client,
 }
 
-/// Per-module clients, keyed by the native module's name: cookies never link two modules.
-static PLUGIN_CLIENTS: LazyLock<Mutex<HashMap<String, PluginClients>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+impl Clients {
+    pub(super) fn new() -> Self {
+        let jar = Arc::new(reqwest::cookie::Jar::default());
+        Self {
+            follow: crate::state::build_native_client(jar.clone(), crate::state::Hops::Follow),
+            manual: crate::state::build_native_client(jar, crate::state::Hops::Never),
+        }
+    }
 
-/// Drop a module's cookie jar. A reinstall reuses the key (the module name) and would send the old
-/// install's cookies.
-pub(crate) fn forget_clients(module: &str) {
-    PLUGIN_CLIENTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(module);
+    pub(super) fn for_mode(&self, redirect: RedirectMode) -> reqwest::Client {
+        match redirect {
+            RedirectMode::Follow => self.follow.clone(),
+            RedirectMode::Manual | RedirectMode::Error => self.manual.clone(),
+        }
+    }
 }
 
 /// Bound concurrent egress: a plugin firing many fetches would otherwise spawn
 /// unbounded 25 MB buffers at once.
 static FETCH_SEMAPHORE: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_FETCHES));
-
-/// In-flight fetches keyed by reqId, letting a `net.fetch.cancel` abort one.
-static INFLIGHT: LazyLock<Mutex<HashMap<String, CancellationToken>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Get (or lazily build) the cookie-isolated client for a plugin + redirect mode.
-fn client_for(plugin: &str, redirect: RedirectMode) -> reqwest::Client {
-    let mut map = PLUGIN_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(plugin.to_string()).or_insert_with(|| {
-        let jar = Arc::new(reqwest::cookie::Jar::default());
-        PluginClients {
-            follow: crate::state::build_native_client(jar.clone(), crate::state::Hops::Follow),
-            manual: crate::state::build_native_client(jar, crate::state::Hops::Never),
-        }
-    });
-    match redirect {
-        RedirectMode::Follow => entry.follow.clone(),
-        RedirectMode::Manual | RedirectMode::Error => entry.manual.clone(),
-    }
-}
 
 /// Map a request's `reqId` to a stable cancellation key (None if absent/null).
 fn reqid_key(req: &Value) -> Option<String> {
@@ -167,41 +138,30 @@ fn reqid_key(req: &Value) -> Option<String> {
     }
 }
 
-fn unregister(key: &Option<String>) {
-    if let Some(k) = key {
-        INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(k);
-    }
-}
-
-/// Spawn a `net.fetch` on the runtime, tracked against a later `net.fetch.cancel`.
-pub(crate) fn dispatch(req: Value, stdin_tx: mpsc::UnboundedSender<String>) {
+/// Spawn a `net.fetch` on the runtime, tracked against a later `net.fetch.cancel`. Nothing runs
+/// for a process already gone: its result would have no reader.
+pub(super) fn dispatch(req: Value, host: Arc<Host>) {
     let key = reqid_key(&req);
     let token = CancellationToken::new();
-    if let Some(ref k) = key {
-        INFLIGHT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(k.clone(), token.clone());
+    if let Some(ref k) = key
+        && host.live().insert_fetch(k.clone(), token.clone()).is_err()
+    {
+        return;
     }
-    crate::state::rt_handle().spawn(handle_net_fetch(req, stdin_tx, token, key));
+    crate::state::rt_handle().spawn(handle_net_fetch(req, host, token, key));
 }
 
 /// Cancel an in-flight `net.fetch` (the child aborted via AbortSignal).
-pub(crate) fn cancel(req: &Value) {
-    if let Some(k) = reqid_key(req)
-        && let Some(token) = INFLIGHT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&k)
-    {
-        token.cancel();
+pub(super) fn cancel(req: &Value, host: &Host) {
+    if let Some(k) = reqid_key(req) {
+        host.live().cancel_fetch(&k);
     }
 }
 
-/// Run one `net.fetch`, sending its result on `stdin_tx`, unless cancelled first.
+/// Run one `net.fetch`, sending its result to `host`, unless cancelled first.
 async fn handle_net_fetch(
     req: Value,
-    stdin_tx: mpsc::UnboundedSender<String>,
+    host: Arc<Host>,
     token: CancellationToken,
     key: Option<String>,
 ) {
@@ -209,18 +169,27 @@ async fn handle_net_fetch(
         biased;
         // The child already rejected the plugin's promise; drop silently.
         _ = token.cancelled() => {}
-        _ = run_fetch(req, &stdin_tx) => {}
+        _ = run_fetch(req, &host) => {}
     }
-    unregister(&key);
+    if let Some(k) = key {
+        host.live().forget_fetch(&k);
+    }
 }
 
 /// Execute the HTTP round-trip and send a result. Errors become `ok:false`
 /// results, never panics.
-async fn run_fetch(req: Value, stdin_tx: &mpsc::UnboundedSender<String>) {
+async fn run_fetch(req: Value, host: &Host) {
+    // Named by the process that asked, never by a field of its request.
+    let plugin = host.owner().as_str();
     let parsed = match parse_fetch_request(&req) {
         Ok(p) => p,
         Err((req_id, msg)) => {
-            let _ = stdin_tx.send(build_error_result(&req_id, &msg));
+            crate::vprintln!(
+                "[NATIVE:FETCH] {} REFUSED to {}: {msg}",
+                plugin,
+                crate::util::refused_host(req.get("url").and_then(|v| v.as_str()).unwrap_or(""))
+            );
+            host.send_raw(build_error_result(&req_id, &msg));
             return;
         }
     };
@@ -231,7 +200,7 @@ async fn run_fetch(req: Value, stdin_tx: &mpsc::UnboundedSender<String>) {
 
     let url = parsed.request.url().as_str().to_string();
     let method = parsed.request.method().as_str();
-    let client = client_for(&parsed.plugin, parsed.redirect);
+    let client = host.client(parsed.redirect);
     let builder = parsed
         .request
         .build(&client)
@@ -244,12 +213,12 @@ async fn run_fetch(req: Value, stdin_tx: &mpsc::UnboundedSender<String>) {
             let e = PluginFetchError::of_send(e);
             crate::vprintln!(
                 "[NATIVE:FETCH] {} {} {} ERR {}",
-                parsed.plugin,
+                plugin,
                 method,
                 crate::util::redact_url_query(&url),
                 e
             );
-            let _ = stdin_tx.send(build_error_result(&parsed.req_id, &e.to_string()));
+            host.send_raw(build_error_result(&parsed.req_id, &e.to_string()));
             return;
         }
     };
@@ -257,7 +226,7 @@ async fn run_fetch(req: Value, stdin_tx: &mpsc::UnboundedSender<String>) {
     let status = resp.status().as_u16();
     // redirect:'error' must reject any 3xx (the manual client doesn't follow).
     if parsed.redirect == RedirectMode::Error && (300..400).contains(&status) {
-        let _ = stdin_tx.send(build_error_result(&parsed.req_id, "redirect not allowed"));
+        host.send_raw(build_error_result(&parsed.req_id, "redirect not allowed"));
         return;
     }
     let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
@@ -275,14 +244,14 @@ async fn run_fetch(req: Value, stdin_tx: &mpsc::UnboundedSender<String>) {
     let mut body = match crate::state::read_capped(resp, MAX_BODY_BYTES).await {
         Ok(body) => body,
         Err(crate::state::ReadFault::Over(_)) => {
-            let _ = stdin_tx.send(build_error_result(
+            host.send_raw(build_error_result(
                 &parsed.req_id,
                 "response body exceeds limit",
             ));
             return;
         }
         Err(crate::state::ReadFault::Transport(e)) => {
-            let _ = stdin_tx.send(build_error_result(&parsed.req_id, &e.to_string()));
+            host.send_raw(build_error_result(&parsed.req_id, &e.to_string()));
             return;
         }
     };
@@ -300,14 +269,14 @@ async fn run_fetch(req: Value, stdin_tx: &mpsc::UnboundedSender<String>) {
 
     crate::vprintln!(
         "[NATIVE:FETCH] {} {} {} {} ({} bytes)",
-        parsed.plugin,
+        plugin,
         method,
         crate::util::redact_url_query(&url),
         status,
         body.len()
     );
 
-    let _ = stdin_tx.send(build_ok_result(
+    host.send_raw(build_ok_result(
         &parsed.req_id,
         status,
         &status_text,

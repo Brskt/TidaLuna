@@ -141,6 +141,11 @@ pub(crate) const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 /// A base64 body longer than this is refused before the decode allocates.
 const MAX_BODY_B64: usize = MAX_BODY_BYTES.div_ceil(3) * 4;
 
+/// The longest message read from a page or a plugin's process: a body at its cap in base64, as a
+/// native fetch carries it, plus 1 MiB for the rest. A longer message is refused unparsed, even a
+/// page fetch whose body is only long once escaped; its JSON tree would cost many times its text.
+pub(crate) const MAX_MESSAGE_BYTES: usize = MAX_BODY_B64 + (1 << 20);
+
 /// A string field as the plugin sent it.
 #[derive(Debug, Clone, Copy)]
 enum Text<'a> {

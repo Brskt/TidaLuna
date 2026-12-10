@@ -51,7 +51,7 @@ early_runtime! {
 }
 
 /// Bun's bootstrap stops reading the host script at a line holding exactly this
-/// (`native_runtime::NativeRuntime::BOOTSTRAP`); the lines after it would reach the host as IPC.
+/// (`native_runtime::Host::BOOTSTRAP`); the lines after it would reach the host as IPC.
 const END_MARKER: &str = "__END__";
 
 pub(crate) struct Frontend {

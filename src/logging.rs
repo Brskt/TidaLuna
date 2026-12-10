@@ -311,7 +311,7 @@ fn compose_line(now: OffsetDateTime, args: std::fmt::Arguments<'_>) -> String {
 
 /// The most one line's arguments may write, as journald's `LineMax`. A plugin picks many of the
 /// strings logged, and a channel name can be hundreds of megabytes long.
-const LINE_MAX: usize = 48 << 10;
+pub(crate) const LINE_MAX: usize = 48 << 10;
 
 /// Where the arguments of a line are written. A physical line of the log starts with a timestamp
 /// only when `compose_line` made it: a plugin's method, URL or channel name cannot forge one.
