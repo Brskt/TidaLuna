@@ -241,10 +241,37 @@ pub(super) enum ChannelMove {
 pub(super) enum CheckSettlement {
     /// Taken as this state's own answer. The caller announces it.
     Settled,
+    /// An update found while an operation holds the phase, neither recorded nor announced:
+    /// that operation acts on the offer it started with, and a newer one would leave the
+    /// surfaces offering a version the backend refuses to download.
+    Held,
+    /// A version the user dismissed, found by a check nobody asked for. The dismissal is the
+    /// user's answer: it neither publishes this version nor disproves what the record holds.
+    Skipped,
     /// Resolved under a channel the user has since left. Nothing of it is adopted: not the
     /// offer it found, and not the retraction a barren answer would imply, because it
     /// searched the wrong release list either way.
     Stale,
+}
+
+/// What a check nobody asked for tells the surfaces once settled.
+pub(super) enum Announcement<'a> {
+    Available(&'a UpdateInfo),
+    Withheld(&'a str),
+    Nothing,
+}
+
+impl CheckSettlement {
+    /// Only a settled answer is announced, and only what the user can act on: an update or the
+    /// reason one is withheld. A clean "nothing to install" and a check that could not conclude
+    /// are told to no one, as nobody asked.
+    pub(super) fn announcement<'a>(&self, outcome: &'a CheckOutcome) -> Announcement<'a> {
+        match (self, outcome) {
+            (Self::Settled, CheckOutcome::Available { info }) => Announcement::Available(info),
+            (Self::Settled, CheckOutcome::Withheld { reason }) => Announcement::Withheld(reason),
+            _ => Announcement::Nothing,
+        }
+    }
 }
 
 pub(crate) struct UpdaterState {
@@ -258,6 +285,9 @@ pub(crate) struct UpdaterState {
     /// after the premise can have changed. Every other rule keys on a version string, and a
     /// version says nothing about which release list was searched to find it.
     pub channel: Option<UpdateChannel>,
+    /// The version the user last dismissed in this process. The setting holds the same answer,
+    /// but a check reads it before its round trip: a dismissal made meanwhile is only here.
+    pub skipped: Option<String>,
 }
 
 impl UpdaterState {
@@ -275,9 +305,7 @@ impl UpdaterState {
     /// disproved, keep what it could not speak to, and refuse the lot when the answer was
     /// resolved under a channel this state has since left.
     ///
-    /// Both check paths settle here. The offer had a writer and no retractor, and the manual
-    /// check touched neither, so a record could outlive every check that ruled it out while
-    /// `updater.status` went on serving it to each new mount.
+    /// Every check settles through here or `settle_unasked_check`.
     ///
     /// `resolved_under` is the channel the caller read before its round trip. Compared by value
     /// rather than counted, because the question is not whether the setting moved but whether
@@ -286,22 +314,64 @@ impl UpdaterState {
     ///
     /// The first check of a session finds no channel recorded and establishes it; nothing else
     /// can have set it by then, since a change would have.
+    ///
+    /// Used by the manual check. The user asked, and a dismissed version is answered all the same.
     pub(super) fn settle_check(
         &mut self,
         outcome: &CheckOutcome,
         resolved_under: UpdateChannel,
     ) -> CheckSettlement {
+        self.settle(outcome, resolved_under, false)
+    }
+
+    /// The counterpart of `settle_check` for a check nobody asked for (the launch's and TIDAL's
+    /// hourly one), which skips a version the user dismissed. `persisted_skip` is the setting read
+    /// before the round trip; a later dismissal is in `skipped`.
+    pub(super) fn settle_unasked_check(
+        &mut self,
+        outcome: &CheckOutcome,
+        resolved_under: UpdateChannel,
+        persisted_skip: Option<&str>,
+    ) -> CheckSettlement {
+        let dismissed = matches!(outcome, CheckOutcome::Available { info }
+            if self.dismissed(&info.version, persisted_skip));
+        self.settle(outcome, resolved_under, dismissed)
+    }
+
+    fn settle(
+        &mut self,
+        outcome: &CheckOutcome,
+        resolved_under: UpdateChannel,
+        dismissed: bool,
+    ) -> CheckSettlement {
         if self.channel.is_some_and(|on| on != resolved_under) {
             return CheckSettlement::Stale;
         }
+        // Record the channel whatever the answer was: a late answer from another channel must
+        // find the channel recorded, to be refused.
         self.channel = Some(resolved_under);
         match outcome {
-            CheckOutcome::Available { info } => self.last_info = Some(info.clone()),
-            CheckOutcome::UpToDate | CheckOutcome::Withheld { .. } => self.retract_offer(),
+            CheckOutcome::Available { .. } if dismissed => CheckSettlement::Skipped,
+            CheckOutcome::Available { .. } if !matches!(self.phase, UpdaterPhase::Idle) => {
+                CheckSettlement::Held
+            }
+            CheckOutcome::Available { info } => {
+                self.last_info = Some(info.clone());
+                CheckSettlement::Settled
+            }
+            CheckOutcome::UpToDate | CheckOutcome::Withheld { .. } => {
+                self.retract_offer();
+                CheckSettlement::Settled
+            }
             // Nothing disproved means nothing taken back.
-            CheckOutcome::Failed { .. } => {}
+            CheckOutcome::Failed { .. } => CheckSettlement::Settled,
         }
-        CheckSettlement::Settled
+    }
+
+    /// Whether `version` is the last dismissal made in this process, or the one `persisted_skip`
+    /// holds from the setting.
+    fn dismissed(&self, version: &str, persisted_skip: Option<&str>) -> bool {
+        self.skipped.as_deref() == Some(version) || persisted_skip == Some(version)
     }
 
     /// Take back the offer a check just disproved.
@@ -387,7 +457,12 @@ impl UpdaterState {
     /// setting left all three standing. Keyed on the version, so dismissing one update neither
     /// drops an offer for another nor stops a download of it; boot already deletes a staging
     /// whose version is dismissed, and this takes the same decision at the refusal.
+    ///
+    /// The dismissal is recorded whether or not an offer exists, like the setting: it is the
+    /// user's answer on that version, and a check already past its settings read must still
+    /// honor it.
     pub(super) fn dismiss_offer(&mut self, version: &str) -> bool {
+        self.skipped = Some(version.to_string());
         if self
             .last_info
             .as_ref()
@@ -471,7 +546,7 @@ impl UpdaterState {
         }
         // Keyed on the version, as every other dismissal is: declining one update says
         // nothing about the staging of another.
-        if skipped == Some(version) {
+        if self.dismissed(version, skipped) {
             return StagedVerdict::Declined;
         }
         let channel = self.channel.unwrap_or(setting_channel);
@@ -546,6 +621,7 @@ pub(crate) static UPDATER_STATE: LazyLock<TokioMutex<UpdaterState>> = LazyLock::
         cancel: None,
         last_info: None,
         channel: None,
+        skipped: None,
     })
 });
 

@@ -74,10 +74,10 @@ pub(crate) fn handle_updater_check(callback: crate::app_state::IpcCallback) {
         };
         let channel = super::UpdateChannel::from_setting(&channel);
         let outcome = check_for_update(channel).await;
-        // The lock is released before either answer: announcing runs a script on the CEF UI
-        // thread, and nothing decided here needs to still be true while it does.
-        let settlement = UPDATER_STATE.lock().await.settle_check(&outcome, channel);
-        if settlement == CheckSettlement::Stale {
+        // Answered under the lock: posts to the CEF UI thread leave this runtime in its order,
+        // and a cancel or another offer slipped in between would paint first.
+        let mut state = UPDATER_STATE.lock().await;
+        if state.settle_check(&outcome, channel) == CheckSettlement::Stale {
             reply_stale_check(&callback);
             return;
         }

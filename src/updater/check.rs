@@ -1,7 +1,18 @@
+use std::sync::atomic::AtomicBool;
+
+use crate::util::one_at_a_time::OneAtATime;
+
 use super::UpdateChannel;
 use super::staging::retire_staging;
+use super::types::{
+    Announcement, CheckOutcome, CheckSettlement, StagedVerdict, UPDATER_STATE, UpdateInfo,
+};
 use super::util::{Paused, detect_staged_update, dev_order_key, fetch_gh_releases, is_newer};
-use super::types::{CheckOutcome, CheckSettlement, StagedVerdict, UPDATER_STATE, UpdateInfo};
+
+/// At most one unasked check runs at a time, the launch's or TIDAL's hourly one. The hourly one
+/// arrives on a channel open to every trusted frame; unguarded, a plugin could loop it into
+/// concurrent GitHub requests.
+static UNASKED: AtomicBool = AtomicBool::new(false);
 
 /// Check for updates from GitHub Releases on the given channel.
 ///
@@ -180,7 +191,8 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
 }
 
 /// Trigger the update check and notify the frontend if an update is available.
-/// Called after login on the tokio runtime.
+/// Called on the CEF UI thread when the app page first loads, after login or not, and on TIDAL's
+/// hourly `checkForUpdatesSilently`; the check itself runs on the tokio runtime.
 pub(crate) fn trigger_update_check() {
     // Managed installs (Nix, etc.) are upgraded by the package manager and the
     // updater can't write to the read-only prefix; skip, leaving no toast.
@@ -188,24 +200,39 @@ pub(crate) fn trigger_update_check() {
         crate::vprintln!("[UPDATER] Managed install; in-app updater disabled");
         return;
     }
-
-    // Check settings
-    let (auto_check, skip_version, channel) = crate::state::db().call_settings(|conn| {
-        (
-            crate::settings::load_update_auto_check(conn),
-            crate::settings::load_update_skip_version(conn),
-            crate::settings::load_update_channel(conn),
-        )
-    });
-    if !auto_check {
-        crate::vprintln!("[UPDATER] Auto-check disabled");
+    // An unasked check already running answers for this one.
+    let Some(one) = OneAtATime::try_acquire(&UNASKED) else {
         return;
-    }
-    let channel = UpdateChannel::from_setting(&channel);
+    };
 
     crate::state::rt_handle().spawn(async move {
+        // Naming it moves it into the task, which holds it until the task ends.
+        let _one = one;
+        // Read inside the task: this function is entered on the CEF UI thread, where waiting on
+        // the actor freezes the window for the round trip.
+        let settings = tokio::task::spawn_blocking(|| {
+            crate::state::db().call_settings(|conn| {
+                (
+                    crate::settings::load_update_auto_check(conn),
+                    crate::settings::load_update_skip_version(conn),
+                    crate::settings::load_update_channel(conn),
+                )
+            })
+        })
+        .await;
+        let (auto_check, skip_version, channel) = match settings {
+            Ok(settings) => settings,
+            Err(e) => {
+                // A default would check the stable channel, which is wrong for a dev-channel user.
+                crate::verr!("[UPDATER] Settings read failed, check abandoned: {e}");
+                return;
             }
+        };
+        if !auto_check {
+            crate::vprintln!("[UPDATER] Auto-check disabled");
+            return;
         }
+        let channel = UpdateChannel::from_setting(&channel);
 
         // Check if a previous session left a valid pre-downloaded staging. The scan runs under the
         // lock that every retirement takes, which keeps it from adopting a staging on its way out;
@@ -249,37 +276,34 @@ pub(crate) fn trigger_update_check() {
         };
         if let Some((retirement, after)) = retirement
             && let Err(e) = tokio::task::spawn_blocking(move || retirement.finish(after)).await
-        let outcome = check_for_update(channel).await;
-
-        // A dismissal is the user's answer rather than the check's: it neither publishes
-        // this version nor disproves whatever the record already holds.
-        if let CheckOutcome::Available { info } = &outcome
-            && let Some(ref skip) = skip_version
-            && *skip == info.version
         {
             crate::verr!("[UPDATER] Staging cleanup after {after} failed: {e}");
-            crate::vprintln!("[UPDATER] Skipping dismissed version v{}", info.version);
-            return;
         }
 
-        let settlement = UPDATER_STATE.lock().await.settle_check(&outcome, channel);
+        let outcome = check_for_update(channel).await;
 
-        // An answer for a channel the user has left is announced to nobody: it searched the
-        // wrong release list, and `updater.channel_changed` has already told every surface to
-        // drop what that channel produced. Returning here covers the announcement as well as
-        // the record: emitting `updater.available` for a settlement that was refused is how
-        // two surfaces come to disagree with the backend they read from.
-        if settlement == CheckSettlement::Stale {
-            crate::vprintln!("[UPDATER] Check answered for a channel since left; discarding");
-            return;
+        // Held to the end: a download claimed or a dismissal made in between would falsify the
+        // announcement.
+        let mut state = UPDATER_STATE.lock().await;
+        let settlement = state.settle_unasked_check(&outcome, channel, skip_version.as_deref());
+        match settlement {
+            CheckSettlement::Settled => {}
+            // An answer for a channel the user has left is announced to nobody: it searched
+            // the wrong release list, and `updater.channel_changed` has already told every
+            // surface to drop what that channel produced.
+            CheckSettlement::Stale => {
+                crate::vprintln!("[UPDATER] Check answered for a channel since left; discarding");
+            }
+            CheckSettlement::Skipped => crate::vprintln!("[UPDATER] Skipping dismissed version"),
+            CheckSettlement::Held => {
+                crate::vprintln!("[UPDATER] Update found while one is in progress; held");
+            }
         }
 
-        // This check could announce one outcome out of the four it can reach, the one it
-        // found. A newer version a gate refuses went to a channel with no listener, beside a
-        // log line gated behind a level nobody runs by default: the user was told nothing,
-        // anywhere, and only noticed that updates had stopped arriving.
-        match &outcome {
-            CheckOutcome::Available { info } => {
+        // A newer version a gate refuses is announced as withheld: left silent, the user would
+        // only notice that updates had stopped arriving.
+        match settlement.announcement(&outcome) {
+            Announcement::Available(info) => {
                 crate::app_state::emit_ipc_event_with_data("updater.available", info);
                 crate::vprintln!(
                     "[UPDATER] Notified frontend: v{} ({} bytes)",
@@ -287,13 +311,10 @@ pub(crate) fn trigger_update_check() {
                     info.download_size
                 );
             }
-            CheckOutcome::Withheld { reason } => {
+            Announcement::Withheld(reason) => {
                 crate::app_state::emit_ipc_event_with_args("updater.withheld", &[reason]);
             }
-            // Nobody asked for this check; a clean "nothing to install" and a check that
-            // could not conclude are both told to no one. The settle above already decided
-            // what happens to the offer.
-            CheckOutcome::UpToDate | CheckOutcome::Failed { .. } => {}
+            Announcement::Nothing => {}
         }
     });
 }

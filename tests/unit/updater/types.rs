@@ -32,6 +32,7 @@ fn state_holding(phase: UpdaterPhase, last_info: Option<UpdateInfo>) -> UpdaterS
         cancel: None,
         last_info,
         channel: None,
+        skipped: None,
     }
 }
 
@@ -146,6 +147,7 @@ fn a_dismissal_stops_only_a_download_of_the_version_it_names() {
             cancel: Some(token.clone()),
             last_info: offer("9.9.9"),
             channel: None,
+            skipped: None,
         };
 
         let staging_must_go = state.dismiss_offer(dismissed);
@@ -239,6 +241,7 @@ fn a_channel_change_stops_a_download_it_no_longer_wants() {
         cancel: Some(token.clone()),
         last_info: offer("0.0.18-pre.dev.5"),
         channel: Some(UpdateChannel::Dev),
+        skipped: None,
     };
 
     let moved = state.abandon_for_channel_change(UpdateChannel::Stable);

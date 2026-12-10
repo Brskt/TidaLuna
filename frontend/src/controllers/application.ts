@@ -14,7 +14,9 @@ export const createApplicationController = () => {
     };
 
     return {
-        applyUpdate: () => sendIpc("update.action"),
+        // TIDAL's own updater; ours replaces it. Its toast, the only caller, is never raised.
+        applyUpdate: () => {},
+        // TIDAL's hourly tick: our check runs in its place.
         checkForUpdatesSilently: () => sendIpc("updater.check.silently"),
         getDesktopReleaseNotes: () => JSON.stringify({}),
         getPlatform: () => window.__TIDALUNAR_PLATFORM__,
@@ -28,9 +30,11 @@ export const createApplicationController = () => {
             if (isLoginCallback()) return;
             sendIpc("web.loaded");
         },
-        reenableAutoUpdater: () => sendIpc("update.reenable"),
+        // TIDAL's own updater, as `applyUpdate`.
+        reenableAutoUpdater: () => {},
         registerDelegate: (d: any) => { delegate = d; },
         reload: () => window.location.reload(),
-        setWebVersion: (v: string) => sendIpc("web.version.set", v),
+        // Told to TIDAL's own updater, which ours replaces; nothing here reads it.
+        setWebVersion: (_v: string) => {},
     };
 };

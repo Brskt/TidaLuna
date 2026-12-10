@@ -211,6 +211,10 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         "updater.cancel" => {
             crate::updater::handle_updater_cancel();
         }
+        // TIDAL's hourly `checkForUpdatesSilently` is answered by our own update check.
+        "updater.check.silently" => {
+            crate::updater::trigger_update_check();
+        }
         "updater.set_auto_check" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(true);
             crate::state::db().post_latest(Setting::UpdateAutoCheck, move |_, conn| {
@@ -326,7 +330,11 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
                 crate::state::cache_data_dir().join("console.log")
             });
         }
-        _ => {}
+        // Gated: a looping plugin must not drive the log. The name may carry a native token.
+        _ => crate::vprintln!(
+            "[IPC]    No handler for {}",
+            crate::ui::log_safe_channel(&msg.channel)
+        ),
     }
 }
 

@@ -80,10 +80,16 @@ export function dismissKey(state: UpdaterState): string {
 /** The next state an event implies. */
 export function reduceUpdater(state: UpdaterState, event: UpdaterEvent): UpdaterState {
 	switch (event.kind) {
-		case "available":
+		case "available": {
 			// An offer answers a refusal that came before it: the gate that withheld the
-			// previous candidate has nothing to say about this one.
-			return { ...state, info: event.info, phase: "available", withheldReason: "" };
+			// previous candidate has nothing to say about this one. A download, a staged
+			// update or an apply keeps its phase and its version, as the backend does.
+			const inFlight =
+				state.phase === "downloading" || state.phase === "ready" || state.phase === "applying";
+			return inFlight
+				? { ...state, withheldReason: "" }
+				: { ...state, info: event.info, phase: "available", withheldReason: "" };
+		}
 		case "withheld": {
 			// The version exists and is exactly what may not be installed. The reason is
 			// recorded and no offer is. In flight is spared for the reason `not_available`
