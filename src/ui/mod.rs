@@ -1,3 +1,4 @@
+pub(crate) mod activation;
 mod app_bootstrap;
 pub(crate) mod app_window;
 pub(crate) mod artwork_filter;

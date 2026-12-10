@@ -4,6 +4,7 @@ use cef::wrapper::message_router::{BrowserSideRouter, MessageRouterBrowserSideHa
 use cef::*;
 use std::sync::Arc;
 
+mod input;
 mod ipc_gate;
 mod lifespan;
 mod load;
@@ -197,6 +198,9 @@ wrap_client! {
         // Stateless: built per call, the generated `new` being at clippy's argument limit.
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
             Some(TidalJsdialogHandler::new(0))
+        }
+        fn input_handler(&self) -> Option<InputHandler> {
+            Some(input::TidalInputHandler::new(0))
         }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(self.life_span.clone())
