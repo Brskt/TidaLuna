@@ -1,11 +1,12 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
+use super::staging::{Attempt, Promotion};
 use super::types::{GhAsset, Manifest, UPDATER_STATE};
 use super::util::{exe_dir, sha256_file, update_get};
 use crate::util::byte_cap::bump_capped;
@@ -22,39 +23,79 @@ macro_rules! check_cancel {
     };
 }
 
+/// Tries at promoting a finished download, a pause apart: on Windows a file of the fresh tree
+/// held open refuses the folder's rename for a while. Velopack retries its own folder renames
+/// at 1 s intervals.
+const PROMOTE_TRIES: u32 = 10;
+const PROMOTE_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub(super) async fn download_update(
     version: String,
     assets: Vec<GhAsset>,
     cancel: CancellationToken,
 ) {
-    let result = download_update_inner(&version, &cancel).await;
+    // A download that fails takes its folder with it: the attempt's last owner deletes it.
+    let attempt = match download_update_inner(&version, &assets, &cancel).await {
+        Ok(attempt) => attempt,
+        Err(e) => {
+            let mut state = UPDATER_STATE.lock().await;
+            state.reset_to_idle();
+            if cancel.is_cancelled() {
+                crate::vprintln!("[UPDATER] Download cancelled for v{version}");
+            } else {
+                crate::vprintln!("[UPDATER] Download failed for v{version}: {e}");
+                // Handed over unescaped: `emit_ipc_event_with_args` encodes every argument, and
+                // a caller that escapes first is escaping what the encoder then escapes again.
+                crate::app_state::emit_ipc_event_with_args("updater.error", &[&e.to_string()]);
+            }
+            return;
+        }
+    };
 
-    let mut state = UPDATER_STATE.lock().await;
-    match result {
-        Ok(()) => {
-            if state.finish_download(&version) {
+    let mut promotion = Promotion::default();
+    let mut tries = 0;
+    // The lock is released between tries. An end that lands meanwhile aborts the task at its
+    // next await; dropping the attempt then deletes its folder, and dropping the promotion
+    // deletes what its tries moved to the trash.
+    let promoted = loop {
+        tries += 1;
+        let mut state = UPDATER_STATE.lock().await;
+        if !state.still_downloading(&version) {
+            // An end the abort missed: it only lands at an await. Announcing now would offer a
+            // version the state has already dropped.
+            crate::vprintln!("[UPDATER] v{version} is no longer wanted; dropping its staging");
+            break false;
+        }
+        match promotion.try_once(&attempt) {
+            Ok(()) => {
+                state.finish_download(&version);
                 crate::vprintln!("[UPDATER] Pre-download complete for v{version}");
                 crate::app_state::emit_ipc_event_with_args("updater.ready", &[&version]);
-            } else {
-                // Something ended this download while it ran: the version was dismissed, or
-                // the channel changed under it. Announcing it now would offer a version the
-                // state has already dropped, and the bytes it staged are nobody's.
-                crate::vprintln!("[UPDATER] v{version} is no longer wanted; dropping its staging");
-                cleanup_staging();
+                break true;
+            }
+            // `NotFound` means the attempt is gone, and no pause brings it back. A folder held
+            // open yields `PermissionDenied` or a sharing violation without a specific kind; both
+            // are retried.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < PROMOTE_TRIES => {
+                drop(state);
+                tokio::time::sleep(PROMOTE_PAUSE).await;
+            }
+            Err(e) => {
+                crate::verr!("[UPDATER] v{version} was downloaded but could not be staged: {e}");
+                state.reset_to_idle();
+                crate::app_state::emit_ipc_event_with_args(
+                    "updater.error",
+                    &[&format!("The update could not be staged: {e}")],
+                );
+                break false;
             }
         }
-        Err(_) if cancel.is_cancelled() => {
-            crate::vprintln!("[UPDATER] Download cancelled for v{version}");
-            state.reset_to_idle();
-        }
-        Err(e) => {
-            crate::vprintln!("[UPDATER] Download failed for v{version}: {e}");
-            cleanup_staging();
-            state.reset_to_idle();
-            // Handed over unescaped: `emit_ipc_event_with_args` encodes every argument, and
-            // a caller that escapes first is escaping what the encoder then escapes again.
-            crate::app_state::emit_ipc_event_with_args("updater.error", &[&e.to_string()]);
-        }
+    };
+    drop(attempt);
+    if let Err(e) =
+        tokio::task::spawn_blocking(move || promotion.finish(promoted, "a promotion")).await
+    {
+        crate::verr!("[UPDATER] Staging cleanup after a promotion failed: {e}");
     }
 }
 
@@ -62,7 +103,7 @@ async fn download_update_inner(
     version: &str,
     assets: &[GhAsset],
     cancel: &CancellationToken,
-) -> Result<(), anyhow::Error> {
+) -> Result<Attempt, anyhow::Error> {
     let app_dir = exe_dir().context("cannot resolve exe dir")?;
     let client = &*crate::state::CORE_CLIENT;
     check_cancel!(cancel);
@@ -101,8 +142,11 @@ async fn download_update_inner(
     // reject the local base, in which case the same update retries against the full archive;
     // failing hard would let one damaged file block every future update from inside the app.
     let mut use_delta = manifest.delta_from.as_deref() == Some(current);
-    let staging = loop {
-        let staging = prepare_staging_dir(&app_dir)?;
+    let attempt = loop {
+        // One folder per iteration: the delta's folder is dropped on a base mismatch, and deleted
+        // by its last owner.
+        let attempt = Attempt::create(&app_dir)?;
+        let staging = attempt.path().to_path_buf();
 
         let (archive_name, archive_asset) = {
             let delta_name = super::delta_archive_name(version);
@@ -141,8 +185,10 @@ async fn download_update_inner(
         crate::vprintln!("[UPDATER] Extracting...");
         {
             let archive = archive_path.clone();
-            let dest = staging.clone();
-            tokio::task::spawn_blocking(move || extract_archive(&archive, &dest))
+            // The extraction holds its own handle: an abort cannot stop it, and the folder must
+            // outlive it.
+            let attempt = attempt.clone();
+            tokio::task::spawn_blocking(move || extract_archive(&archive, attempt.path()))
                 .await
                 .context("extract task panicked")??;
         }
@@ -163,16 +209,16 @@ async fn download_update_inner(
             .map(|(path, entry)| (path.clone(), entry.sha256.clone()))
             .collect();
         let verify = {
-            let staging = staging.clone();
+            let attempt = attempt.clone();
             let app_dir = app_dir.clone();
             tokio::task::spawn_blocking(move || {
-                verify_staged_files(&expected, &staging, &app_dir, use_delta)
+                verify_staged_files(&expected, attempt.path(), &app_dir, use_delta)
             })
             .await
             .context("verify task panicked")?
         };
         match verify {
-            Ok(()) => break staging,
+            Ok(()) => break attempt,
             // Only reachable while `use_delta` is true, and the retry clears it; this
             // falls back exactly once.
             Err(StagingError::DeltaBaseMismatch(what)) => {
@@ -189,11 +235,12 @@ async fn download_update_inner(
     let manifest_name = super::manifest_name();
     let sig_name = format!("{manifest_name}.sig");
     // Written last - acts as the completion marker for --skip-download
+    let staging = attempt.path();
     fs::write(staging.join(&manifest_name), &manifest_bytes).context("write staged manifest")?;
     fs::write(staging.join(&sig_name), &sig_bytes).context("write staged signature")?;
 
     crate::vprintln!("[UPDATER] Staging complete for v{version}");
-    Ok(())
+    Ok(attempt)
 }
 
 /// Cap on the metadata downloads (manifest JSON + detached signature). Small
@@ -373,15 +420,6 @@ fn verify_staged_files(
     Ok(())
 }
 
-fn prepare_staging_dir(app_dir: &Path) -> Result<PathBuf, anyhow::Error> {
-    let staging = app_dir.join(".update-staging");
-    if staging.exists() {
-        fs::remove_dir_all(&staging).ok();
-    }
-    fs::create_dir_all(&staging).context("create staging dir")?;
-    Ok(staging)
-}
-
 fn extract_archive(archive_path: &Path, dest: &Path) -> Result<(), anyhow::Error> {
     #[cfg(target_os = "windows")]
     return extract_zip(archive_path, dest);
@@ -471,13 +509,4 @@ fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), anyhow::Error>
             .with_context(|| format!("extract {rel_str}"))?;
     }
     Ok(())
-}
-
-pub(super) fn cleanup_staging() {
-    if let Some(app_dir) = exe_dir() {
-        let staging = app_dir.join(".update-staging");
-        if staging.exists() {
-            fs::remove_dir_all(&staging).ok();
-        }
-    }
 }

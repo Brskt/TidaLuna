@@ -345,6 +345,8 @@ fn main() {
 
     // After the log level, for its lines to reach the log; `Recovered` says what waits on it.
     let recovered = updater::recover_interrupted_update();
+    // Deletes what a previous run set aside or left unfinished when it quit: no scan reads those.
+    updater::sweep_staging_trash();
 
     // The front files, read once here: before CEF (no CEF thread waits on the disk), and after
     // the log level, which gates the folder line below.

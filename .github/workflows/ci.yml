@@ -72,6 +72,13 @@ jobs:
               echo "No dev prerelease to promote and no version given" >&2
               exit 1
             fi
+            # A promoted release is final, and every client reads a dev-shaped tag as a dev
+            # build (dev_order_key), whatever flag the release carries.
+            dev_re='^[^-]+-([0-9A-Za-z-]+\.)*dev\.[0-9]+(\+.*)?$'
+            if [[ "$version" =~ $dev_re ]]; then
+              echo "Version $version is shaped like a dev build and cannot be promoted" >&2
+              exit 1
+            fi
             # SemVer precedence, not sort -V: a bare release must beat its own
             # prerelease (X.Y.Z > X.Y.Z-pre). Validates both args.
             if ! python3 - "$latest_public" "$version" <<'PY'

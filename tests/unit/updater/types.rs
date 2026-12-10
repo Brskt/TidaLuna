@@ -200,7 +200,12 @@ fn a_dismissal_of_a_staged_version_asks_for_its_staging_to_go() {
 fn a_channel_change_retracts_the_offer_it_no_longer_speaks_for() {
     let mut state = state_holding(UpdaterPhase::Idle, offer("0.0.18-pre.dev.5"));
 
-    assert!(!state.abandon_for_channel_change(UpdateChannel::Stable));
+    assert_eq!(
+        state.abandon_for_channel_change(UpdateChannel::Stable),
+        ChannelMove::Moved {
+            staging_must_go: false
+        }
+    );
 
     assert!(state.last_info.is_none());
 }
@@ -212,9 +217,14 @@ fn a_channel_change_retracts_the_offer_it_no_longer_speaks_for() {
 fn a_channel_change_abandons_a_staged_build() {
     let mut state = state_holding(UpdaterPhase::Ready("0.0.18-pre.dev.5".to_string()), None);
 
-    let staging_must_go = state.abandon_for_channel_change(UpdateChannel::Stable);
+    let moved = state.abandon_for_channel_change(UpdateChannel::Stable);
 
-    assert!(staging_must_go);
+    assert_eq!(
+        moved,
+        ChannelMove::Moved {
+            staging_must_go: true
+        }
+    );
     assert!(matches!(state.phase, UpdaterPhase::Idle));
 }
 
@@ -231,11 +241,14 @@ fn a_channel_change_stops_a_download_it_no_longer_wants() {
         channel: Some(UpdateChannel::Dev),
     };
 
-    let staging_must_go = state.abandon_for_channel_change(UpdateChannel::Stable);
+    let moved = state.abandon_for_channel_change(UpdateChannel::Stable);
 
     assert!(token.is_cancelled(), "the download would have completed");
-    assert!(
-        staging_must_go,
+    assert_eq!(
+        moved,
+        ChannelMove::Moved {
+            staging_must_go: true
+        },
         "its partial staging would have been left behind"
     );
     assert!(matches!(state.phase, UpdaterPhase::Idle));
@@ -248,8 +261,11 @@ fn a_channel_change_stops_a_download_it_no_longer_wants() {
 fn a_channel_change_spares_an_apply_already_spawning() {
     let mut state = state_holding(UpdaterPhase::Applying("0.0.18-pre.dev.5".to_string()), None);
 
-    assert!(
-        !state.abandon_for_channel_change(UpdateChannel::Stable),
+    assert_eq!(
+        state.abandon_for_channel_change(UpdateChannel::Stable),
+        ChannelMove::Moved {
+            staging_must_go: false
+        },
         "the updater child would lose the files it is installing"
     );
     assert!(matches!(state.phase, UpdaterPhase::Applying(_)));
@@ -482,14 +498,9 @@ fn a_staged_update_is_adopted_unless_the_user_declined_that_version() {
     }
 }
 
-/// The scan reads the filesystem under no lock and runs on every login, not at boot alone. A
-/// download writes its manifest before it takes the lock to claim `Ready`; the scan can
-/// find a complete staging while the phase still reads `Downloading`, and the versions match
-/// there, every time, because a download wipes the staging directory it starts from. Writing
-/// `Ready` over that made the download's own `finish_download` refuse and delete the staging
-/// this scan had just announced; deleting it as a dismissal took the bytes out from under a
-/// download that then announced itself ready over nothing. An apply is worse: its updater
-/// child installs from that directory.
+/// The scan runs when the page first loads and on TIDAL's hourly tick. During a download, the
+/// staging it finds is one the promotion will set aside, and adopting it would announce a version
+/// over the one in flight. During an apply, the updater child installs from it.
 #[test]
 fn a_disk_scan_never_takes_a_phase_an_operation_holds() {
     for phase in [
@@ -516,6 +527,32 @@ fn a_disk_scan_never_takes_a_phase_an_operation_holds() {
     }
 }
 
+/// A plugin can send a cancel at any time: against a staged update or a claimed apply it touches
+/// nothing.
+#[test]
+fn a_cancel_stops_a_download_and_nothing_else() {
+    let v = || "1.0.0".to_string();
+    for phase in [
+        UpdaterPhase::Downloading(v()),
+        UpdaterPhase::Ready(v()),
+        UpdaterPhase::Applying(v()),
+        UpdaterPhase::Idle,
+    ] {
+        let downloading = matches!(phase, UpdaterPhase::Downloading(_));
+        let mut state = state_holding(phase.clone(), None);
+        let token = tokio_util::sync::CancellationToken::new();
+        state.cancel = Some(token.clone());
+
+        assert_eq!(state.cancel_download(), downloading, "{phase:?}");
+        assert_eq!(token.is_cancelled(), downloading, "{phase:?}");
+        let after = if downloading {
+            UpdaterPhase::Idle
+        } else {
+            phase.clone()
+        };
+        assert_eq!(state.phase, after, "{phase:?}");
+    }
+}
 /// Every phase, and the exact JSON the renderer's own union is written against.
 ///
 /// The match below has no wildcard on purpose. A variant added to `UpdaterPhase` will not

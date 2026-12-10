@@ -202,6 +202,16 @@ pub(super) enum StagedVerdict {
     Busy,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ChannelMove {
+    /// The state already spoke for that channel: nothing was taken back, and nothing is to be
+    /// announced, or every surface would drop an offer the backend still holds.
+    Unchanged,
+    /// Everything derived from the old channel was taken back. The staging goes too when
+    /// `staging_must_go` is set.
+    Moved { staging_must_go: bool },
+}
+
 /// Whether a check's answer still speaks for the channel this state is on.
 ///
 /// Named because settlement used to be silent and unconditional. A check reads its channel
@@ -302,10 +312,15 @@ impl UpdaterState {
     /// nothing while a check resolved under it is still in flight, and this is the operation
     /// that knows the premise moved. `settle_check` reads what is written here to refuse that
     /// late answer.
-    pub(super) fn abandon_for_channel_change(&mut self, now: UpdateChannel) -> bool {
+    ///
+    /// A switch to the channel already recorded moves nothing, a finished download included.
+    pub(super) fn abandon_for_channel_change(&mut self, now: UpdateChannel) -> ChannelMove {
+        if self.channel == Some(now) {
+            return ChannelMove::Unchanged;
+        }
         self.channel = Some(now);
         self.last_info = None;
-        match &self.phase {
+        let staging_must_go = match &self.phase {
             UpdaterPhase::Downloading(_) => {
                 self.stop_download();
                 self.reset_to_idle();
@@ -316,7 +331,8 @@ impl UpdaterState {
                 true
             }
             UpdaterPhase::Applying(_) | UpdaterPhase::Idle => false,
-        }
+        };
+        ChannelMove::Moved { staging_must_go }
     }
 
     /// Release a claim no updater child ever started, and say whether a staging directory has
@@ -383,7 +399,7 @@ impl UpdaterState {
     /// The announcement was unconditional, and an operation already ended came back to offer
     /// itself anyway.
     pub(super) fn finish_download(&mut self, version: &str) -> bool {
-        if !matches!(&self.phase, UpdaterPhase::Downloading(v) if v == version) {
+        if !self.still_downloading(version) {
             return false;
         }
         self.phase = UpdaterPhase::Ready(version.to_string());
@@ -391,16 +407,32 @@ impl UpdaterState {
         true
     }
 
+    /// Compares the version only. A superseded download of that same version is kept out by the
+    /// abort each cancel, dismissal and channel change applies to its task, not by this check.
+    pub(super) fn still_downloading(&self, version: &str) -> bool {
+        matches!(&self.phase, UpdaterPhase::Downloading(v) if v == version)
+    }
+
+    /// Returns whether a download was in flight. The download's folder is deleted by its last
+    /// owner; nothing on the scan's path is touched.
+    pub(super) fn cancel_download(&mut self) -> bool {
+        if !matches!(self.phase, UpdaterPhase::Downloading(_)) {
+            return false;
+        }
+        self.stop_download();
+        self.reset_to_idle();
+        true
+    }
+
     /// What this state may do with a staged update a disk scan found, and doing it.
     ///
-    /// The scan runs on every login, not only at boot, and reads the filesystem under no lock.
-    /// Acting on what it finds while an operation holds the phase is what this refuses:
+    /// The scan runs at launch, on every login and on TIDAL's hourly tick, always under this
+    /// state's lock (the one a retirement and a promotion also take). This refuses to act on what
+    /// the scan finds while an operation holds the phase:
     ///
-    /// - a download writes its manifest before it takes the lock to claim `Ready`, so a scan
-    ///   can find a complete staging while the phase still reads `Downloading`. Adopting there
-    ///   makes that download's `finish_download` refuse and delete the staging this scan
-    ///   announced; deleting there takes the bytes from under a download that then announces
-    ///   itself ready over nothing;
+    /// - a download promotes its own folder to the scan's path under this lock, as it claims
+    ///   `Ready`. What a scan finds while the phase reads `Downloading` is a leftover that
+    ///   promotion sets aside; adopting it would announce a version over the one in flight;
     /// - an apply's updater child installs *from* that directory, and the phase belongs to the
     ///   claim that spawned it: `release_apply` puts that claim back only while the phase still
     ///   names it, and a scan that replaced it meanwhile leaves a claim nobody releases;
@@ -417,6 +449,9 @@ impl UpdaterState {
         if skipped == Some(version) {
             return StagedVerdict::Declined;
         }
+        // Recorded with the phase: a switch to this same channel must find it recorded and move
+        // nothing.
+        self.channel = Some(channel);
         self.phase = UpdaterPhase::Ready(version.to_string());
         StagedVerdict::Adopted
     }

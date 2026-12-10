@@ -4,10 +4,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::UPDATER_EXE;
 use super::check::check_for_update;
-use super::download::{cleanup_staging, download_update};
+use super::download::download_update;
+use super::staging::retire_staging;
 use super::types::{
-    CheckOutcome, CheckSettlement, ClaimVerdict, DownloadRefusal, Manifest, StatusResponse,
-    UPDATER_STATE, UpdaterPhase,
+    ChannelMove, CheckOutcome, CheckSettlement, ClaimVerdict, DownloadRefusal, Manifest,
+    StatusResponse, UPDATER_STATE, UpdaterPhase,
 };
 use super::util::exe_dir;
 
@@ -104,9 +105,22 @@ fn reply_stale_check(callback: &crate::app_state::IpcCallback) {
 /// record to refuse that answer when it lands.
 pub(crate) fn channel_changed(now: super::UpdateChannel) {
     crate::state::rt_handle().spawn(async move {
-        let staging_must_go = UPDATER_STATE.lock().await.abandon_for_channel_change(now);
+        // Retired under the lock that frees the phase. Deleting it in place after the lock would
+        // leave the staging adoptable for as long as the deletion runs.
+        let retirement = {
+            let mut state = UPDATER_STATE.lock().await;
+            match state.abandon_for_channel_change(now) {
+                ChannelMove::Unchanged => return,
+                ChannelMove::Moved { staging_must_go } => {
+                    staging_must_go.then(retire_staging).flatten()
+                }
+            }
+        };
         // A staging directory is a few hundred megabytes. Deleting it stays off this task.
-        if staging_must_go && let Err(e) = tokio::task::spawn_blocking(cleanup_staging).await {
+        if let Some(retirement) = retirement
+            && let Err(e) =
+                tokio::task::spawn_blocking(move || retirement.finish("a channel change")).await
+        {
             crate::verr!("[UPDATER] Staging cleanup after a channel change failed: {e}");
         }
         // Announced, not left to whoever switched: this channel is open to any trusted frame,
@@ -199,9 +213,11 @@ pub(crate) fn handle_updater_download(
             return;
         };
 
-        if let UpdaterPhase::Ready(_) = &state.phase {
-            cleanup_staging();
-        }
+        // The staging `Ready` stood for leaves the scan's path with the phase. Otherwise a
+        // cancelled new download would leave `Idle` beside a whole staging the next scan adopts.
+        let replaced = matches!(state.phase, UpdaterPhase::Ready(_))
+            .then(retire_staging)
+            .flatten();
 
         let token = CancellationToken::new();
         state.phase = UpdaterPhase::Downloading(version.clone());
@@ -212,21 +228,22 @@ pub(crate) fn handle_updater_download(
         drop(state);
 
         crate::ipc::plugin::ipc_callback_ok(&callback, "\"started\"");
+        // A trash folder's name is unique. Only a refused rename deletes by the staging's name,
+        // and the new download meets that deletion when promoted before the deletion ends.
+        if let Some(replaced) = replaced
+            && let Err(e) =
+                tokio::task::spawn_blocking(move || replaced.finish("a replaced staging")).await
+        {
+            crate::verr!("[UPDATER] Staging cleanup after a replaced staging failed: {e}");
+        }
     });
 }
 
 pub(crate) fn handle_updater_cancel() {
     crate::state::rt_handle().spawn(async {
         let mut state = UPDATER_STATE.lock().await;
-        if let UpdaterPhase::Downloading(_) = &state.phase {
-            if let Some(token) = state.cancel.take() {
-                token.cancel();
-            }
-            if let Some(handle) = state.task.take() {
-                handle.abort();
-            }
-            state.phase = UpdaterPhase::Idle;
-            cleanup_staging();
+        if state.cancel_download() {
+            // Emitted under the lock, which keeps the emissions in order.
             crate::app_state::emit_ipc_event("updater.cancelled");
             crate::vprintln!("[UPDATER] Download cancelled by user");
         }
@@ -426,13 +443,17 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
             // the offer it took, or the guard above refuses every later attempt for the rest
             // of the session. Unless the channel moved while it was held: the offer would then
             // be one the switch declined, and the staging spared is owed that switch's deletion.
-            let staging_must_go = UPDATER_STATE
-                .lock()
-                .await
-                .release_apply(&claimed_version, claimed_under);
+            let retirement = {
+                let mut state = UPDATER_STATE.lock().await;
+                let staging_must_go = state.release_apply(&claimed_version, claimed_under);
+                staging_must_go.then(retire_staging).flatten()
+            };
             // A staging directory is a few hundred megabytes. Deleting it stays off this
             // task, as it does on the channel change that deferred it.
-            if staging_must_go && let Err(e) = tokio::task::spawn_blocking(cleanup_staging).await {
+            if let Some(retirement) = retirement
+                && let Err(e) =
+                    tokio::task::spawn_blocking(move || retirement.finish("a released claim")).await
+            {
                 crate::verr!("[UPDATER] Staging cleanup after a released claim failed: {e}");
             }
             // And say so, in the same breath. `updater.applying` put the settings button
@@ -467,10 +488,16 @@ pub(crate) fn handle_updater_dismiss(msg: &crate::app_state::IpcMessage) {
     // `updater.status`. A dismissal that stopped at the setting returned the declined version
     // to the screen on the next mount.
     crate::state::rt_handle().spawn(async move {
-        let staging_must_go = UPDATER_STATE.lock().await.dismiss_offer(&version);
+        let retirement = {
+            let mut state = UPDATER_STATE.lock().await;
+            state.dismiss_offer(&version).then(retire_staging).flatten()
+        };
         // A staged download is a directory of a few hundred megabytes, and the apply path
         // already pays for deleting one inline.
-        if staging_must_go && let Err(e) = tokio::task::spawn_blocking(cleanup_staging).await {
+        if let Some(retirement) = retirement
+            && let Err(e) =
+                tokio::task::spawn_blocking(move || retirement.finish("a dismissal")).await
+        {
             crate::verr!("[UPDATER] Staging cleanup after a dismissal failed: {e}");
         }
         crate::app_state::emit_ipc_event_with_args("updater.dismissed", &[&version]);

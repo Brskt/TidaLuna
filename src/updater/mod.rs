@@ -4,6 +4,7 @@ mod handlers;
 mod highwater;
 mod recovery;
 mod repo;
+mod staging;
 mod types;
 mod util;
 mod verify;
@@ -14,6 +15,7 @@ pub(crate) use handlers::{
     handle_updater_dismiss, handle_updater_download, handle_updater_status,
 };
 pub(crate) use recovery::{Recovered, recover_interrupted_update};
+pub(crate) use staging::sweep_staging_trash;
 
 /// Record the running build's version as the anti-rollback high-water mark.
 /// Call once at startup after a successful boot.

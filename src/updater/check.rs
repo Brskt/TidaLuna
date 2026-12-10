@@ -1,6 +1,6 @@
 use super::UpdateChannel;
+use super::staging::retire_staging;
 use super::util::{Paused, detect_staged_update, dev_order_key, fetch_gh_releases, is_newer};
-use super::download::cleanup_staging;
 use super::types::{CheckOutcome, CheckSettlement, StagedVerdict, UPDATER_STATE, UpdateInfo};
 
 /// Check for updates from GitHub Releases on the given channel.
@@ -204,42 +204,47 @@ pub(crate) fn trigger_update_check() {
     let channel = UpdateChannel::from_setting(&channel);
 
     crate::state::rt_handle().spawn(async move {
-        // Check if a previous session left a valid pre-downloaded staging
-        if let Some(staged_version) = detect_staged_update() {
-            // The scan reads the filesystem under no lock, and this runs on every login
-            // rather than at boot alone. What it found may belong to an operation this
-            // state is already running. `take_staged` is what decides, and it decides both
-            // halves: the phase this branch used to write over, and the directory the other
-            // half used to delete without asking.
-            let verdict = UPDATER_STATE
-                .lock()
-                .await
-                .take_staged(&staged_version, skip_version.as_deref());
-            match verdict {
-                StagedVerdict::Adopted => {
-                    crate::vprintln!(
-                        "[UPDATER] Found pre-downloaded staging for v{staged_version}"
-                    );
-                    crate::app_state::emit_ipc_event_with_args("updater.ready", &[&staged_version]);
-                    return;
-                }
-                StagedVerdict::Declined => {
-                    crate::vprintln!(
-                        "[UPDATER] Staged v{staged_version} is dismissed, cleaning up"
-                    );
-                    cleanup_staging();
-                }
-                // Whatever holds the phase answers for this install already, and it will
-                // announce its own end. The release list has nothing to add meanwhile.
-                StagedVerdict::Busy => {
-                    crate::vprintln!(
-                        "[UPDATER] Staged v{staged_version} left to the operation already running"
-                    );
-                    return;
-                }
             }
         }
 
+        // Check if a previous session left a valid pre-downloaded staging. The scan runs under the
+        // lock that every retirement takes, which keeps it from adopting a staging on its way out;
+        // the lock is released before the network call.
+        let retirement = {
+            let mut state = UPDATER_STATE.lock().await;
+            match detect_staged_update() {
+                None => None,
+                // What the scan found may belong to an operation this state already runs:
+                // `take_staged` decides.
+                Some(staged) => {
+                    match state.take_staged(&staged, skip_version.as_deref(), channel) {
+                        StagedVerdict::Adopted => {
+                            crate::vprintln!(
+                                "[UPDATER] Found pre-downloaded staging for v{staged}"
+                            );
+                            crate::app_state::emit_ipc_event_with_args("updater.ready", &[&staged]);
+                            return;
+                        }
+                        StagedVerdict::Declined => {
+                            crate::vprintln!(
+                                "[UPDATER] Staged v{staged} is dismissed, cleaning up"
+                            );
+                            retire_staging().map(|r| (r, "a dismissed staging"))
+                        }
+                        // Whatever holds the phase answers for this install already, and it will
+                        // announce its own end. The release list has nothing to add meanwhile.
+                        StagedVerdict::Busy => {
+                            crate::vprintln!(
+                                "[UPDATER] Staged v{staged} left to the operation already running"
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        if let Some((retirement, after)) = retirement
+            && let Err(e) = tokio::task::spawn_blocking(move || retirement.finish(after)).await
         let outcome = check_for_update(channel).await;
 
         // A dismissal is the user's answer rather than the check's: it neither publishes
@@ -248,6 +253,7 @@ pub(crate) fn trigger_update_check() {
             && let Some(ref skip) = skip_version
             && *skip == info.version
         {
+            crate::verr!("[UPDATER] Staging cleanup after {after} failed: {e}");
             crate::vprintln!("[UPDATER] Skipping dismissed version v{}", info.version);
             return;
         }
