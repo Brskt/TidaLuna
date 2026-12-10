@@ -271,6 +271,8 @@ pub(super) struct PlayerThread<F> {
     // Whose music the events are about, read by the `Player`'s callback as each one is emitted:
     // set by the load that committed it, a stop's owners, a re-assert of the page's track.
     event_owner: Arc<crate::player::OriginCell>,
+    // The page's latest device asks, which `GetAudioDevices` and `SetAudioDevice` read.
+    device_requests: Arc<crate::player::protocol::DeviceRequests>,
     // WASAPI exclusive
     #[cfg(target_os = "windows")]
     exclusive_handle: Option<ExclusiveHandle>,
@@ -488,6 +490,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             event_owner: Arc::new(crate::player::OriginCell::new(
                 crate::player::LoadOrigin::Local,
             )),
+            device_requests: Arc::default(),
             #[cfg(target_os = "windows")]
             exclusive_handle: None,
             #[cfg(target_os = "windows")]
@@ -562,6 +565,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// The owner cell the `Player`'s callback reads as each event is emitted.
     pub(super) fn share_event_owner(&mut self, cell: Arc<crate::player::OriginCell>) {
         self.event_owner = cell;
+    }
+
+    pub(super) fn share_device_requests(
+        &mut self,
+        requests: Arc<crate::player::protocol::DeviceRequests>,
+    ) {
+        self.device_requests = requests;
     }
 
     /// The music this thread holds now belongs to whoever minted `load_gen`, if it is still the
@@ -744,7 +754,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             PlayerCommand::Orphan => self.handle_orphan(),
             PlayerCommand::Seek(time) => self.handle_seek(time),
             PlayerCommand::SetVolume(vol) => self.handle_set_volume(vol),
-            PlayerCommand::GetAudioDevices => self.handle_get_audio_devices(),
+            PlayerCommand::GetAudioDevices => {
+                if self.device_requests.list.take().is_some() {
+                    self.handle_get_audio_devices();
+                }
+            }
             PlayerCommand::DevicesChanged => {
                 self.handle_get_audio_devices();
                 self.reopen_lost_default_output();
@@ -754,8 +768,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.reopen_lost_default_output();
                 self.rebind_stale_session();
             }
-            PlayerCommand::SetAudioDevice { id, mode } => {
-                self.handle_set_audio_device(id, mode);
+            PlayerCommand::SetAudioDevice => {
+                if let Some((id, mode)) = self.device_requests.choice.take() {
+                    self.handle_set_audio_device(id, mode);
+                }
             }
             PlayerCommand::LoadFailed {
                 error,

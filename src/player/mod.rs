@@ -49,11 +49,11 @@ pub(crate) use load_state::{
     Continuation, LoadOrigin, OriginCell, StopOwners, StopScope, begin_load, begin_load_over,
     continue_load, current_gen, current_load, next_event_seq,
 };
-use protocol::PlayerCommand;
 pub(crate) use protocol::{
     AudioDevice, DeviceErrorKind, MediaErrorCode, MediaFormatSnapshot, NATIVE_PLAYER_VERSION,
     OutputMode, PlaybackState, PlayerEvent,
 };
+use protocol::{DeviceRequests, PlayerCommand};
 pub(crate) use track_identity::{
     canonical_track_id, refresh_retained_credential, refreshed_fetch_url,
 };
@@ -90,6 +90,8 @@ pub struct Player {
     normalization: normalization::Normalization,
     /// Holds a sender to the thread. It drops with the player, and the thread still sees it go.
     device_watch: std::sync::Mutex<Option<device_watch::DeviceWatch>>,
+    /// The page's latest device asks, shared with the thread.
+    device_requests: std::sync::Arc<DeviceRequests>,
     /// The byte budget each load opens. A field, not the constant read in place, for a test
     /// to run a load against a small one.
     load_budget_bytes: u64,
@@ -172,6 +174,8 @@ impl Player {
         let event_owner = std::sync::Arc::new(OriginCell::new(LoadOrigin::Local));
         let thread_owner = event_owner.clone();
         let tag = move |event| callback(event, event_owner.get());
+        let device_requests = std::sync::Arc::new(DeviceRequests::default());
+        let thread_requests = device_requests.clone();
         std::thread::spawn(move || {
             let mut pt = thread::PlayerThread::new(
                 cmd_rx,
@@ -183,6 +187,7 @@ impl Player {
                 thread_normalization,
             );
             pt.share_event_owner(thread_owner);
+            pt.share_device_requests(thread_requests);
             pt.run();
         });
 
@@ -200,6 +205,7 @@ impl Player {
             governor,
             normalization,
             device_watch: std::sync::Mutex::new(None),
+            device_requests,
             load_budget_bytes: crate::audio::download::LOAD_BYTE_BUDGET,
         }
     }
@@ -313,15 +319,21 @@ impl Player {
         self.send_cmd(PlayerCommand::SetCrossfadeSecs(secs))
     }
 
+    /// Queues a list only when none is still owed: the one queued goes out after this ask and
+    /// answers it too.
     pub fn get_audio_devices(&self) -> anyhow::Result<()> {
+        if !self.device_requests.list.put(()) {
+            return Ok(());
+        }
         self.send_cmd(PlayerCommand::GetAudioDevices)
     }
 
+    /// Queues a switch only when none is still owed: the one queued applies the newest choice.
     pub fn set_audio_device(&self, device_id: String, mode: OutputMode) -> anyhow::Result<()> {
-        self.send_cmd(PlayerCommand::SetAudioDevice {
-            id: device_id,
-            mode,
-        })
+        if !self.device_requests.choice.put((device_id, mode)) {
+            return Ok(());
+        }
+        self.send_cmd(PlayerCommand::SetAudioDevice)
     }
 }
 

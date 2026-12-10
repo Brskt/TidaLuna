@@ -1,5 +1,6 @@
 use crate::player::{LoadRequest, StopOwners, Volume};
 use crate::state::TrackInfo;
+use crate::util::latest_slot::LatestSlot;
 
 #[derive(Debug, serde::Serialize, Clone)]
 pub struct AudioDevice {
@@ -231,6 +232,14 @@ pub enum PlayerEvent {
     },
 }
 
+/// The page's latest requests about outputs, read by the player thread when the matching command
+/// is handled. A flood of requests leaves one command queued, and the thread acts on the newest.
+#[derive(Default)]
+pub(super) struct DeviceRequests {
+    pub(super) list: LatestSlot<()>,
+    pub(super) choice: LatestSlot<(String, OutputMode)>,
+}
+
 pub(super) enum PlayerCommand {
     Load {
         request: LoadRequest,
@@ -274,6 +283,7 @@ pub(super) enum PlayerCommand {
     Orphan,
     Seek(f64),
     SetVolume(Volume),
+    /// The page asked for the device list: `DeviceRequests::list` says whether it still wants one.
     GetAudioDevices,
     /// The OS added, removed or activated an output: the page gets the fresh list unasked.
     DevicesChanged,
@@ -282,10 +292,8 @@ pub(super) enum PlayerCommand {
     /// `DevicesChanged`.
     #[cfg(target_os = "windows")]
     DefaultOutputChanged,
-    SetAudioDevice {
-        id: String,
-        mode: OutputMode,
-    },
+    /// The page chose an output: `DeviceRequests::choice` holds the newest choice.
+    SetAudioDevice,
     /// A load failed before reaching the pipeline: report the error, then settle
     /// the SDK's `load()` with `Duration(0.0, seq)` - its `mediaduration` await
     /// has no timeout: a mediaerror alone hangs it forever. Dropped when

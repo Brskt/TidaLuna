@@ -5,6 +5,7 @@ pub(crate) mod closable;
 pub(crate) mod device_name;
 pub(crate) mod fmt;
 pub(crate) mod json;
+pub(crate) mod latest_slot;
 pub(crate) mod metadata;
 pub(crate) mod mp4_samples;
 pub(crate) mod one_at_a_time;
