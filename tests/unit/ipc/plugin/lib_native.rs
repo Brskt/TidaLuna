@@ -1,7 +1,8 @@
 //! Tests for `src/ipc/plugin/lib_native.rs`, attached to it by `#[path]`.
 
 use super::{
-    Refusal, asked_for_a_directory, record_save_answer, vet_folder_answer, vet_save_answer,
+    MAX_BOX_TEXT_BYTES, MessageBox, Refusal, asked_for_a_directory, open_external_with,
+    record_save_answer, vet_folder_answer, vet_save_answer,
 };
 
 /// The write grant follows the request for a directory, not the dialog in general: a plugin opening
@@ -76,4 +77,28 @@ fn a_protected_folder_answer_is_still_refused() {
     let music = parent.path().join("Music");
     std::fs::create_dir(&music).unwrap();
     assert_eq!(vet_folder_answer(Some(&guard), &music), Ok(()));
+}
+
+/// Capped as a whole, buttons included: neither one huge field nor many small buttons gets a
+/// window built from it.
+#[test]
+fn a_message_box_is_refused_past_its_text_cap() {
+    let cap = usize::try_from(MAX_BOX_TEXT_BYTES).unwrap();
+    let dialog = |message: usize, buttons: Vec<String>| MessageBox {
+        title: "t".into(),
+        message: "m".repeat(message),
+        detail: String::new(),
+        buttons,
+        default_id: 0,
+        cancel_id: 0,
+    };
+
+    assert!(dialog(cap - 3, vec!["OK".into()]).within_text_cap().is_ok());
+    assert!(
+        dialog(cap - 2, vec!["OK".into()])
+            .within_text_cap()
+            .is_err()
+    );
+    let many = vec!["b".repeat(1024); cap / 1024 + 1];
+    assert!(dialog(0, many).within_text_cap().is_err());
 }

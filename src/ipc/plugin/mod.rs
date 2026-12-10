@@ -167,10 +167,10 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             lib_native::handle_open_external(&msg, callback);
         }
         "__Luna.showMessageBox" => {
-            lib_native::handle_show_message_box(&msg, callback);
+            lib_native::handle_show_message_box(&msg, query_id, callback);
         }
         "__Luna.showErrorBox" => {
-            lib_native::handle_show_error_box(&msg, callback);
+            lib_native::handle_show_error_box(&msg, query_id, callback);
         }
         "__Luna.showOpenDialog" => {
             lib_native::handle_show_open_dialog(&msg, callback);

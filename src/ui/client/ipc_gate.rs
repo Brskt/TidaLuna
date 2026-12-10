@@ -180,8 +180,8 @@ impl BrowserSideHandler for IpcQueryHandler {
     /// its methods may run.
     ///
     /// Honoured for the channels in `pending_ipc_callbacks`: a cancel stops a read outright, and a
-    /// write only while it waits for a permit. Other async handlers rely on the wrapper's `detach()`
-    /// plus a `Weak` (a late answer is a no-op), and their work runs on, a download permit among it.
+    /// write, download or plugin message box only while it waits for a permit. Other async handlers
+    /// rely on the wrapper's `detach()` plus a `Weak` (a late answer is a no-op), and run on.
     fn on_query_canceled(&self, _browser: Option<Browser>, _frame: Option<Frame>, query_id: i64) {
         crate::ipc::plugin::drop_ipc_callback(query_id);
     }

@@ -3,19 +3,104 @@
 //! gated to trusted frames by `src/ui/client/ipc_gate.rs`.
 
 use super::path_probe::DIALOG_PATHS;
-use super::{ipc_callback_err, ipc_callback_ok};
+use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
+use crate::state::{NotAdmitted, Pool};
 use crate::app_state::{IpcCallback, IpcMessage, is_safe_open_url, open_in_os};
 use crate::ui::destination_dialog::{Native, Refusal, Request, choose_destination, classify};
 use crate::ui::file_dialog::{show_file_dialog, vet_folder};
 use crate::ui::message_dialog::show_message_dialog;
+use crate::util::byte_cap::{OverCap, bump_capped};
 use crate::util::path_reach::DiskPath;
 use cef::FileDialogMode;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
+/// Cap on plugin message boxes open at once. It is above one: a box a plugin leaves open must not
+/// hold back another plugin's error.
+const BOXES_OPEN_AT_ONCE: usize = 4;
+/// Plugin message boxes waiting for a free place at most: more than the plugins every known store
+/// lists together.
+const BOXES_WAITING: usize = 128;
+/// Cap on the text of one message box, fields and buttons summed; a readable error with its stack
+/// trace takes a few KiB.
+const MAX_BOX_TEXT_BYTES: u64 = 64 << 10;
+
+static PLUGIN_BOXES: LazyLock<Pool> =
+    LazyLock::new(|| Pool::with_queue_cap(BOXES_OPEN_AT_ONCE, BOXES_WAITING));
+
+struct MessageBox {
+    title: String,
+    message: String,
+    detail: String,
+    buttons: Vec<String>,
+    default_id: i32,
+    cancel_id: i32,
+}
+
+impl MessageBox {
+    /// Its text, fields and buttons summed, refused past `MAX_BOX_TEXT_BYTES`.
+    fn within_text_cap(&self) -> Result<(), OverCap> {
+        [&self.title, &self.message, &self.detail]
+            .into_iter()
+            .chain(&self.buttons)
+            .try_fold(0, |sum, text| {
+                bump_capped(sum, text.len(), MAX_BOX_TEXT_BYTES)
+            })
+            .map(|_| ())
+    }
 /// `clipboardWriteText(text) -> Promise<void>`
 pub(super) fn handle_clipboard_write_text(msg: &IpcMessage, callback: IpcCallback) {
     crate::platform::clipboard::write_text(msg.arg(0).to_string());
     ipc_callback_ok(&callback, "null");
+}
+
+/// Shows `dialog` once a place is free, then hands the button pressed (`None`: closed unanswered)
+/// to `answer`, if the page still waits. A box still waiting when the page leaves never opens.
+fn show_plugin_box(
+    channel: &'static str,
+    dialog: MessageBox,
+    query_id: i64,
+    callback: IpcCallback,
+    answer: impl FnOnce(&IpcCallback, Option<i32>) + Send + 'static,
+) {
+    // Refused before parking: the answer goes straight back and leaves nothing behind.
+    if let Err(over) = dialog.within_text_cap() {
+        ipc_callback_err(
+            &callback,
+            400,
+            &format!("{channel} refused: its text {over}"),
+        );
+        return;
+    }
+    let Some(cancel) = park_query(query_id, callback) else {
+        return;
+    };
+    crate::state::rt_handle().spawn(async move {
+        // Held until the box closes: the boxes on screen are what the cap counts.
+        let _open = match PLUGIN_BOXES.admit_unless(&cancel).await {
+            Ok(permit) => permit,
+            Err(NotAdmitted::Cancelled) => return,
+            Err(NotAdmitted::Full(full)) => {
+                if let Some(callback) = take_ipc_callback(query_id) {
+                    ipc_callback_err(&callback, 503, &format!("{channel} refused: {full}"));
+                }
+                return;
+            }
+        };
+        let pressed = show_message_dialog(
+            &dialog.title,
+            &dialog.message,
+            &dialog.detail,
+            &dialog.buttons,
+            dialog.default_id,
+            dialog.cancel_id,
+        )
+        .await
+        .ok();
+        if let Some(callback) = take_ipc_callback(query_id) {
+            answer(&callback, pressed);
+        }
+    });
 }
 
 /// `openExternal(url) -> Promise<void>` - https-only, rejects otherwise.
@@ -40,7 +125,7 @@ fn button_index(v: &Value) -> Option<i32> {
 }
 
 /// `showMessageBox(options) -> Promise<{ response, checkboxChecked }>`
-pub(super) fn handle_show_message_box(msg: &IpcMessage, callback: IpcCallback) {
+pub(super) fn handle_show_message_box(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
     let opts = msg.args.first().cloned().unwrap_or(Value::Null);
     let title = opts
         .get("title")
@@ -88,24 +173,39 @@ pub(super) fn handle_show_message_box(msg: &IpcMessage, callback: IpcCallback) {
         }
     };
 
-    let rx = show_message_dialog(&title, &message, &detail, &buttons, default_id, cancel_id);
-    crate::state::rt_handle().spawn(async move {
-        let response = rx.await.unwrap_or(cancel_id);
-        let result = json!({ "response": response, "checkboxChecked": false });
-        ipc_callback_ok(&callback, &result.to_string());
-    });
+    let dialog = MessageBox {
+        title,
+        message,
+        detail,
+        buttons,
+        default_id,
+        cancel_id,
+    };
+    show_plugin_box(
+        "showMessageBox",
+        dialog,
+        query_id,
+        callback,
+        move |callback, pressed| {
+            let response = pressed.unwrap_or(cancel_id);
+            let result = json!({ "response": response, "checkboxChecked": false });
+            ipc_callback_ok(callback, &result.to_string());
+        },
+    );
 }
 
 /// `showErrorBox(title, content) -> Promise<void>`
-pub(super) fn handle_show_error_box(msg: &IpcMessage, callback: IpcCallback) {
-    let title = msg.arg(0).to_string();
-    let content = msg.arg(1).to_string();
-    let buttons = vec!["OK".to_string()];
-
-    let rx = show_message_dialog(&title, &content, "", &buttons, 0, 0);
-    crate::state::rt_handle().spawn(async move {
-        let _ = rx.await;
-        ipc_callback_ok(&callback, "null");
+pub(super) fn handle_show_error_box(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
+    let dialog = MessageBox {
+        title: msg.arg(0).to_string(),
+        message: msg.arg(1).to_string(),
+        detail: String::new(),
+        buttons: vec!["OK".to_string()],
+        default_id: 0,
+        cancel_id: 0,
+    };
+    show_plugin_box("showErrorBox", dialog, query_id, callback, |callback, _| {
+        ipc_callback_ok(callback, "null")
     });
 }
 
