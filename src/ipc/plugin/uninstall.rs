@@ -1,5 +1,4 @@
-use super::jsrt::PassGuard;
-use super::{ipc_callback_err, ipc_callback_ok};
+use super::jsrt::{Entry, PassGuard, answer_page_call, in_section};
 use crate::app_state::{IpcCallback, with_state};
 
 /// What an uninstall must clear, typed rather than a bare name: an unknown url produced an empty name,
@@ -27,11 +26,10 @@ pub(super) fn cleanup_scope_for_uninstall(name: String) -> Option<CleanupScope> 
 pub(super) fn handle_plugin_uninstall(channel: String, target: String, callback: IpcCallback) {
     crate::state::rt_handle().spawn(async move {
         let all = channel == "plugin.uninstall_all";
-        let done = super::jsrt::in_section(move |pass| uninstall_in_section(pass, all, &target));
-        match done.await.and_then(|done| done) {
-            Ok(()) => ipc_callback_ok(&callback, "true"),
-            Err(e) => ipc_callback_err(&callback, 500, &e),
-        }
+        let done = in_section(Entry::Page, move |pass| {
+            uninstall_in_section(pass, all, &target)
+        });
+        answer_page_call(&callback, done.await);
     });
 }
 

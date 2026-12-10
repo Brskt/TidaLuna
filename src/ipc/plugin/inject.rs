@@ -290,29 +290,43 @@ pub(super) async fn watch_ack(url: String, load_id: u64, ticket: Ticket) {
     ));
     // The verdict on this load is taken; the notice waits for the pass lock, where a page change,
     // a newer load or the user's own disable since would make it wrong.
-    let tail = super::jsrt::in_section(move |_| {
-        let still_owed = with_state(|state| {
-            timeout_owed(
-                state.ticket() == ticket,
-                crate::platform::quit::Exit::now(),
-                state.plugin_manager.last_marked(&url),
-                load_id,
-            )
-        })
-        .unwrap_or(false);
-        if !still_owed {
-            return;
-        }
-        let url_read = url.clone();
-        let enabled = crate::state::db()
-            .call_plugins(move |pc| crate::plugins::store::is_enabled(pc, &url_read).ok());
-        if TimeoutNotice::for_flag(enabled) == TimeoutNotice::Stopped {
-            crate::app_state::emit_ipc_event_with_args("jsrt.plugin_stopped", &[&url, TIMED_OUT]);
+    let tail = super::jsrt::in_section(super::jsrt::Entry::Owed, move |pass| {
+        if stop_owed(pass, &url, load_id, ticket) {
+            tell_stopped(pass, &url, TIMED_OUT);
         }
     })
     .await;
     if let Err(e) = tail {
         crate::verr!("[PLUGIN] Timed-out plugin's card not updated: {e}");
+    }
+}
+
+/// Whether a load that stopped on its own still owes its notice, read under the pass lock: a page
+/// change or a newer load since would make it wrong.
+pub(super) fn stop_owed(
+    _pass: &super::jsrt::PassGuard,
+    url: &str,
+    load_id: u64,
+    ticket: Ticket,
+) -> bool {
+    with_state(|state| {
+        timeout_owed(
+            state.ticket() == ticket,
+            crate::platform::quit::Exit::now(),
+            state.plugin_manager.last_marked(url),
+            load_id,
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// Tell the page a load stopped, unless the user turned the plugin off since.
+pub(super) fn tell_stopped(_pass: &super::jsrt::PassGuard, url: &str, reason: &str) {
+    let url_read = url.to_string();
+    let enabled = crate::state::db()
+        .call_plugins(move |pc| crate::plugins::store::is_enabled(pc, &url_read).ok());
+    if TimeoutNotice::for_flag(enabled) == TimeoutNotice::Stopped {
+        crate::app_state::emit_ipc_event_with_args("jsrt.plugin_stopped", &[url, reason]);
     }
 }
 

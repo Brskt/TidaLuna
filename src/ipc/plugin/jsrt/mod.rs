@@ -1,6 +1,8 @@
 use super::admission::{Admission, Closed};
-use crate::app_state::{IpcMessage, Ticket, emit_ipc_event_with_args, with_state};
+use super::{ipc_callback_err, ipc_callback_ok};
+use crate::app_state::{IpcCallback, IpcMessage, Ticket, emit_ipc_event_with_args, with_state};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod gate;
 mod session;
@@ -16,55 +18,53 @@ pub(crate) use session::settle_ended_session;
 /// Runs off the CEF UI thread, one pass at a time, under the ticket it was dispatched with. It
 /// re-reads that ticket before touching each plugin: a logout or a reload runs on the UI thread
 /// and cannot stop this pass. The pass has to notice and stop itself.
-pub(super) fn do_load_plugins_inline(ticket: Ticket) {
-    exclusive(|pass| {
-        // Before any row is read, plugins or not.
-        let admission = match super::admission::admit(pass, ticket) {
-            Ok(admission) => admission,
-            Err(Closed::Stale) => {
-                crate::vprintln!("[PLUGIN] Load pass dropped: the page or session changed");
-                return;
-            }
-            Err(closed) => {
-                crate::verr!("[PLUGIN] Load pass did not run: {}", closed.reason());
-                stop_all(ticket, &format!("Not loaded: {}", closed.reason()));
-                return;
-            }
-        };
-        let db = crate::state::db();
-
-        // 1. Dedup same-name plugins (legacy/corruption cleanup)
-        let deduped = db.call_plugins(crate::plugins::store::dedup_same_name);
-        for (url, name) in &deduped {
-            crate::vprintln!("[PLUGIN] Startup dedup: removed '{name}' ({url})");
+pub(super) fn do_load_plugins_inline(pass: &PassGuard, ticket: Ticket) {
+    // Before any row is read, plugins or not.
+    let admission = match super::admission::admit(pass, ticket) {
+        Ok(admission) => admission,
+        Err(Closed::Stale) => {
+            crate::vprintln!("[PLUGIN] Load pass dropped: the page or session changed");
+            return;
         }
+        Err(closed) => {
+            crate::verr!("[PLUGIN] Load pass did not run: {}", closed.reason());
+            stop_all(ticket, &format!("Not loaded: {}", closed.reason()));
+            return;
+        }
+    };
+    let db = crate::state::db();
 
-        // 2. Collect all enabled plugins with code + manifest, less those whose store move waits
-        // for the user's answer
-        let enabled = match db.call_plugins(crate::plugins::store::collect_enabled_code) {
-            Ok(enabled) => enabled,
-            Err(e) => {
-                crate::verr!("[PLUGIN] Load pass could not read the enabled plugins: {e}");
-                stop_all(ticket, "Not loaded: the plugin list could not be read");
-                return;
+    // 1. Dedup same-name plugins (legacy/corruption cleanup)
+    let deduped = db.call_plugins(crate::plugins::store::dedup_same_name);
+    for (url, name) in &deduped {
+        crate::vprintln!("[PLUGIN] Startup dedup: removed '{name}' ({url})");
+    }
+
+    // 2. Collect all enabled plugins with code + manifest, less those whose store move waits
+    // for the user's answer
+    let enabled = match db.call_plugins(crate::plugins::store::collect_enabled_code) {
+        Ok(enabled) => enabled,
+        Err(e) => {
+            crate::verr!("[PLUGIN] Load pass could not read the enabled plugins: {e}");
+            stop_all(ticket, "Not loaded: the plugin list could not be read");
+            return;
+        }
+    };
+    let (held, rows) = super::store_move::hold_back(enabled);
+    let outcome = run_pass(&admission, rows, HashSet::new(), &held, &HashSet::new());
+    // Still under the pass lock: a store move's answer sees either a pass that has not read
+    // its rows yet or one that is done and recorded.
+    with_state(|state| {
+        if state.ticket() == ticket {
+            match outcome {
+                PassOutcome::Completed(_) => state.page.mark_loaded(ticket),
+                PassOutcome::HelperFailed(_) => state.page.mark_incomplete(ticket),
+                PassOutcome::Abandoned => {}
             }
-        };
-        let (held, rows) = super::store_move::hold_back(enabled);
-        let outcome = run_pass(&admission, rows, HashSet::new(), &held, &HashSet::new());
-        // Still under the pass lock: a store move's answer sees either a pass that has not read
-        // its rows yet or one that is done and recorded.
-        with_state(|state| {
-            if state.ticket() == ticket {
-                match outcome {
-                    PassOutcome::Completed(_) => state.page.mark_loaded(ticket),
-                    PassOutcome::HelperFailed(_) => state.page.mark_incomplete(ticket),
-                    PassOutcome::Abandoned => {}
-                }
-            }
-        });
-        // Under the pass lock, which every install, uninstall and store move waits on.
-        crate::plugins::transpiled::sweep_once();
+        }
     });
+    // Under the pass lock, which every install, uninstall and store move waits on.
+    crate::plugins::transpiled::sweep_once();
 }
 
 /// A pass that could not run leaves every enabled plugin off this page, flag kept: each card is
@@ -165,28 +165,132 @@ impl PassOutcome {
     }
 }
 
-/// Held by every writer of a plugin's row or live load except the UI thread's sweeps (logout, page
-/// end): passes, store moves, enable, disable, install, uninstall, restarts, ack timeouts. Two of
-/// them interleaved act on what the other changed.
-static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Proof the pass lock is held; only [`exclusive`] makes one.
-pub(super) struct PassGuard(());
-
-/// Runs `f` under the pass lock. From a blocking thread only: never the UI thread, the DB actor,
-/// nor a tokio worker. Not reentrant.
-pub(super) fn exclusive<R>(f: impl FnOnce(&PassGuard) -> R) -> R {
-    let _pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
-    f(&PassGuard(()))
+/// Who asks for the pass lock. Named at every call, never defaulted: a page's call can be turned
+/// away, work the app owes itself cannot.
+pub(super) enum Entry {
+    /// A page's enable, disable, unload or uninstall: refused once [`MAX_QUEUED_PAGE_CALLS`] wait.
+    Page,
+    /// Work the app owes itself (a load pass, an install the user agreed to, a store move, a
+    /// restart, an ack timeout, a process that died): it always waits its turn.
+    Owed,
 }
 
-/// [`exclusive`] on the blocking pool, for async callers.
+/// Why a section's closure did not run to its end.
+#[derive(Debug)]
+pub(super) enum NotRun {
+    /// Too many page calls wait already.
+    Busy,
+    /// The closure was lost: it panicked on the blocking pool, or the runtime shut down around it.
+    /// A closed pass lock lands here too, though nothing closes it.
+    Lost(String),
+}
+
+impl NotRun {
+    pub(super) fn status(&self) -> i32 {
+        match self {
+            NotRun::Busy => 503,
+            NotRun::Lost(_) => 500,
+        }
+    }
+}
+
+impl std::fmt::Display for NotRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRun::Busy => f.write_str("Plugin lifecycle is busy"),
+            NotRun::Lost(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Page calls that may wait for the pass lock at once. The page sends its lifecycle calls one at a
+/// time; a burst past this is a plugin's, refused rather than queued without end.
+const MAX_QUEUED_PAGE_CALLS: usize = 64;
+
+fn admits_page(waiting: usize) -> bool {
+    waiting < MAX_QUEUED_PAGE_CALLS
+}
+
+/// The pass lock, held by every writer of a plugin's row or live load but the UI thread's sweeps:
+/// two of them interleaved act on what the other changed. Given in arrival order, and awaited
+/// without a thread: callers parked on the shared blocking pool starved the rest of the app.
+struct Section {
+    turn: tokio::sync::Semaphore,
+    /// Callers waiting for the turn, the holder not counted.
+    waiting: AtomicUsize,
+}
+
+/// A place in the section's queue, given back however the wait ends.
+struct Queued<'a>(&'a AtomicUsize);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Section {
+    const fn new() -> Self {
+        Self {
+            turn: tokio::sync::Semaphore::const_new(1),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    /// A place in the queue, or [`NotRun::Busy`] for a page's call when the queue is full. Every
+    /// waiter counts: work owed to the app fills the queue for pages, never the other way.
+    fn queue(&self, entry: Entry) -> Result<Queued<'_>, NotRun> {
+        match entry {
+            Entry::Owed => {
+                self.waiting.fetch_add(1, Ordering::Relaxed);
+            }
+            Entry::Page => {
+                self.waiting
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        admits_page(n).then_some(n + 1)
+                    })
+                    .map_err(|_| NotRun::Busy)?;
+            }
+        }
+        Ok(Queued(&self.waiting))
+    }
+
+    async fn enter(&self, entry: Entry) -> Result<tokio::sync::SemaphorePermit<'_>, NotRun> {
+        let _queued = self.queue(entry)?;
+        self.turn
+            .acquire()
+            .await
+            .map_err(|e| NotRun::Lost(e.to_string()))
+    }
+}
+
+static PASS: Section = Section::new();
+
+/// Answers a page's lifecycle call with what its section said, or why the section did not run.
+pub(super) fn answer_page_call(callback: &IpcCallback, done: Result<Result<(), String>, NotRun>) {
+    match done {
+        Ok(Ok(())) => ipc_callback_ok(callback, "true"),
+        Ok(Err(e)) => ipc_callback_err(callback, 500, &e),
+        Err(not_run) => ipc_callback_err(callback, not_run.status(), &not_run.to_string()),
+    }
+}
+
+/// Proof the pass lock is held; only [`in_section`] makes one.
+pub(super) struct PassGuard(());
+
+/// Runs `f` on the blocking pool under the pass lock, once it is this caller's turn. Not reentrant:
+/// a section that blocks on another section's result waits on itself.
 pub(super) async fn in_section<R: Send + 'static>(
+    entry: Entry,
     f: impl FnOnce(&PassGuard) -> R + Send + 'static,
-) -> Result<R, String> {
-    tokio::task::spawn_blocking(move || exclusive(f))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
+) -> Result<R, NotRun> {
+    let turn = PASS.enter(entry).await?;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        f(&PassGuard(()))
+    })
+    .await
+    .map_err(|e| NotRun::Lost(format!("spawn_blocking failed: {e}")))
 }
 
 /// Loads `rows` in dependency order, `loaded_names` counting as loaded already, and answers how it

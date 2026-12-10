@@ -3,7 +3,7 @@
 //! runs. Until the answer they stay out of the load passes, with the plugins depending on them.
 
 use super::admission::Closed;
-use super::jsrt::{PassGuard, PassOutcome, announce_stopped};
+use super::jsrt::{Entry, PassGuard, PassOutcome, announce_stopped};
 use super::{ipc_callback_err, ipc_callback_ok};
 use crate::app_state::{IpcCallback, IpcMessage, PassStood, emit_ipc_event_with_args, with_state};
 use crate::plugins::store::{EnabledPlugin, EnabledRows, StoreMove};
@@ -41,12 +41,12 @@ pub(super) fn handle_plugin_migrate_base_url(msg: &IpcMessage, callback: IpcCall
         }
         let read = {
             let (from, to) = (from.clone(), to.clone());
-            super::jsrt::in_section(move |_| hold(from, to)).await
+            super::jsrt::in_section(Entry::Owed, move |_| hold(from, to)).await
         };
         let moves = match read {
             Ok(Ok(moves)) => moves,
             Ok(Err(e)) => return ipc_callback_err(&callback, 500, &format!("DB error: {e}")),
-            Err(e) => return ipc_callback_err(&callback, 500, &e),
+            Err(e) => return ipc_callback_err(&callback, 500, &e.to_string()),
         };
         ipc_callback_ok(&callback, &moves.len().to_string());
         if !moves.is_empty() {
@@ -84,7 +84,8 @@ async fn ask(from: String, to: String, moves: Vec<StoreMove>) {
         .await
         .ok()
         .flatten();
-    let settled = super::jsrt::in_section(move |pass| settle(pass, &to, moves, answer)).await;
+    let settled =
+        super::jsrt::in_section(Entry::Owed, move |pass| settle(pass, &to, moves, answer)).await;
     if let Err(e) = settled {
         crate::verr!("[PLUGIN] Store move from {from:?} left unanswered: {e}");
     }

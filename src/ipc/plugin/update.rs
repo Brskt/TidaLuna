@@ -314,14 +314,14 @@ async fn fetch(url: &str, stored: &StoredPlugin) -> Result<PluginData, String> {
 /// off as any failed load does; a load that times out is only stopped.
 async fn restart_live(url: &str) -> Restarted {
     let url = url.to_string();
-    super::jsrt::in_section(move |pass| {
+    super::jsrt::in_section(super::jsrt::Entry::Owed, move |pass| {
         let restarted = restart_in_section(pass, &url);
         // Inside the section: an enable taking the lock next must not be overtaken by this.
         announce(&url, &restarted);
         restarted
     })
     .await
-    .unwrap_or_else(Restarted::Stopped)
+    .unwrap_or_else(|e| Restarted::Stopped(e.to_string()))
 }
 
 /// Under the pass lock, where every writer of the flag and of the load waits: what is read here

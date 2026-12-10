@@ -1,5 +1,5 @@
-use super::jsrt::PassGuard;
-use super::{ipc_callback_err, ipc_callback_ok};
+use super::ipc_callback_err;
+use super::jsrt::{Entry, NotRun, PassGuard, answer_page_call, in_section};
 use crate::app_state::{IpcCallback, IpcMessage, Ticket, with_state};
 
 /// Enable: deps -> DB enable -> transpile -> eval_js -> persist `ever_dispatched`.
@@ -14,15 +14,15 @@ pub(super) fn handle_plugin_enable(msg: &IpcMessage, callback: IpcCallback) {
         return;
     };
     crate::state::rt_handle().spawn(async move {
-        match do_plugin_enable(url, ticket).await {
-            Ok(()) => ipc_callback_ok(&callback, "true"),
-            Err(e) => ipc_callback_err(&callback, 500, &e),
-        }
+        answer_page_call(&callback, do_plugin_enable(url, ticket).await);
     });
 }
 
-async fn do_plugin_enable(url: String, ticket: Ticket) -> Result<(), String> {
-    super::jsrt::in_section(move |pass| enable_in_section(pass, &url, ticket)).await?
+async fn do_plugin_enable(url: String, ticket: Ticket) -> Result<Result<(), String>, NotRun> {
+    in_section(Entry::Page, move |pass| {
+        enable_in_section(pass, &url, ticket)
+    })
+    .await
 }
 
 /// The whole enable under the pass lock; no other writer of the row or the load lands between
@@ -135,15 +135,12 @@ fn revert_enable(url: &str) {
 pub(super) fn handle_plugin_disable(msg: &IpcMessage, callback: IpcCallback) {
     let url = msg.arg(0).to_string();
     crate::state::rt_handle().spawn(async move {
-        match do_plugin_disable(url).await {
-            Ok(()) => ipc_callback_ok(&callback, "true"),
-            Err(e) => ipc_callback_err(&callback, 500, &e),
-        }
+        answer_page_call(&callback, do_plugin_disable(url).await);
     });
 }
 
-async fn do_plugin_disable(url: String) -> Result<(), String> {
-    super::jsrt::in_section(move |pass| {
+async fn do_plugin_disable(url: String) -> Result<Result<(), String>, NotRun> {
+    in_section(Entry::Page, move |pass| {
         // 1. Guard: check enabled dependants + DB disable
         {
             let url = url.clone();
@@ -171,7 +168,7 @@ async fn do_plugin_disable(url: String) -> Result<(), String> {
         super::inject::unload_current(pass, &url);
         Ok(())
     })
-    .await?
+    .await
 }
 
 /// Unload without touching `enabled`: a restart stops the plugin this way. A start refused
@@ -179,15 +176,12 @@ async fn do_plugin_disable(url: String) -> Result<(), String> {
 pub(super) fn handle_plugin_unload(msg: &IpcMessage, callback: IpcCallback) {
     let url = msg.arg(0).to_string();
     crate::state::rt_handle().spawn(async move {
-        match do_plugin_unload(url).await {
-            Ok(()) => ipc_callback_ok(&callback, "true"),
-            Err(e) => ipc_callback_err(&callback, 500, &e),
-        }
+        answer_page_call(&callback, do_plugin_unload(url).await);
     });
 }
 
-async fn do_plugin_unload(url: String) -> Result<(), String> {
-    super::jsrt::in_section(move |pass| {
+async fn do_plugin_unload(url: String) -> Result<Result<(), String>, NotRun> {
+    in_section(Entry::Page, move |pass| {
         let (name, dependants) = {
             let url = url.clone();
             crate::state::db().call_plugins(move |pc| {
@@ -217,7 +211,7 @@ async fn do_plugin_unload(url: String) -> Result<(), String> {
         super::inject::unload_current(pass, &url);
         Ok(())
     })
-    .await?
+    .await
 }
 
 /// The dependants still loaded or loading: unloading their dependency under them would leave their

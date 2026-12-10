@@ -1,7 +1,7 @@
 use crate::app_state::{IpcCallback, Ticket, with_state};
 use crate::ipc::plugin::ipc_callback_ok;
 
-use super::do_load_plugins_inline;
+use super::{Entry, do_load_plugins_inline, in_section};
 
 /// Whether plugin code may run now: a known session, in a page that has not signed out.
 pub(in crate::ipc::plugin) fn session_for_plugins() -> bool {
@@ -51,9 +51,10 @@ pub(super) fn request_plugin_load() {
 /// Run one pass off the UI thread, then settle it. Only ever called with the in-flight slot held.
 fn dispatch_plugin_load(ticket: Ticket) {
     crate::state::rt_handle().spawn(async move {
-        // The pass is a long stretch of blocking database work; it belongs on the blocking
-        // pool rather than a worker that other futures share.
-        if let Err(e) = tokio::task::spawn_blocking(move || do_load_plugins_inline(ticket)).await {
+        let pass = in_section(Entry::Owed, move |pass| {
+            do_load_plugins_inline(pass, ticket)
+        });
+        if let Err(e) = pass.await {
             crate::verr!("[PLUGIN] Load pass did not run: {e}");
         }
         settle_plugin_load(ticket);

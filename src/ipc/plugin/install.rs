@@ -70,7 +70,7 @@ async fn do_plugin_install(url: String) -> Result<crate::plugins::PluginInfo, In
     // Under the pass lock, as every writer of a row: the row (one actor trip; no trust write
     // queued on the actor lands between the row and the reset), then what still ran of the old
     // install. A refused or failed row write changes nothing.
-    let installed = super::jsrt::in_section(move |pass| {
+    let installed = super::jsrt::in_section(super::jsrt::Entry::Owed, move |pass| {
         let db = crate::state::db();
         let replaced = {
             let url = url.clone();
@@ -110,7 +110,8 @@ async fn do_plugin_install(url: String) -> Result<crate::plugins::PluginInfo, In
             load_error: None,
         })
     })
-    .await?;
+    .await
+    .map_err(|e| e.to_string())?;
 
     Ok(installed?)
 }
