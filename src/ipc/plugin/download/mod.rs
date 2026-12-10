@@ -83,25 +83,30 @@ struct Request {
 
 pub(super) fn handle_download(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
     let payload = msg.arg(0).to_string();
+    // Parked before the task exists, on the thread a cancel is handled on: a page that reloads
+    // before this request is admitted cancels it, and nothing downloads.
+    let Some(cancel) = park_query(query_id, callback) else {
+        return;
+    };
     crate::state::rt_handle().spawn(async move {
         let req: Request = match serde_json::from_str(&payload) {
             Ok(req) => req,
             Err(e) => {
-                ipc_callback_err(&callback, 400, &format!("bad download request: {e}"));
+                refuse(query_id, 400, &format!("bad download request: {e}"));
                 return;
             }
         };
         if !is_supported_manifest(&req.manifest_mime_type) {
-            ipc_callback_err(
-                &callback,
+            refuse(
+                query_id,
                 400,
                 &format!("unsupported manifest type {}", req.manifest_mime_type),
             );
             return;
         }
         if !url_count_within_bounds(req.urls.len()) {
-            ipc_callback_err(
-                &callback,
+            refuse(
+                query_id,
                 400,
                 &format!(
                     "manifest must carry 1 to {MAX_URLS} urls, got {}",
@@ -110,27 +115,24 @@ pub(super) fn handle_download(msg: &IpcMessage, query_id: i64, callback: IpcCall
             );
             return;
         }
-        // Queued after validation: a bad request answers at once, with nothing parked for it.
+        // Queued after validation: a bad request answers at once, before it takes a place.
         let queued = match QUEUED_BYTES.hold(payload.len()) {
             Ok(queued) => queued,
             Err(over) => {
-                let why = format!("plugin.download refused: waiting requests {over}");
-                ipc_callback_err(&callback, 503, &why);
+                refuse(
+                    query_id,
+                    503,
+                    &format!("plugin.download refused: waiting requests {over}"),
+                );
                 return;
             }
         };
         drop(payload);
-        // Parked: a page that reloads while this request waits cancels it, and nothing downloads.
-        let Some(cancel) = park_query(query_id, callback) else {
-            return;
-        };
         let _permit = match DOWNLOADS.admit_unless(&cancel).await {
             Ok(permit) => permit,
             Err(NotAdmitted::Cancelled) => return,
             Err(NotAdmitted::Full(full)) => {
-                if let Some(callback) = take_ipc_callback(query_id) {
-                    ipc_callback_err(&callback, 503, &format!("plugin.download refused: {full}"));
-                }
+                refuse(query_id, 503, &format!("plugin.download refused: {full}"));
                 return;
             }
         };
@@ -145,6 +147,13 @@ pub(super) fn handle_download(msg: &IpcMessage, query_id: i64, callback: IpcCall
             Err(e) => ipc_callback_err(&callback, status_for(&e), &format!("{e:#}")),
         }
     });
+}
+
+/// Answers the query if it still waits; one the page cancelled has nobody left to hear it.
+fn refuse(query_id: i64, code: i32, why: &str) {
+    if let Some(callback) = take_ipc_callback(query_id) {
+        ipc_callback_err(&callback, code, why);
+    }
 }
 
 /// 403 for a permanent refusal, 500 for anything else. Walks the whole error chain: reqwest wraps the
