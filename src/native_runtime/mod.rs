@@ -11,7 +11,10 @@
 //!   4. App exit -> tokio runtime dropped -> stdin/stdout tasks cancelled ->
 //!      pipes closed -> native-host.cjs readline emits 'close' -> process.exit(0)
 
+mod ending;
+mod live;
 mod net_fetch;
+mod pulse;
 pub(crate) mod trust;
 
 use std::collections::HashMap;

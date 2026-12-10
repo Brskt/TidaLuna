@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+pub(crate) mod bounded_lines;
 pub(crate) mod byte_cap;
 pub(crate) mod closable;
 pub(crate) mod device_name;
