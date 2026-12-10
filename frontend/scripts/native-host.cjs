@@ -28,6 +28,22 @@ const realFs = require("fs");
 const pathMod = require("path");
 const { fileURLToPath } = require("url");
 
+// On macOS `--no-orphans` cannot end a host whose loop is frozen. A Worker made before Worker is
+// blocked below kills this process once its parent changes. The app's pid comes from argv, never
+// from `process.ppid` at birth (the app may be gone already). With no pid, no Worker is made.
+if (process.platform === "darwin" && /^\d+$/.test(process.argv[1] || "")) {
+    try {
+        new (require("worker_threads").Worker)(
+            `const parent = require("worker_threads").workerData;
+             setInterval(() => { if (process.ppid !== parent) process.kill(process.pid, "SIGKILL"); }, 500);`,
+            { eval: true, workerData: Number(process.argv[1]) },
+        ).unref();
+    } catch {
+        // No watchdog means a frozen host could outlive the app: fail closed.
+        process.exit(1);
+    }
+}
+
 const SAFE_MODULES = new Set([
     // Data/utility (no system or network access)
     "assert", "assert/strict", "buffer", "console", "constants", "crypto",
