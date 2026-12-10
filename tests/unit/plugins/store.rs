@@ -3,7 +3,8 @@
 use super::*;
 use crate::plugins::name::PluginName;
 use crate::settings::fixture::{
-    after_a_power_cut, assert_in_order, statements_of, syncs_fully, syncs_routinely,
+    after_a_power_cut, assert_in_order, damage_overflow_chain, statements_of, syncs_fully,
+    syncs_routinely,
 };
 use std::path::Path;
 
@@ -433,25 +434,6 @@ fn disabling_a_plugin_is_written_under_a_full_sync() {
     );
     let left = collect_enabled_code(&mut conn).unwrap();
     assert!(left.plugins.is_empty() && left.unreadable.is_empty());
-}
-
-/// Breaks the overflow chain of a value made of `fill` alone, as damage on disk would: a page in
-/// its middle now points past the end of the file.
-fn damage_overflow_chain(path: &Path, fill: u8) {
-    let mut bytes = std::fs::read(path).unwrap();
-    let raw = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
-    let page = if raw == 1 { 65536 } else { raw };
-    let chain: Vec<usize> = (0..bytes.len() / page)
-        .filter(|p| {
-            bytes[p * page + 4..(p + 1) * page]
-                .iter()
-                .all(|&b| b == fill)
-        })
-        .collect();
-    assert!(!chain.is_empty(), "no overflow page holds the value");
-    let target = chain[chain.len() / 2] * page;
-    bytes[target..target + 4].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
-    std::fs::write(path, bytes).unwrap();
 }
 
 /// A plugin whose manifest or code is damaged comes back unreadable, and the plugins after it

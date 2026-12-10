@@ -1,5 +1,5 @@
-//! What the settings tests share, and what the trust and plugin store tests reuse of it, attached
-//! to `src/settings/mod.rs` by `#[path]`.
+//! What the settings tests share, and what the trust, plugin store and db tests reuse of it,
+//! notably the helpers that damage a SQLite file. Attached to `src/settings/mod.rs` by `#[path]`.
 
 use super::catalog::{CONNECT_RECEIVER_ALWAYS_ON, PLUGINS_UPDATE_AT_BOOT, VIDEO_CODEC_ENABLED};
 use super::{
@@ -124,6 +124,25 @@ pub(super) fn overwrite(path: &Path, offset: u64, bytes: &[u8]) {
 
 pub(super) fn ruin_page(path: &Path, page: u64) {
     overwrite(path, (page - 1) * PAGE, &[0xAB; PAGE as usize]);
+}
+
+/// Breaks the overflow chain of a value made of `fill` alone, as damage on disk would: a page in
+/// its middle now points past the end of the file.
+pub(crate) fn damage_overflow_chain(path: &Path, fill: u8) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let raw = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    let page = if raw == 1 { 65536 } else { raw };
+    let chain: Vec<usize> = (0..bytes.len() / page)
+        .filter(|p| {
+            bytes[p * page + 4..(p + 1) * page]
+                .iter()
+                .all(|&b| b == fill)
+        })
+        .collect();
+    assert!(!chain.is_empty(), "no overflow page holds the value");
+    let target = chain[chain.len() / 2] * page;
+    bytes[target..target + 4].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
+    std::fs::write(path, bytes).unwrap();
 }
 
 pub(super) fn insert_refused_trust(conn: &Connection) {
