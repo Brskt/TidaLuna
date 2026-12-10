@@ -1,4 +1,4 @@
-use crate::app_state::{open_in_os, with_state};
+use crate::app_state::{Opener, open_in_os, with_state};
 use crate::ui::nav::{self, NavigationPolicy, PageKind};
 use crate::ui::request_dispatch::{Dispatch, Inbound, Surface, refuse};
 use cef::wrapper::message_router::{BrowserSideRouter, MessageRouterBrowserSideHandlerCallbacks};
@@ -124,12 +124,12 @@ wrap_request_handler! {
             _frame: Option<&mut Frame>,
             target_url: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: ::std::os::raw::c_int,
+            user_gesture: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             // DevTools link clicks route here, not through on_before_browse; send
             // them to the OS browser instead of navigating the inspected window.
             let url = target_url.as_ref().map(|u| u.to_string()).unwrap_or_default();
-            open_external_in_os(&url);
+            open_external_in_os(&url, user_gesture != 0);
             1
         }
         fn auth_credentials(
@@ -352,7 +352,7 @@ wrap_request_handler! {
                 if action == crate::ui::crash_dialog::CrashAction::OpenFolder
                     && let Some(dir) = log_path.as_ref().and_then(|p| p.parent())
                 {
-                    open_in_os(dir);
+                    open_in_os(dir, Opener::User);
                 }
                 // Reload the main browser on the UI thread (for Reload and
                 // OpenFolder; Quit returned above).

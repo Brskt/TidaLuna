@@ -1,4 +1,5 @@
-use crate::app_state::{AppState, IpcMessage, open_in_os, toggle_devtools, with_state};
+use crate::app_state::{AppState, IpcMessage, Opener, open_in_os, toggle_devtools, with_state};
+use crate::ui::activation::ACTIVATION;
 use crate::ui::app_window::AppWindow;
 use crate::ui::flush::{FlushBatch, run_flush_batch, take_flush_batch};
 use crate::ui::menu::{HamburgerMenuDelegate, MenuCommand};
@@ -112,8 +113,8 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         "window.open_url" => {
             let url = msg.arg(0);
             if !url.is_empty() {
-                if crate::app_state::is_safe_open_url(url) {
-                    open_in_os(url);
+                if let Some(parsed) = crate::app_state::safe_open_url(url) {
+                    open_for_page("window.open_url", || parsed.as_str().to_owned());
                 } else {
                     crate::vprintln!("[IPC]    Blocked window.open_url: not https");
                 }
@@ -123,7 +124,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
             let url = msg.arg(0);
             if !url.is_empty() {
                 let kind = crate::ui::nav::PageKind::classify(url);
-                let allowed = crate::app_state::is_safe_open_url(url)
+                let allowed = crate::app_state::safe_open_url(url).is_some()
                     && matches!(kind, crate::ui::nav::PageKind::AuthHost);
                 if allowed {
                     crate::vprintln!(
@@ -313,15 +314,29 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
             crate::video::codec::note_demand();
         }
         "settings.open_logs_dir" => {
-            let dir = crate::state::cache_data_dir().join("logs");
-            let _ = std::fs::create_dir_all(&dir);
-            open_in_os(dir);
+            open_for_page("settings.open_logs_dir", || {
+                let dir = crate::state::cache_data_dir().join("logs");
+                let _ = std::fs::create_dir_all(&dir);
+                dir
+            });
         }
         "settings.open_log_file" => {
-            open_in_os(crate::state::cache_data_dir().join("console.log"));
+            open_for_page("settings.open_log_file", || {
+                crate::state::cache_data_dir().join("console.log")
+            });
         }
         _ => {}
     }
+}
+
+/// Opens what `target` returns for a page's call, spending the ticket of the user's last input.
+/// Without a recent input nothing opens; the refusal log is gated against a looping plugin.
+fn open_for_page<T: AsRef<std::ffi::OsStr>>(channel: &str, target: impl FnOnce() -> T) {
+    let Some(ticket) = ACTIVATION.take(std::time::Instant::now()) else {
+        crate::vprintln!("[IPC]    Refused {channel}: no user input");
+        return;
+    };
+    open_in_os(target(), Opener::Page(ticket));
 }
 
 pub(crate) fn notify_window_state(

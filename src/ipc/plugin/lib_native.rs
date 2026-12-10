@@ -4,9 +4,10 @@
 
 use super::path_probe::DIALOG_PATHS;
 use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
+use crate::app_state::{IpcCallback, IpcMessage, Opener, Settle, open_in_os_then, safe_open_url};
 use crate::platform::clipboard::WriteFault;
 use crate::state::{NotAdmitted, Pool};
-use crate::app_state::{IpcCallback, IpcMessage, is_safe_open_url, open_in_os};
+use crate::ui::activation::{ACTIVATION, Activation};
 use crate::ui::destination_dialog::{Native, Refusal, Request, choose_destination, classify};
 use crate::ui::file_dialog::{show_file_dialog, vet_folder};
 use crate::ui::message_dialog::show_message_dialog;
@@ -15,6 +16,7 @@ use crate::util::path_reach::DiskPath;
 use cef::FileDialogMode;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
+use std::time::Instant;
 
 /// Cap on plugin message boxes open at once. It is above one: a box a plugin leaves open must not
 /// hold back another plugin's error.
@@ -148,19 +150,53 @@ fn show_plugin_box(
     });
 }
 
-/// `openExternal(url) -> Promise<void>` - https-only, rejects otherwise.
-pub(super) fn handle_open_external(msg: &IpcMessage, callback: IpcCallback) {
-    let url = msg.arg(0);
-    if is_safe_open_url(url) {
-        open_in_os(url);
-        ipc_callback_ok(&callback, "null");
-    } else {
+/// `openExternal(url) -> Promise<void>`: https-only, rejects otherwise. Resolved once the browser
+/// is launched and rejected if it could not be; it does not wait for the browser to close.
+pub(super) fn handle_open_external(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
+    open_external_with(msg, query_id, callback, &ACTIVATION, Instant::now());
+}
+
+/// `handle_open_external` on `activation` at `now`. The URL is judged before an input is spent,
+/// and a refusal answers before anything is parked.
+fn open_external_with(
+    msg: &IpcMessage,
+    query_id: i64,
+    callback: IpcCallback,
+    activation: &Activation,
+    now: Instant,
+) {
+    let Some(url) = safe_open_url(msg.arg(0)) else {
         ipc_callback_err(
             &callback,
             400,
             "openExternal blocked: only https URLs are allowed",
         );
+        return;
+    };
+    // A refusal, not a failure: not logged. A looping plugin must not drive the log.
+    let Some(ticket) = activation.take(now) else {
+        ipc_callback_err(&callback, 503, "openExternal refused: no user input");
+        return;
+    };
+    // Parked: a cancel drops the entry, but the launch cannot be undone and finds no one to answer.
+    if park_query(query_id, callback).is_none() {
+        return;
     }
+    open_in_os_then(
+        url.as_str(),
+        Opener::Page(ticket),
+        Settle::new(move |outcome| {
+            let Some(callback) = take_ipc_callback(query_id) else {
+                return;
+            };
+            match outcome {
+                Ok(()) => ipc_callback_ok(&callback, "null"),
+                Err(why) => {
+                    ipc_callback_err(&callback, 500, &format!("openExternal failed: {why}"));
+                }
+            }
+        }),
+    );
 }
 
 /// A button index exactly as given: a fraction is no button and rounding would invent one, while

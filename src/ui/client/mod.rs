@@ -1,5 +1,6 @@
-use crate::app_state::{IpcMessage, open_in_os};
+use crate::app_state::{IpcMessage, Opener, open_in_os, web_url};
 use crate::ipc::player::handle_ipc_message;
+use crate::ui::activation::ACTIVATION;
 use cef::wrapper::message_router::{BrowserSideRouter, MessageRouterBrowserSideHandlerCallbacks};
 use cef::*;
 use std::sync::Arc;
@@ -254,14 +255,20 @@ wrap_client! {
     }
 }
 
-/// Open an external http(s) URL in the OS browser; other schemes are dropped.
-fn open_external_in_os(url: &str) {
-    if url.starts_with("http://") || url.starts_with("https://") {
+/// Open an external http(s) URL in the OS browser, in its parsed form. Other schemes are dropped,
+/// and a launch without a fresh user input is dropped too.
+fn open_external_in_os(url: &str, user_gesture: bool) {
+    if let Some(parsed) = web_url(url) {
+        let Some(ticket) = ACTIVATION.take_for_popup(user_gesture, std::time::Instant::now())
+        else {
+            crate::vprintln!("[NAV]    Refused external link: no user input");
+            return;
+        };
         crate::vprintln!(
             "[NAV]    External -> OS browser: {}",
-            crate::util::truncate_str(url, 120)
+            crate::util::truncate_str(parsed.as_str(), 120)
         );
-        open_in_os(url);
+        open_in_os(parsed.as_str(), Opener::Page(ticket));
     } else {
         crate::vprintln!(
             "[NAV]    Blocked external navigation: {}",

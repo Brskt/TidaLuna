@@ -14,6 +14,8 @@ mod proxy;
 mod scrub;
 mod source;
 mod store_move;
+#[cfg(test)]
+pub(crate) mod testing;
 mod trust_prompt;
 mod uninstall;
 mod update;
@@ -165,7 +167,7 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             lib_native::handle_clipboard_write_text(&msg, query_id, callback);
         }
         "__Luna.openExternal" => {
-            lib_native::handle_open_external(&msg, callback);
+            lib_native::handle_open_external(&msg, query_id, callback);
         }
         "__Luna.showMessageBox" => {
             lib_native::handle_show_message_box(&msg, query_id, callback);

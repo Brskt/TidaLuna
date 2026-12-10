@@ -5,6 +5,30 @@ use super::{
     record_save_answer, vet_folder_answer, vet_save_answer,
 };
 
+/// Without a recent user input the call is refused with a 503; it is not attempted as a launch.
+#[test]
+fn an_open_external_no_input_stands_behind_is_refused() {
+    use crate::app_state::IpcMessage;
+    use crate::ipc::plugin::testing::Heard;
+    use crate::ui::activation::Activation;
+    let (callback, heard) = Heard::callback();
+    let raw =
+        serde_json::json!({ "channel": "__Luna.openExternal", "args": ["https://example.com"] });
+    let msg = IpcMessage::parse(&raw.to_string()).unwrap();
+    open_external_with(
+        &msg,
+        1,
+        callback,
+        &Activation::new(),
+        std::time::Instant::now(),
+    );
+
+    assert_eq!(
+        Heard::answers(&heard),
+        [(503, "openExternal refused: no user input".to_owned())]
+    );
+}
+
 /// The write grant follows the request for a directory, not the dialog in general: a plugin opening
 /// a file dialog to read something must not gain write access to the folder it browsed.
 #[test]

@@ -19,7 +19,7 @@ wrap_life_span_handler! {
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: ::std::os::raw::c_int,
+            user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
@@ -36,7 +36,7 @@ wrap_life_span_handler! {
             // navigate the main frame, and a sign-in popup hands its opener a `login.tidal.com`
             // initiator. TIDAL's own sign-in runs in the main frame (`window.open(.., '_self')`).
             if target_url.is_some() && PageKind::classify(&url_str) == PageKind::External {
-                open_external_in_os(&url_str);
+                open_external_in_os(&url_str, user_gesture != 0);
             }
             1
         }

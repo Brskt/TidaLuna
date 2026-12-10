@@ -1,4 +1,4 @@
-use crate::app_state::{eval_js, open_in_os, toggle_devtools, with_state};
+use crate::app_state::{Opener, eval_js, open_in_os, toggle_devtools, with_state};
 use cef::*;
 
 pub(crate) fn about_dialog_js() -> String {
@@ -117,7 +117,7 @@ wrap_menu_model_delegate! {
                     crate::video::cover_cache::queue_clear();
                 }
                 MenuCommand::OpenData => {
-                    open_in_os(crate::state::cache_data_dir());
+                    open_in_os(crate::state::cache_data_dir(), Opener::User);
                 }
                 MenuCommand::PlayPause => {
                     eval_js(crate::platform::js_actions::PLAY_PAUSE);
