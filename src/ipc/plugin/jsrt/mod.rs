@@ -594,18 +594,8 @@ pub(crate) fn handle_jsrt_fire_and_forget(msg: &IpcMessage) {
         }
         "jsrt.plugin_ready" => {
             let url = msg.arg(0);
-            let load_id: u64 = msg
-                .args
-                .get(1)
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let nonce: u64 = msg
-                .args
-                .get(2)
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let load_id: u64 = msg.arg(1).parse().unwrap_or(0);
+            let nonce: u64 = msg.arg(2).parse().unwrap_or(0);
             if !url.is_empty() {
                 let accepted =
                     with_state(|state| state.plugin_manager.mark_ready(url, load_id, nonce))

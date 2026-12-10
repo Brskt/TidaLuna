@@ -525,12 +525,7 @@ pub(super) fn handle_native_call(msg: &IpcMessage, callback: IpcCallback) {
             return;
         }
     };
-    let export_name = msg
-        .args
-        .first()
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let export_name = msg.arg(0).to_string();
     let call_args: Vec<serde_json::Value> = msg.args.iter().skip(1).cloned().collect();
 
     let cmd = serde_json::json!({

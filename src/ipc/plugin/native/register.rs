@@ -52,13 +52,8 @@ pub(in crate::ipc::plugin) fn handle_register_native(
     plugin_id: &str,
     callback: IpcCallback,
 ) {
-    let name = msg
-        .args
-        .first()
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let code = msg.args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+    let name = msg.arg(0).to_string();
+    let code = msg.arg(1);
     if name.is_empty() || code.is_empty() {
         ipc_callback_err(&callback, 400, "registerNative: missing name or code");
         return;

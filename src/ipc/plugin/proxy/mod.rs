@@ -27,13 +27,7 @@ fn reject_non_tidal(
 }
 
 pub(super) fn handle_proxy_head_dispatch(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
-    let url = crate::ui::nav::RequestUrl::new(
-        msg.args
-            .first()
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-    );
+    let url = crate::ui::nav::RequestUrl::new(msg.arg(0).to_string());
 
     if reject_non_tidal(&url, "proxy.head", &callback) {
         return;
