@@ -19,8 +19,20 @@ pub(crate) use receiver::{set_receiver_enabled, start_receiver_task};
 use crate::app_state::{IpcCallback, IpcMessage};
 use crate::connect::receiver::queue::ModeToggle;
 
+/// Whether a fire-and-forget channel has a handler.
+enum Dispatched {
+    Handled,
+    Unknown,
+}
+
 /// Fire-and-forget IPC (no callback).
 pub(crate) fn handle_connect_ipc(msg: &IpcMessage) {
+    if let Dispatched::Unknown = dispatch_fire_and_forget(msg) {
+        crate::vprintln!("[connect::ipc] Unknown fire-and-forget: {}", msg.channel);
+    }
+}
+
+fn dispatch_fire_and_forget(msg: &IpcMessage) -> Dispatched {
     let sub = msg.channel.strip_prefix("connect.").unwrap_or("");
     crate::vprintln!("[connect::ipc] {}", sub);
 
@@ -33,10 +45,9 @@ pub(crate) fn handle_connect_ipc(msg: &IpcMessage) {
         "receiver.set_always_on" => receiver::set_always_on(msg),
         "receiver.toggle_shuffle" => receiver::toggle_mode(ModeToggle::Shuffle),
         "receiver.cycle_repeat" => receiver::toggle_mode(ModeToggle::Repeat),
-        _ => {
-            crate::vprintln!("[connect::ipc] Unknown fire-and-forget: connect.{}", sub);
-        }
+        _ => return Dispatched::Unknown,
     }
+    Dispatched::Handled
 }
 
 /// Invoke IPC (with callback).
@@ -69,10 +80,15 @@ pub(crate) fn handle_connect_invoke(msg: IpcMessage, callback: IpcCallback) {
         "controller.select_queue_item" => queue::select_queue_item(&msg, callback),
         "controller.update_quality" => queue::update_quality(&msg, callback),
 
-        _ => {
-            // Fallback: try fire-and-forget path.
-            handle_connect_ipc(&msg);
-            crate::ipc::plugin::ipc_callback_ok(&callback, "ok");
-        }
+        // A plugin written for Electron may invoke a fire-and-forget channel; it gets "ok" once
+        // its work starts. An unknown channel is refused: "ok" would tell a typo the work was done.
+        _ => match dispatch_fire_and_forget(&msg) {
+            Dispatched::Handled => crate::ipc::plugin::ipc_callback_ok(&callback, "ok"),
+            Dispatched::Unknown => crate::ipc::plugin::ipc_callback_err(
+                &callback,
+                400,
+                &format!("Unknown connect channel: {}", msg.channel),
+            ),
+        },
     }
 }
