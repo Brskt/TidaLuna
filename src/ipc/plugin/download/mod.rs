@@ -10,11 +10,13 @@
 //! the user answered a save or folder dialog for it; otherwise this channel is a general file-write
 //! primitive.
 
-use super::{IpcCallback, ipc_callback_err, ipc_callback_ok};
+use super::{IpcCallback, ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
 use crate::app_state::IpcMessage;
 use crate::audio::flac_tags::NewBlocks;
 use crate::audio::mp4_tags;
+use crate::state::{NotAdmitted, Pool};
 use crate::util::Refused;
+use crate::util::byte_cap::ByteGauge;
 use serde::Deserialize;
 
 mod content;
@@ -46,10 +48,20 @@ fn url_count_within_bounds(count: usize) -> bool {
     count > 0 && count <= MAX_URLS
 }
 
+/// Requests waiting their turn at most: past every album, while the one known caller downloads
+/// one track at a time.
+const MAX_QUEUED_DOWNLOADS: usize = 1000;
+
+/// Cap on the bytes the waiting requests retain, counted on each request as sent; a count alone
+/// would let a few huge requests through.
+const MAX_QUEUED_DOWNLOAD_BYTES: u64 = 64 << 20;
+
 /// One download at a time, as upstream does: a parallel album would only share the same link and
 /// the same disk, and hold as many temporary files at once.
-static DOWNLOADS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
+static DOWNLOADS: std::sync::LazyLock<Pool> =
+    std::sync::LazyLock::new(|| Pool::with_queue_cap(1, MAX_QUEUED_DOWNLOADS));
+
+static QUEUED_BYTES: ByteGauge = ByteGauge::new(MAX_QUEUED_DOWNLOAD_BYTES);
 
 /// Chunks the network may run ahead of the disk. Backpressure, not a bound anything relies on.
 const CHUNKS_IN_FLIGHT: usize = 32;
@@ -69,7 +81,7 @@ struct Request {
     tags: Option<serde_json::Value>,
 }
 
-pub(super) fn handle_download(msg: &IpcMessage, callback: IpcCallback) {
+pub(super) fn handle_download(msg: &IpcMessage, query_id: i64, callback: IpcCallback) {
     let payload = msg.arg(0).to_string();
     crate::state::rt_handle().spawn(async move {
         let req: Request = match serde_json::from_str(&payload) {
@@ -98,15 +110,37 @@ pub(super) fn handle_download(msg: &IpcMessage, callback: IpcCallback) {
             );
             return;
         }
-        // Taken after validation: a bad request answers at once instead of queueing.
-        let _permit = match DOWNLOADS.acquire().await {
-            Ok(permit) => permit,
-            Err(e) => {
-                ipc_callback_err(&callback, 500, &format!("download queue closed: {e}"));
+        // Queued after validation: a bad request answers at once, with nothing parked for it.
+        let queued = match QUEUED_BYTES.hold(payload.len()) {
+            Ok(queued) => queued,
+            Err(over) => {
+                let why = format!("plugin.download refused: waiting requests {over}");
+                ipc_callback_err(&callback, 503, &why);
                 return;
             }
         };
-        match run(req, crate::platform::install_guard::get()).await {
+        drop(payload);
+        // Parked: a page that reloads while this request waits cancels it, and nothing downloads.
+        let Some(cancel) = park_query(query_id, callback) else {
+            return;
+        };
+        let _permit = match DOWNLOADS.admit_unless(&cancel).await {
+            Ok(permit) => permit,
+            Err(NotAdmitted::Cancelled) => return,
+            Err(NotAdmitted::Full(full)) => {
+                if let Some(callback) = take_ipc_callback(query_id) {
+                    ipc_callback_err(&callback, 503, &format!("plugin.download refused: {full}"));
+                }
+                return;
+            }
+        };
+        drop(queued);
+        // Once admitted, the download runs to its end; a write asked before a reload still lands.
+        let outcome = run(req, crate::platform::install_guard::get()).await;
+        let Some(callback) = take_ipc_callback(query_id) else {
+            return;
+        };
+        match outcome {
             Ok(()) => ipc_callback_ok(&callback, "true"),
             Err(e) => ipc_callback_err(&callback, status_for(&e), &format!("{e:#}")),
         }

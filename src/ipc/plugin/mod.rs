@@ -155,7 +155,7 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             }
         }
         "plugin.download" => {
-            download::handle_download(&msg, callback);
+            download::handle_download(&msg, query_id, callback);
         }
         "proxy.head" => {
             proxy::handle_proxy_head_dispatch(&msg, query_id, callback);

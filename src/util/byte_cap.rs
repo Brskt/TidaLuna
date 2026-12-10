@@ -65,6 +65,47 @@ impl ByteBudget {
     }
 }
 
+/// Caps the bytes held at once by holders that each give theirs back (what a queue retains); a
+/// count alone would let a few large requests through.
+pub(crate) struct ByteGauge {
+    held: AtomicU64,
+    limit: u64,
+}
+
+impl ByteGauge {
+    pub(crate) const fn new(limit: u64) -> Self {
+        Self {
+            held: AtomicU64::new(0),
+            limit,
+        }
+    }
+
+    /// Holds `bytes` until the guard drops, or refuses without holding any.
+    pub(crate) fn hold(&self, bytes: usize) -> Result<Held<'_>, OverCap> {
+        self.held
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                bump_capped(held, bytes, self.limit).ok()
+            })
+            .map(|_| Held {
+                gauge: self,
+                bytes: bytes as u64,
+            })
+            .map_err(|_| OverCap { max: self.limit })
+    }
+}
+
+/// Bytes a [`ByteGauge`] holds for one holder, given back on drop.
+pub(crate) struct Held<'a> {
+    gauge: &'a ByteGauge,
+    bytes: u64,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.gauge.held.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/util/byte_cap.rs"]
 mod tests;
