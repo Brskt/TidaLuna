@@ -14,16 +14,6 @@ fn should_redact_args(channel: &str) -> bool {
         )
 }
 
-/// The player thread is the only receiver and nothing restarts it: a refused send means this
-/// command and every later one is gone. These handlers have no reply channel to the renderer
-/// (`sendIpc` attaches no id, and `player.*` is not in the callback-aware dispatch), which is
-/// exactly why the log has to be ungated: it is the only place the loss can surface.
-fn report_undelivered(command: &str, sent: anyhow::Result<()>) {
-    if let Err(e) = sent {
-        crate::verr!("[IPC]    player.{command} not delivered: {e}");
-    }
-}
-
 pub(crate) fn handle_ipc_message(request: &str) {
     let msg = match IpcMessage::parse(request) {
         Ok(m) => m,
@@ -224,25 +214,23 @@ fn handle_player_ipc(msg: &IpcMessage) {
                         ..Default::default()
                     }
                 }
+                // A refused command is logged by the player itself: `sendIpc` has no reply.
                 PlayerIpc::Play => {
-                    report_undelivered("play", state.player.play());
+                    let _ = state.player.play();
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::Pause => {
-                    report_undelivered("pause", state.player.pause());
+                    let _ = state.player.pause();
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::Stop => {
-                    report_undelivered(
-                        "stop",
-                        state.player.stop(crate::player::StopScope::As(
-                            crate::player::LoadOrigin::Local,
-                        )),
-                    );
+                    let _ = state.player.stop(crate::player::StopScope::As(
+                        crate::player::LoadOrigin::Local,
+                    ));
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::Release => {
-                    report_undelivered("release", state.player.release());
+                    let _ = state.player.release();
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::ClipState(st) => PlayerIpcEffects {
@@ -254,22 +242,22 @@ fn handle_player_ipc(msg: &IpcMessage) {
                     let seq = crate::player::current_gen();
                     state.pending_time_update = Some((time, seq));
                     let batch = take_flush_batch(state);
-                    report_undelivered("seek", state.player.seek(time));
+                    let _ = state.player.seek(time);
                     PlayerIpcEffects {
                         batch: Some(batch),
                         ..Default::default()
                     }
                 }
                 PlayerIpc::Volume { volume, seen } => {
-                    report_undelivered("volume", state.player.set_volume(volume, seen));
+                    let _ = state.player.set_volume(volume, seen);
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::DevicesGet => {
-                    report_undelivered("devices.get", state.player.get_audio_devices());
+                    let _ = state.player.get_audio_devices();
                     PlayerIpcEffects::default()
                 }
                 PlayerIpc::DevicesSet { id, mode } => {
-                    report_undelivered("devices.set", state.player.set_audio_device(id, mode));
+                    let _ = state.player.set_audio_device(id, mode);
                     PlayerIpcEffects::default()
                 }
             },

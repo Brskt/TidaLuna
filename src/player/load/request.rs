@@ -27,7 +27,7 @@ impl Player {
         auto_play: bool,
         load_gen: u32,
     ) -> u32 {
-        let _ = self.cmd_tx.send(PlayerCommand::LoadStarted {
+        let _ = self.send_cmd(PlayerCommand::LoadStarted {
             generation: load_gen,
         });
         let event_seq = next_event_seq();
@@ -274,7 +274,7 @@ impl Player {
         // called is why `origin` is a parameter and not something read here: this function
         // cannot tell them apart, and the staged-next guard has to.
         let load_gen = begin_load(origin);
-        let _ = self.cmd_tx.send(PlayerCommand::LoadStarted {
+        let _ = self.send_cmd(PlayerCommand::LoadStarted {
             generation: load_gen,
         });
         let event_seq = next_event_seq();

@@ -278,6 +278,15 @@ pub(crate) fn vlog_forced_end(args: std::fmt::Arguments<'_>) {
     emit(&compose_line(local_now(), args));
 }
 
+/// A hard failure its caller reports once, behind a flag of its own. Outside the budget: a flood
+/// of other failures just before cannot drop the one line it gets.
+pub(crate) fn vlog_err_once(args: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    TEST_LINES.with(|lines| lines.borrow_mut().push(args.to_string()));
+    ensure_file_sink();
+    emit(&compose_line(local_now(), args));
+}
+
 /// One timestamped line, its newline included.
 ///
 /// The newline belongs to the buffer, not to the call that writes it. Several
@@ -389,7 +398,8 @@ fn emit(line: &str) {
 fn write_line(console: &mut impl Write, sink: &Mutex<Option<impl Write>>, line: &str) {
     // The file first: a stderr nobody reads blocks the write, and every logging thread behind it.
     {
-        // Callers gate: vlog* by level, vlog_err and vlog_forced_end by opening the sink.
+        // Callers gate: vlog* by level, vlog_err, vlog_err_once and vlog_forced_end by opening
+        // the sink.
         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = guard.as_mut() {
             let _ = file.write_all(line.as_bytes());

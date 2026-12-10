@@ -254,3 +254,36 @@ fn only_a_page_ending_leaves_the_music_it_stops_without_a_page() {
         assert_eq!(scope.orphans(), orphans, "{scope:?}");
     }
 }
+
+/// Nothing restarts the player thread, and most callers of a command have no reply channel: the
+/// player logs the loss itself, once, however many commands follow it. Serialised: each stop
+/// mints a load generation.
+#[tokio::test]
+async fn a_dead_player_thread_is_logged_once() {
+    let _serialised = serialised().await;
+    let player = Player::new(
+        |_| panic!("the player thread dies on its first event"),
+        tokio::runtime::Handle::current(),
+    );
+    crate::logging::take_lines();
+
+    // The stop's event ends the thread; a send fails once its receiver is gone.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while player.stop(StopScope::As(LoadOrigin::Local)).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the player thread never died"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    for _ in 0..3 {
+        assert!(player.seek(0.0).is_err());
+    }
+
+    let lines = crate::logging::take_lines();
+    let deaths = lines
+        .iter()
+        .filter(|line| line.contains("player thread is dead"))
+        .count();
+    assert_eq!(deaths, 1, "{lines:?}");
+}

@@ -184,36 +184,29 @@ impl SpeakerBridge {
         })
     }
 
-    /// The player thread is the only receiver and nothing restarts it: a refused send means
-    /// this command and every later one is gone. The controller has no reply channel here, which
-    /// is exactly why the log has to be ungated.
-    fn send_transport(command: &str, sent: anyhow::Result<()>) {
-        if let Err(e) = sent {
-            crate::verr!("[connect::bridge] {command} not delivered: {e}");
-        }
-    }
-
     /// No-op - gapless is handled by PlaybackController calling set_media() on completion.
     pub fn prepare_next(&self, _media_info: &MediaInfo) {
         crate::vprintln!("[connect::bridge] prepare_next - gapless via set_media on completion");
     }
 
+    // A refused command is logged by the player itself: the controller has no reply here.
     pub fn play(&self) {
-        with_state(|state| Self::send_transport("play", state.player.play()));
+        with_state(|state| {
+            let _ = state.player.play();
+        });
     }
 
     pub fn pause(&self) {
-        with_state(|state| Self::send_transport("pause", state.player.pause()));
+        with_state(|state| {
+            let _ = state.player.pause();
+        });
     }
 
     pub fn stop(&self) {
         with_state(|state| {
-            Self::send_transport(
-                "stop",
-                state.player.stop(crate::player::StopScope::As(
-                    crate::player::LoadOrigin::Connect,
-                )),
-            )
+            let _ = state.player.stop(crate::player::StopScope::As(
+                crate::player::LoadOrigin::Connect,
+            ));
         });
     }
 
@@ -223,39 +216,27 @@ impl SpeakerBridge {
     /// the player stops nothing: the music playing is this host's own.
     pub fn release(&self) {
         with_state(|state| {
-            Self::send_transport("release", state.player.stop(crate::player::StopScope::Cast))
+            let _ = state.player.stop(crate::player::StopScope::Cast);
         });
     }
 
     /// Seek to position in milliseconds.
     pub fn seek(&self, position_ms: u64) {
         let seconds = position_ms as f64 / 1000.0;
-        with_state(|state| Self::send_transport("seek", state.player.seek(seconds)));
+        with_state(|state| {
+            let _ = state.player.seek(seconds);
+        });
     }
 
     /// Connect uses 0.0-1.0, Player uses 0-100. The level the output now plays at, `None` when
     /// the command never reached the player.
     pub fn set_volume(&self, level: f64) -> Option<crate::player::OutputLevel> {
         let volume = (level * 100.0).clamp(0.0, 100.0);
-        with_state(|state| match state.player.set_remote_volume(volume) {
-            Ok(level) => Some(level),
-            Err(e) => {
-                Self::send_transport("setVolume", Err(e));
-                None
-            }
-        })
-        .flatten()
+        with_state(|state| state.player.set_remote_volume(volume).ok()).flatten()
     }
 
     /// The level the output now plays at, `None` when the command never reached the player.
     pub fn set_mute(&self, mute: bool) -> Option<crate::player::OutputLevel> {
-        with_state(|state| match state.player.set_mute(mute) {
-            Ok(level) => Some(level),
-            Err(e) => {
-                Self::send_transport("setMute", Err(e));
-                None
-            }
-        })
-        .flatten()
+        with_state(|state| state.player.set_mute(mute).ok()).flatten()
     }
 }

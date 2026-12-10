@@ -95,6 +95,8 @@ pub struct Player {
     /// The byte budget each load opens. A field, not the constant read in place, for a test
     /// to run a load against a small one.
     load_budget_bytes: u64,
+    /// Set once `send_cmd` has logged the thread's death: it never comes back.
+    death_logged: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) use crate::util::fmt::{format_bytes, format_ms, short_id};
@@ -204,6 +206,7 @@ impl Player {
             device_watch: std::sync::Mutex::new(None),
             device_requests,
             load_budget_bytes: crate::audio::download::LOAD_BYTE_BUDGET,
+            death_logged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -245,10 +248,22 @@ impl Player {
         self.normalization.set(mode);
     }
 
+    /// The thread is the only receiver and nothing restarts it: a refused send means this command
+    /// and every later one is gone. Most callers have no reply channel and may drop the `Result`:
+    /// the death is logged here, once per player and outside the error budget.
     fn send_cmd(&self, cmd: PlayerCommand) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(cmd)
-            .map_err(|_| anyhow::anyhow!("Player thread is dead"))
+        if self.cmd_tx.send(cmd).is_ok() {
+            return Ok(());
+        }
+        if !self
+            .death_logged
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            crate::logging::vlog_err_once(format_args!(
+                "[PLAYER] The player thread is dead: this command and every later one is dropped"
+            ));
+        }
+        Err(anyhow::anyhow!("Player thread is dead"))
     }
 
     pub fn play(&self) -> anyhow::Result<()> {
