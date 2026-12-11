@@ -805,20 +805,23 @@ pub(super) fn drop_nonce_bearer(req: &mut Request) -> bool {
 /// Rewrites the whole header map without `name`, compared without case, then reads it back: a
 /// header still there after the rewrite is a failure, never assumed gone.
 fn strip_header(req: &mut Request, name: &str) -> bool {
-    let mut headers = CefStringMultimap::new();
-    req.header_map(Some(&mut headers));
-    let mut kept = CefStringMultimap::new();
-    for (key, values) in headers {
+    use crate::ui::cef_collections::HeaderMap;
+    let (Some(mut headers), Some(mut kept)) = (HeaderMap::new(), HeaderMap::new()) else {
+        return false;
+    };
+    headers.with_cef(|map| req.header_map(Some(map)));
+    let Some(entries) = headers.entries() else {
+        return false;
+    };
+    for (key, value) in entries {
         if key.eq_ignore_ascii_case(name) {
             continue;
         }
-        for value in values {
-            if !kept.append(&key, &value) {
-                return false;
-            }
+        if !kept.append(&key, &value) {
+            return false;
         }
     }
-    req.set_header_map(Some(&mut kept));
+    kept.with_cef(|map| req.set_header_map(Some(map)));
     userfree_to_string(&req.header_by_name(Some(&CefString::from(name)))).is_empty()
 }
 

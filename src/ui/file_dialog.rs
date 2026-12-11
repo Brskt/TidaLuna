@@ -430,12 +430,10 @@ pub(crate) fn show_cef_folder_dialog(
     post_task(ThreadId::UI, Some(&mut task));
 }
 
-/// `IntoIterator` consumes the list and cloning is no way around it: a clone of the borrowed
-/// list CEF hands us becomes a variant `into_iter` reads as empty. The raw pointer round trip
-/// keeps it readable, and frees nothing, since only an owned list is freed.
+/// Read through the raw list: cef-rs leaks each string it reads, and a clone of the borrowed list
+/// CEF hands us reads as empty (https://github.com/tauri-apps/cef-rs/issues/517).
 fn read_paths(list: &mut CefStringList) -> Vec<String> {
-    let raw: *mut sys::_cef_string_list_t = list.into();
-    CefStringList::from(raw).into_iter().collect()
+    crate::ui::cef_collections::string_list_values(list.into())
 }
 
 wrap_run_file_dialog_callback! {

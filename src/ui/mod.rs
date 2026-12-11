@@ -3,6 +3,7 @@ mod app_bootstrap;
 pub(crate) mod app_window;
 pub(crate) mod artwork_filter;
 pub(crate) mod buffering_filter;
+pub(crate) mod cef_collections;
 mod client;
 pub(crate) mod cover_scheme;
 pub(crate) mod crash_dialog;
