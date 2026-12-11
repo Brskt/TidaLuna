@@ -555,7 +555,7 @@ async fn stage_streaming(
         // else bounds a body of unknown size. The response already in hand goes with it:
         // leaving it to issue a second GET held this one open with its body unread, and on
         // HTTP/1.1 that connection is neither drained nor reusable until it drops.
-        let Some(fetched) = fetch_and_decrypt_inner(
+        let Ok(fetched) = fetch_and_decrypt_inner(
             &track.url,
             &track.key,
             Some(PRELOAD_MAX_BYTES),

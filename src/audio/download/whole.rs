@@ -3,11 +3,12 @@ use crate::audio::bandwidth::GovernorHandle;
 use crate::audio::decrypt::FlacDecryptor;
 use crate::player::buffer::DownloadOwner;
 use crate::state::MediaResponse;
+use crate::util::byte_cap::OverCap;
 use crate::util::fmt::format_bytes;
 
 /// A complete in-RAM fetch: plaintext for the decoder, plus the ciphertext the disk
-/// cache stores. `None` when staging failed or the fetch was capped - caching is
-/// best-effort and must never fail a load.
+/// cache stores (`None` when staging failed). Caching is best-effort and must never
+/// fail a load.
 pub struct FetchedTrack {
     pub data: Vec<u8>,
     pub ciphertext: Option<(tempfile::NamedTempFile, u64)>,
@@ -24,7 +25,7 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
     owner: DownloadOwner,
     resp: MediaResponse,
     governor: &GovernorHandle,
-) -> anyhow::Result<Option<FetchedTrack>> {
+) -> anyhow::Result<Result<FetchedTrack, OverCap>> {
     let start = std::time::Instant::now();
 
     let decryptor = if key.is_empty() {
@@ -137,7 +138,7 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
                 format_bytes(offset),
                 elapsed
             );
-            return Ok(None);
+            return Ok(Err(OverCap { max: limit as u64 }));
         }
 
         buffer.extend_from_slice(&decrypt_buf);
@@ -157,7 +158,7 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
         None => None,
     };
 
-    Ok(Some(FetchedTrack {
+    Ok(Ok(FetchedTrack {
         data: buffer,
         ciphertext,
     }))
@@ -173,9 +174,8 @@ pub async fn fetch_and_decrypt(
     opened: MediaResponse,
     governor: &GovernorHandle,
 ) -> anyhow::Result<FetchedTrack> {
-    match fetch_and_decrypt_inner(url, key, None, DownloadOwner::Playback, opened, governor).await?
-    {
-        Some(fetched) => Ok(fetched),
-        None => anyhow::bail!("unexpected capped fetch in uncapped mode"),
-    }
+    Ok(
+        fetch_and_decrypt_inner(url, key, None, DownloadOwner::Playback, opened, governor)
+            .await??,
+    )
 }
