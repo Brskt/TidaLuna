@@ -294,8 +294,16 @@ wrap_display_handler! {
             _source: Option<&CefString>,
             _line: i32,
         ) -> i32 {
+            // A page or plugin picks the message size. Below level 1 nothing is written, and the
+            // sink cuts a line at LINE_MAX bytes: only that many UTF-16 units are ever converted.
+            if crate::logging::log_level() < 1 {
+                return 0;
+            }
             if let Some(msg) = message {
-                let s = msg.to_string();
+                let units = msg.as_slice().unwrap_or(&[]);
+                let s = String::from_utf16_lossy(
+                    &units[..units.len().min(crate::logging::LINE_MAX)],
+                );
                 let s = crate::util::redact_signed_params(&s);
                 if s.starts_with("[DBG:") || s.starts_with("[withFormat") {
                     crate::vprintln3!("[JS] {s}");
