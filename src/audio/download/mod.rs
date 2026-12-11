@@ -31,15 +31,17 @@ fn failure_of(e: &crate::state::AudioFetchError) -> DownloadFailure {
 /// the disk cache stores ciphertext rather than playable audio. Chunks pile up in
 /// RAM and reach the disk one `STAGING_FLUSH_BYTES` block at a time on a blocking
 /// worker: reqwest yields 16-64 KB at a time, and writing each inline would put
-/// thousands of blocking writes on the runtime thread driving the download.
+/// thousands of blocking writes on the runtime thread driving the download. The file
+/// itself is created by the first flush, on that worker too.
 struct CipherSink {
-    file: tempfile::NamedTempFile,
+    dir: std::path::PathBuf,
+    file: Option<tempfile::NamedTempFile>,
     len: u64,
     pending: Vec<u8>,
 }
 
 impl CipherSink {
-    /// By value because a flush moves the file onto a blocking worker. `None` means
+    /// By value because a flush moves the sink onto a blocking worker. `None` means
     /// staging failed and the caller must stop staging.
     async fn append(mut self, chunk: &[u8]) -> Option<Self> {
         self.pending.extend_from_slice(chunk);
@@ -60,7 +62,14 @@ impl CipherSink {
         }
         tokio::task::spawn_blocking(move || {
             use std::io::Write;
-            self.file.write_all(&self.pending).ok()?;
+            let file = match self.file.take() {
+                Some(file) => file,
+                None => {
+                    std::fs::create_dir_all(&self.dir).ok()?;
+                    tempfile::NamedTempFile::new_in(&self.dir).ok()?
+                }
+            };
+            self.file.insert(file).write_all(&self.pending).ok()?;
             self.len += self.pending.len() as u64;
             self.pending.clear();
             Some(self)
@@ -74,14 +83,15 @@ impl CipherSink {
     /// entry would be stored, read back, rejected and deleted for nothing.
     async fn finish(self) -> Option<(tempfile::NamedTempFile, u64)> {
         let sink = self.flush().await?;
-        (sink.len > 0).then_some((sink.file, sink.len))
+        let len = sink.len;
+        sink.file.filter(|_| len > 0).map(|file| (file, len))
     }
 }
 
 /// Staging sink for the ciphertext, or `None` if this track should not be staged.
-/// Caching is best-effort: every failure here disables it silently. Refuses an
-/// already-indexed track and a disabled cache: neither could use the result, and
-/// both would write a full track only to delete it.
+/// Caching is best-effort: a failure here or at the first flush disables it silently.
+/// Refuses an already-indexed track and a disabled cache: neither could use the result,
+/// and both would write a full track only to delete it.
 fn open_cipher_sink(track_id: &str) -> Option<CipherSink> {
     let dir = {
         let cache = crate::state::AUDIO_CACHE.lock().ok()?;
@@ -90,11 +100,9 @@ fn open_cipher_sink(track_id: &str) -> Option<CipherSink> {
         }
         cache.staging_dir()?
     };
-    // Unlocked: syscalls, and the cache lock sits on every concurrent lookup.
-    std::fs::create_dir_all(&dir).ok()?;
-    let file = tempfile::NamedTempFile::new_in(&dir).ok()?;
     Some(CipherSink {
-        file,
+        dir,
+        file: None,
         len: 0,
         pending: Vec::with_capacity(STAGING_FLUSH_BYTES),
     })

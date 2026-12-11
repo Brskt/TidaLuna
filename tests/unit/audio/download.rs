@@ -52,3 +52,34 @@ fn a_staged_download_keeps_its_own_url_while_another_track_plays() {
         "staged bytes charged to the playback queue bypass the gate that paces them"
     );
 }
+
+/// The first flush makes the staging file, in a folder that may not exist yet: the cache
+/// recreates its folder on demand. A sink that stopped creating either would stop caching in
+/// silence.
+#[tokio::test]
+async fn a_sink_creates_its_folder_and_file_at_its_first_flush() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let dir = root.path().join("audio");
+    let sink = CipherSink {
+        dir: dir.clone(),
+        file: None,
+        len: 0,
+        pending: Vec::new(),
+    };
+    let block = vec![7u8; STAGING_FLUSH_BYTES + 5];
+
+    let sink = sink
+        .append(&block)
+        .await
+        .expect("the first flush creates the file");
+    assert!(dir.is_dir(), "the missing folder was not created");
+    let (file, len) = sink
+        .finish()
+        .await
+        .expect("a written sink hands over its file");
+    assert_eq!(len, block.len() as u64);
+    assert_eq!(
+        std::fs::read(file.path()).expect("the staged file").len(),
+        block.len()
+    );
+}
