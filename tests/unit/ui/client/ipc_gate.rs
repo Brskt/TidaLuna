@@ -1,8 +1,8 @@
 //! Tests for `src/ui/client/ipc_gate.rs`, attached to it by `#[path]`.
 
 use super::{
-    IpcQueryHandler, PrivilegedGate, is_invoke_channel, is_privileged_channel, privileged_gate,
-    trusted_via_memo,
+    IpcQueryHandler, PrivilegedGate, UNTRUSTED_MAX_REQUEST_BYTES, is_invoke_channel,
+    is_privileged_channel, privileged_gate, trusted_via_memo,
 };
 use crate::ui::nav::PageKind;
 
@@ -18,6 +18,21 @@ fn a_request_that_does_not_parse_is_refused_and_never_acked() {
     assert_eq!(
         Heard::answers(&heard),
         [(400, "IPC request does not parse".to_owned())]
+    );
+}
+
+/// An untrusted frame's request over its limit is refused before the parse: a frame that no sender
+/// of ours runs in would otherwise hold the UI thread on a full trusted-size parse.
+#[test]
+fn an_untrusted_frame_is_refused_a_request_over_its_limit_before_the_parse() {
+    use crate::ipc::plugin::testing::Heard;
+    use cef::wrapper::message_router::BrowserSideHandler;
+    let request = "x".repeat(UNTRUSTED_MAX_REQUEST_BYTES + 1);
+    let (callback, heard) = Heard::callback();
+    assert!(IpcQueryHandler::default().on_query_str(None, None, 1, &request, false, callback));
+    assert_eq!(
+        Heard::answers(&heard),
+        [(413, "IPC request too large".to_owned())]
     );
 }
 

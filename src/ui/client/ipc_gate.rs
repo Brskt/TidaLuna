@@ -48,10 +48,18 @@ pub(crate) fn is_privileged_channel(channel: &str) -> bool {
         || channel == "window.open_url"
 }
 
-/// Whether `request` is within [`MAX_MESSAGE_BYTES`]. A larger one is refused unparsed: both
-/// ingresses parse on the UI thread.
-pub(super) fn request_fits(request: &str) -> bool {
-    request.len() <= MAX_MESSAGE_BYTES
+/// Largest request an untrusted frame may send. It has no legitimate sender at all: the bound only
+/// keeps its parse on the UI thread short.
+const UNTRUSTED_MAX_REQUEST_BYTES: usize = 1 << 20;
+
+/// Largest request a frame of this trust may send; a larger one is refused unparsed (the parse
+/// runs on the UI thread). A trusted frame needs [`MAX_MESSAGE_BYTES`] for plugin bodies.
+fn request_limit(trusted: bool) -> usize {
+    if trusted {
+        MAX_MESSAGE_BYTES
+    } else {
+        UNTRUSTED_MAX_REQUEST_BYTES
+    }
 }
 
 /// The channel in a form safe to log. `__LunaNative.<token>` carries the capability reaching one
@@ -125,11 +133,21 @@ impl BrowserSideHandler for IpcQueryHandler {
         _persistent: bool,
         callback: Arc<Mutex<dyn cef::wrapper::message_router::BrowserSideCallback>>,
     ) -> bool {
-        if !request_fits(request) {
-            crate::verr!(
-                "[IPC]    Refused a {}-byte request, limit {MAX_MESSAGE_BYTES}",
-                request.len()
-            );
+        let trusted = frame_is_trusted(&frame, &self.frame_trust_memo);
+        let limit = request_limit(trusted);
+        if request.len() > limit {
+            // An untrusted frame could spend the shared budget of ungated lines on these.
+            if trusted {
+                crate::verr!(
+                    "[IPC]    Refused a {}-byte request, limit {limit}",
+                    request.len()
+                );
+            } else {
+                crate::vprintln!(
+                    "[IPC]    Refused a {}-byte request from an untrusted frame, limit {limit}",
+                    request.len()
+                );
+            }
             ipc_callback_err(&callback, 413, "IPC request too large");
             return true;
         }
@@ -138,7 +156,7 @@ impl BrowserSideHandler for IpcQueryHandler {
             // fire-and-forget with an ack (no consumer, but the cefQuery must resolve).
             match privileged_gate(
                 is_privileged_channel(&msg.channel),
-                frame_is_trusted(&frame, &self.frame_trust_memo),
+                trusted,
                 msg.id.is_some(),
             ) {
                 PrivilegedGate::Refuse403 => {
