@@ -205,7 +205,7 @@ const AUDIO_CACHE_GB: Setting<u8> = Setting {
 };
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowState {
     pub x: i32,
     pub y: i32,
@@ -367,7 +367,41 @@ pub(crate) fn load_window_state(conn: &mut Connection) -> WindowState {
     }
 }
 
-pub(crate) fn save_window_state(conn: &mut Connection, state: &WindowState) {
+/// A window-state write waiting to land. A maximized window carries the session's last normal
+/// bounds: a write that replaces a pending move then keeps them for the restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WindowSave {
+    /// Bounds and flag: a normal window, or a maximized one with its last normal bounds.
+    Bounds(WindowState),
+    /// Maximized before any normal bounds were seen this session: the stored ones stay.
+    MaximizedOnly,
+}
+
+impl WindowSave {
+    /// The write for the window as `seen`. A normal window becomes the `last_normal` one.
+    pub(crate) fn of(seen: WindowState, last_normal: &mut Option<WindowState>) -> Self {
+        if !seen.maximized {
+            *last_normal = Some(seen.clone());
+            return Self::Bounds(seen);
+        }
+        match last_normal {
+            Some(normal) => Self::Bounds(WindowState {
+                maximized: true,
+                ..normal.clone()
+            }),
+            None => Self::MaximizedOnly,
+        }
+    }
+
+    pub(crate) fn store(&self, conn: &mut Connection) {
+        match self {
+            Self::Bounds(state) => save_window_state(conn, state),
+            Self::MaximizedOnly => save_maximized(conn, true),
+        }
+    }
+}
+
+fn save_window_state(conn: &mut Connection, state: &WindowState) {
     let tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
         Err(e) => {
@@ -385,7 +419,7 @@ pub(crate) fn save_window_state(conn: &mut Connection, state: &WindowState) {
     }
 }
 
-pub(crate) fn save_maximized(conn: &mut Connection, maximized: bool) {
+fn save_maximized(conn: &mut Connection, maximized: bool) {
     WINDOW_MAXIMIZED.save(conn, &maximized.to_string());
 }
 

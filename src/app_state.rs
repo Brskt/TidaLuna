@@ -127,7 +127,9 @@ pub(crate) struct AppState {
     /// one, the early-runtime's page-global one) and all start at 1; a client-chosen key
     /// collides across plugins, across reloads of one plugin, and across channels.
     pub(crate) pending_ipc_callbacks: HashMap<i64, PendingQuery>,
-    pub(crate) pending_window_save: Option<crate::settings::WindowState>,
+    pub(crate) pending_window_save: Option<crate::settings::WindowSave>,
+    /// The session's last bounds of a window neither maximized nor minimized.
+    pub(crate) last_normal_window: Option<crate::settings::WindowState>,
     pub(crate) window_save_scheduled: bool,
     pub(crate) close_to_tray: bool,
     pub(crate) force_quit: bool,
@@ -457,6 +459,7 @@ impl AppState {
             login_proof: None,
             pending_ipc_callbacks: HashMap::new(),
             pending_window_save: None,
+            last_normal_window: None,
             window_save_scheduled: false,
             close_to_tray: false,
             force_quit: false,

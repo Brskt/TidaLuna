@@ -63,6 +63,7 @@ pub(crate) enum Setting {
     ReceiverAlwaysOn,
     UpdateSkipVersion,
     StoreRepairAck,
+    WindowState,
     /// Stays last: it sizes [`Setting::COUNT`].
     OutputLevel,
 }

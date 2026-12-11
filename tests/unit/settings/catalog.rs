@@ -136,3 +136,39 @@ fn a_damaged_value_is_unparseable_and_reads_as_refused() {
         [(_, Unreadable::Unparseable(raw))] if raw == "talse"
     ));
 }
+
+/// A maximize that replaces a move still waiting to land keeps the move's bounds: the restore after
+/// a relaunch would use older ones. Maximized before any normal bounds, it writes the flag alone.
+#[test]
+fn a_maximized_write_carries_the_last_normal_bounds() {
+    let normal = WindowState {
+        x: 10,
+        y: 20,
+        width: 800,
+        height: 600,
+        maximized: false,
+    };
+    let wide = WindowState {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        maximized: true,
+    };
+    let mut last_normal = None;
+    assert_eq!(
+        WindowSave::of(wide.clone(), &mut last_normal),
+        WindowSave::MaximizedOnly
+    );
+    assert_eq!(
+        WindowSave::of(normal.clone(), &mut last_normal),
+        WindowSave::Bounds(normal.clone())
+    );
+    assert_eq!(
+        WindowSave::of(wide, &mut last_normal),
+        WindowSave::Bounds(WindowState {
+            maximized: true,
+            ..normal
+        })
+    );
+}

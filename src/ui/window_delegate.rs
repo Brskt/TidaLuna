@@ -87,7 +87,7 @@ unsafe extern "system" fn frameless_subclass_proc(
                     .map(|ws| {
                         Box::new(
                             move |_: &mut rusqlite::Connection, sc: &mut rusqlite::Connection| {
-                                store_window_state(sc, &ws)
+                                ws.store(sc)
                             },
                         ) as crate::db::BoxedFn
                     });
@@ -100,16 +100,6 @@ unsafe extern "system" fn frameless_subclass_proc(
 
 fn load_init_window_state() -> crate::settings::WindowState {
     crate::state::db().call_settings(crate::settings::load_window_state)
-}
-
-/// Writes bounds a move or resize left waiting. Maximized writes the flag alone, and the last
-/// normal bounds stay for the restore.
-fn store_window_state(sc: &mut rusqlite::Connection, ws: &crate::settings::WindowState) {
-    if ws.maximized {
-        crate::settings::save_maximized(sc, true);
-    } else {
-        crate::settings::save_window_state(sc, ws);
-    }
 }
 
 wrap_window_delegate! {
@@ -300,13 +290,17 @@ wrap_window_delegate! {
             }
             let maximized = window.is_maximized() == 1;
             let batch = with_state(|state| {
-                state.pending_window_save = Some(crate::settings::WindowState {
+                let seen = crate::settings::WindowState {
                     x: bounds.x,
                     y: bounds.y,
                     width: bounds.width as u32,
                     height: bounds.height as u32,
                     maximized,
-                });
+                };
+                state.pending_window_save = Some(crate::settings::WindowSave::of(
+                    seen,
+                    &mut state.last_normal_window,
+                ));
                 if !state.window_save_scheduled {
                     state.window_save_scheduled = true;
                     schedule_window_save();
@@ -339,7 +333,7 @@ wrap_window_delegate! {
             // TIDAL's unload save the session as paused, and no relaunch would resume it.
             let pending_ws = with_state(|state| state.pending_window_save.take()).flatten();
             if let Some(ws) = pending_ws {
-                crate::state::db().call_settings(move |sc| store_window_state(sc, &ws));
+                crate::state::db().call_settings(move |sc| ws.store(sc));
             }
             let bv = self.browser_view.borrow();
             let Some(bv) = bv.as_ref() else { return 1; };
@@ -400,8 +394,11 @@ wrap_task! {
                 state.pending_window_save.take()
             })
             .flatten();
+            // Never waits on the database queue: a plugin's backlog would freeze the window. The
+            // newest geometry is all that counts, and the exit's flush lands it.
             if let Some(ws) = pending_ws {
-                crate::state::db().call_settings(move |sc| store_window_state(sc, &ws));
+                crate::state::db()
+                    .post_latest(crate::db::Setting::WindowState, move |_, sc| ws.store(sc));
             }
         }
     }
