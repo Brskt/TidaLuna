@@ -192,6 +192,9 @@ const CEF_DISABLED_FEATURES: &[&str] = &[
     // bypassing the quit signals and the stores' close. Without it the session end reaches
     // the app as SIGTERM, which `platform::quit` turns into the normal exit.
     "LinuxLogindShutdownInhibitor",
+    // Chromium copies every page, service-worker and DevTools console line, unredacted, into
+    // `chrome_debug.log`; ours goes through `redact_signed_params` and is gated by LOGS.
+    "LogJsConsoleMessages",
 ];
 
 const CEF_ENABLED_FEATURES: &[&str] = &["PartitionAllocMemoryReclaimer"];
