@@ -4734,7 +4734,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
- "tracing",
  "tray-icon",
  "tray-item",
  "twox-hash",

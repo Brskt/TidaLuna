@@ -4,7 +4,6 @@ use aes::cipher::{BlockModeDecrypt, KeyIvInit, StreamCipher};
 use base64::Engine;
 use cbc::Decryptor as CbcDecryptor;
 use ctr::Ctr128BE;
-use tracing::debug;
 
 const MASTER_KEY: &str = "UIlTTEMmmLfGowo/UC60x2H45W6MdGgTRfo/umg4754=";
 
@@ -31,12 +30,6 @@ impl FlacDecryptor {
         let iv = &key_id_bytes[..16];
         let encrypted_key = &key_id_bytes[16..];
 
-        debug!(
-            "Decrypting key ID with AES-256-CBC (IV: {} bytes, encrypted: {} bytes)",
-            iv.len(),
-            encrypted_key.len()
-        );
-
         type Aes256CbcDec = CbcDecryptor<Aes256>;
         let decryptor = Aes256CbcDec::new_from_slices(&master_key, iv)
             .map_err(|e| anyhow::anyhow!("Failed to create CBC decryptor: {}", e))?;
@@ -60,12 +53,6 @@ impl FlacDecryptor {
             .try_into()
             .expect("len >= 24 checked above");
 
-        debug!(
-            "Extracted AES-128 key ({} bytes) and nonce ({} bytes)",
-            key.len(),
-            nonce.len()
-        );
-
         Ok(Self { key, nonce })
     }
 
@@ -80,7 +67,6 @@ impl FlacDecryptor {
             anyhow::bail!("Empty encryption key");
         }
 
-        debug!("Decrypting TIDAL key ID");
         Self::decrypt_key_id(encryption_key_b64)
     }
 
@@ -101,12 +87,6 @@ impl FlacDecryptor {
         if data.is_empty() {
             return Ok(());
         }
-
-        debug!(
-            "Decrypting {} bytes at offset {} with AES-128-CTR (in-place)",
-            data.len(),
-            byte_offset
-        );
 
         let iv = self.build_iv_for_offset(byte_offset);
 
