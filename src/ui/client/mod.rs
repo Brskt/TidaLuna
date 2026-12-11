@@ -1,5 +1,4 @@
 use crate::app_state::{Opener, open_in_os, web_url};
-use crate::ipc::player::{handle_ipc_message, parse_ipc_request};
 use crate::ui::activation::ACTIVATION;
 use cef::wrapper::message_router::{BrowserSideRouter, MessageRouterBrowserSideHandlerCallbacks};
 use cef::*;
@@ -12,7 +11,6 @@ mod load;
 mod request;
 
 pub(super) use ipc_gate::IpcQueryHandler;
-use ipc_gate::request_fits;
 pub(crate) use ipc_gate::{is_privileged_channel, log_safe_channel};
 pub(super) use lifespan::TidalLifeSpanHandler;
 pub(crate) use load::{NEEDS_BOOT_BLOB_PURGE, POST_LOGIN_RELOADED};
@@ -298,30 +296,6 @@ wrap_display_handler! {
         ) -> i32 {
             if let Some(msg) = message {
                 let s = msg.to_string();
-                if let Some(json) = s.strip_prefix("__IPC__:") {
-                    if !request_fits(json) {
-                        crate::verr!(
-                            "[IPC]    Dropped a {}-byte __IPC__ console message, limit {}",
-                            json.len(),
-                            crate::plugins::outbound::MAX_MESSAGE_BYTES
-                        );
-                        return 0;
-                    }
-                    // Frame-less bridge: origin can't be established: privileged
-                    // channels are refused here (they must use the cefQuery router).
-                    let Some(parsed) = parse_ipc_request(json) else {
-                        return 0;
-                    };
-                    if is_privileged_channel(&parsed.channel) {
-                        crate::vprintln!(
-                            "[IPC]    Dropped privileged __IPC__ console message: {}",
-                            log_safe_channel(&parsed.channel)
-                        );
-                        return 0;
-                    }
-                    handle_ipc_message(&parsed);
-                    return 0;
-                }
                 let s = crate::util::redact_signed_params(&s);
                 if s.starts_with("[DBG:") || s.starts_with("[withFormat") {
                     crate::vprintln3!("[JS] {s}");

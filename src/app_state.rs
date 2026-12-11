@@ -61,7 +61,7 @@ impl std::fmt::Display for IpcMessage {
 }
 
 impl IpcMessage {
-    /// Parses a renderer request (`cefQuery` or console bridge), recording its length in `raw_len`.
+    /// Parses a renderer `cefQuery` request, recording its length in `raw_len`.
     pub(crate) fn parse(raw: &str) -> serde_json::Result<Self> {
         let mut msg: Self = serde_json::from_str(raw)?;
         msg.raw_len = raw.len();

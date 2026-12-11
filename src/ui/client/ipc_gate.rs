@@ -30,8 +30,8 @@ fn trusted_via_memo(memo: &mut Option<(String, bool)>, url: String) -> bool {
 }
 
 /// Channels that mutate auth/session/plugin state or expose a host capability -
-/// refused from untrusted ingresses. Single source of truth for the `cefQuery` path,
-/// the `__IPC__` console bridge, and `ipc::player` log-redaction; page-chrome stays open.
+/// refused from untrusted frames. Single source of truth for the `cefQuery` path
+/// and `ipc::player` log-redaction; page-chrome stays open.
 pub(crate) fn is_privileged_channel(channel: &str) -> bool {
     channel.starts_with("jsrt.")
         || channel.starts_with("connect.")

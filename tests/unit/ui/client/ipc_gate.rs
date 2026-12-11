@@ -73,9 +73,9 @@ fn an_untrusted_frame_is_refused_a_privileged_channel_and_nothing_else() {
     }
 }
 
-/// Refused to an untrusted frame: `parse_dash` (the frame-less bridge drops it too), the session
-/// (`jsrt.*`), `window.navigate_self`, `window.open_url` and `player.devices.*` (they switch the OS
-/// output); playback and page chrome stay open.
+/// Refused to an untrusted frame: `parse_dash`, the session (`jsrt.*`), `window.navigate_self`,
+/// `window.open_url` and `player.devices.*` (they switch the OS output); playback and page chrome
+/// stay open.
 #[test]
 fn only_the_channels_that_reach_the_session_the_os_or_the_dash_parser_are_privileged() {
     for (channel, privileged) in [
