@@ -118,8 +118,7 @@ pub(crate) enum ExchangeOrigin {
     /// The SDK's web-session exchange, forwarded only while Rust holds a session.
     WebSession,
     /// The answer must never reach the page holding a token: a refresh Rust did not substitute
-    /// (sent empty, or carrying a real token), or a redirect that left the token endpoint or
-    /// changed what was asked.
+    /// (sent empty, or carrying a real token), or the sign-in page's own request.
     Inert,
 }
 
@@ -145,16 +144,6 @@ impl ExchangeOrigin {
             (Self::ClientCredentials, GrantKind::Application) => Answer::Application,
             (Self::WebSession, GrantKind::Login) => Answer::SameUserInPlace,
             _ => Answer::Drop,
-        }
-    }
-
-    /// Sticky across hops: a redirect keeps the origin only by asking the same thing again, and
-    /// anything else can only lower it.
-    pub(crate) fn carry(prev: Option<Self>, hop: Option<Self>) -> Option<Self> {
-        match (prev, hop) {
-            (None, hop) => hop,
-            (Some(prev), Some(hop)) if prev == hop => Some(prev),
-            _ => Some(Self::Inert),
         }
     }
 
@@ -247,8 +236,8 @@ wrap_resource_request_handler! {
         // read at response time, because the persisted client_id belongs to the exchange that
         // minted the refresh_token. An Arc: the macro clones each field, both callbacks share it.
         exchange_client_id: Arc<Mutex<Option<String>>>,
-        // `ExchangeOrigin` of the request, 0 while no hop reached the token endpoint; each hop
-        // folds into it through `carry`, and the response filter is armed when it is set.
+        // `ExchangeOrigin` this hop's request was judged as, 0 unless it was a token grant or the
+        // web-session exchange. CEF builds a fresh handler for every hop; set, it arms the filter.
         exchange_origin: Arc<AtomicU8>,
         // The session this exchange was issued under, read when the request leaves and
         // carried to the response. This path has no Rust await to capture across (CEF
@@ -313,8 +302,7 @@ wrap_resource_request_handler! {
                         hop = Some(ExchangeOrigin::WebSession);
                     }
                 }
-                let origin = ExchangeOrigin::carry(ExchangeOrigin::load(&self.exchange_origin), hop);
-                ExchangeOrigin::store(&self.exchange_origin, origin);
+                ExchangeOrigin::store(&self.exchange_origin, hop);
                 if url.is_empty() {
                     return ReturnValue::CONTINUE;
                 }
