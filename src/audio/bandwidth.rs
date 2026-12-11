@@ -5,6 +5,9 @@ use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, MissedTickBehavior};
 
+mod bucket;
+use bucket::TokenBucket;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrafficClass {
     Playback,
@@ -184,42 +187,6 @@ impl GovernorHandle {
         GovernorHandle {
             request_tx,
             buffer_progress: Arc::new(BufferProgress::new()),
-        }
-    }
-}
-
-struct TokenBucket {
-    tokens: f64,
-    burst: f64,
-    rate: f64, // bytes/sec
-    last_refill: Instant,
-}
-
-impl TokenBucket {
-    fn new(rate: f64, burst: f64) -> Self {
-        Self {
-            tokens: burst, // start full
-            burst,
-            rate,
-            last_refill: Instant::now(),
-        }
-    }
-
-    fn refill(&mut self) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        self.last_refill = now;
-        self.tokens = (self.tokens + self.rate * elapsed).min(self.burst);
-    }
-
-    /// Grants when the full requested amount is available.
-    /// Callers must ensure requested <= burst to avoid deadlock.
-    fn try_consume(&mut self, requested: u32) -> bool {
-        if self.tokens >= requested as f64 {
-            self.tokens -= requested as f64;
-            true
-        } else {
-            false
         }
     }
 }
@@ -405,6 +372,7 @@ impl GovernorState {
                 &mut self.playback_queue,
                 &mut self.playback_bucket,
                 &mut self.play_bytes,
+                None,
             );
         }
         // Clear cooldown when no track is active (stop/load reset)
@@ -427,6 +395,7 @@ impl GovernorState {
                     &mut self.preload_queue,
                     &mut self.preload_bucket,
                     &mut self.preload_bytes,
+                    None,
                 );
             }
             PreloadServe::FadeHead => {
@@ -436,11 +405,11 @@ impl GovernorState {
                 // the half that stopped running. A request left unanswered holds the head of
                 // the queue and stalls every preload behind it for the rest of the track.
                 let allowance = bp.head_allowance();
-                self.preload_head_granted += serve_queue_capped(
+                self.preload_head_granted += serve_queue(
                     &mut self.preload_queue,
                     &mut self.preload_bucket,
                     &mut self.preload_bytes,
-                    allowance.saturating_sub(self.preload_head_granted),
+                    Some(allowance.saturating_sub(self.preload_head_granted)),
                 );
             }
         }
@@ -453,8 +422,7 @@ impl GovernorState {
             return;
         }
         let (new_rate, new_burst) = playback_params(bitrate);
-        self.playback_bucket.rate = new_rate;
-        self.playback_bucket.burst = new_burst;
+        self.playback_bucket.retune(new_rate, new_burst);
         self.saved_rate = new_rate;
         self.saved_burst = new_burst;
         if bitrate > 0 {
@@ -625,17 +593,16 @@ impl GovernorState {
         let (boost_rate, boost_burst, _) = boost_params(bitrate);
         if self.boost_start.is_none() {
             self.saved_rate = self.playback_bucket.rate;
-            self.saved_burst = self.playback_bucket.burst;
+            self.saved_burst = self.playback_bucket.burst();
         }
-        self.playback_bucket.rate = boost_rate;
-        self.playback_bucket.burst = boost_burst;
-        self.playback_bucket.tokens = boost_burst;
+        self.playback_bucket.retune(boost_rate, boost_burst);
+        self.playback_bucket.tokens = self.playback_bucket.burst();
         self.boost_start = Some(Instant::now());
     }
 
     fn exit_boost(&mut self) {
-        self.playback_bucket.rate = self.saved_rate;
-        self.playback_bucket.burst = self.saved_burst;
+        self.playback_bucket
+            .retune(self.saved_rate, self.saved_burst);
         self.boost_start = None;
     }
 
@@ -752,6 +719,7 @@ async fn governor_loop(mut rx: mpsc::Receiver<TokenRequest>, bp: Arc<BufferProgr
                                     &mut state.playback_queue,
                                     &mut state.playback_bucket,
                                     &mut state.play_bytes,
+                                    None,
                                 );
                             }
                         }
@@ -766,6 +734,7 @@ async fn governor_loop(mut rx: mpsc::Receiver<TokenRequest>, bp: Arc<BufferProgr
                                     &mut state.preload_queue,
                                     &mut state.preload_bucket,
                                     &mut state.preload_bytes,
+                                    None,
                                 );
                             }
                         }
@@ -781,18 +750,21 @@ async fn governor_loop(mut rx: mpsc::Receiver<TokenRequest>, bp: Arc<BufferProgr
     }
 }
 
-/// Serve the preload queue against a hard byte budget, for the head a crossfade needs while the
-/// gate is shut. Returns the bytes actually granted, which the caller counts against the
-/// allowance. Same rules as `serve_queue` otherwise: oversized chunks span several ticks, a
-/// dropped request is discarded rather than paid for, and an empty bucket ends the pass.
-fn serve_queue_capped(
+/// Serve a queue from its bucket and return the bytes granted. A `budget` caps them, for the head
+/// a crossfade needs while the gate is shut. Oversized chunks span several ticks, a dropped
+/// request is discarded unpaid, and an empty bucket ends the pass.
+fn serve_queue(
     queue: &mut VecDeque<TokenRequest>,
     bucket: &mut TokenBucket,
     bytes_acc: &mut u64,
-    budget: u64,
+    budget: Option<u64>,
 ) -> u64 {
     let mut granted = 0u64;
     while let Some(front) = queue.front_mut() {
+        // A dropped `acquire()` future (seek cancelling the `select!`, `cancel_preload`
+        // aborting the task) takes only the caller's receiver; the request stays ours.
+        // Serving it spends real tokens on nobody and, since only the front is ever served,
+        // blocks every live request behind it. Checked each pass, it can die at any tick.
         if front.reply.is_closed() {
             queue.pop_front();
             continue;
@@ -802,12 +774,14 @@ fn serve_queue_capped(
         // parked on bytes it was charged for, holding the head of the queue. Started requests
         // are driven to the end, overshooting the budget by at most one 16-64 KB chunk.
         let already_started = front.remaining < front.bytes;
-        if !already_started && granted >= budget {
+        if !already_started && budget.is_some_and(|budget| granted >= budget) {
             break;
         }
-        let bite = (front.remaining as f64).min(bucket.burst) as u32;
-        if bite == 0 || !bucket.try_consume(bite) {
-            break;
+        // A burst is one byte or more: a request still owed bytes takes at least one per
+        // bite, and a request of none is answered by a bite of zero.
+        let bite = (front.remaining as f64).min(bucket.burst()) as u32;
+        if !bucket.try_consume(bite) {
+            break; // Not enough tokens this tick
         }
         front.remaining -= bite;
         granted += bite as u64;
@@ -818,30 +792,6 @@ fn serve_queue_capped(
         }
     }
     granted
-}
-
-fn serve_queue(queue: &mut VecDeque<TokenRequest>, bucket: &mut TokenBucket, bytes_acc: &mut u64) {
-    while let Some(front) = queue.front_mut() {
-        // A dropped `acquire()` future (seek cancelling the `select!`, `cancel_preload`
-        // aborting the task) takes only the caller's receiver; the request stays ours.
-        // Serving it spends real tokens on nobody and, since only the front is ever served,
-        // blocks every live request behind it. Checked each pass, it can die at any tick.
-        if front.reply.is_closed() {
-            queue.pop_front();
-            continue;
-        }
-        let bite = (front.remaining as f64).min(bucket.burst) as u32;
-        if bucket.try_consume(bite) {
-            front.remaining -= bite;
-            if front.remaining == 0 {
-                let req = queue.pop_front().unwrap();
-                *bytes_acc += req.bytes as u64;
-                let _ = req.reply.send(());
-            }
-        } else {
-            break; // Not enough tokens this tick
-        }
-    }
 }
 
 /// Drain a queue by granting full requested amounts (ungoverned fallback).

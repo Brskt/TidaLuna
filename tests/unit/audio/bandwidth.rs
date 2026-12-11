@@ -66,7 +66,7 @@ fn a_request_the_budget_cannot_fit_is_finished_rather_than_left_part_paid() {
     let mut bucket = TokenBucket::new(1_000_000.0, 1_000_000.0);
     let mut served = 0u64;
 
-    let granted = serve_queue_capped(&mut queue, &mut bucket, &mut served, 40_000);
+    let granted = serve_queue(&mut queue, &mut bucket, &mut served, Some(40_000));
 
     assert_eq!(
         granted, 100_000,
@@ -142,11 +142,26 @@ fn a_request_that_has_not_started_waits_for_the_budget() {
     let mut bucket = TokenBucket::new(1_000_000.0, 1_000_000.0);
     let mut served = 0u64;
 
-    let granted = serve_queue_capped(&mut queue, &mut bucket, &mut served, 0);
+    let granted = serve_queue(&mut queue, &mut bucket, &mut served, Some(0));
 
     assert_eq!(granted, 0, "no budget, no start");
     assert_eq!(queue.len(), 1, "it keeps its place for the next track");
     assert!(rx.try_recv().is_err());
+}
+
+/// A body can end on an empty data frame, and its download then asks for zero bytes. Its
+/// caller waits on the reply with no timeout: a pass that left such a request unanswered
+/// parked the download and every preload queued behind it, with no error anywhere.
+#[test]
+fn a_request_for_no_bytes_is_answered() {
+    let (mut queue, mut rx) = queued_preload(0);
+    let mut bucket = TokenBucket::new(1_000_000.0, 1_000_000.0);
+    let mut served = 0u64;
+
+    serve_queue(&mut queue, &mut bucket, &mut served, Some(40_000));
+
+    assert!(rx.try_recv().is_ok(), "the download is released");
+    assert!(queue.is_empty(), "and the head of the queue is free");
 }
 
 /// The allowance is per track, and a promotion begins one: `promote_crossfade` overwrites
