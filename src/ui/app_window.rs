@@ -63,6 +63,8 @@ impl AppWindow {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
             let hwnd = self.cef.window_handle().0 as windows_sys::Win32::Foundation::HWND;
             if !hwnd.is_null() {
+                // SAFETY: `hwnd` is non-null (null would post to this thread) and no parameter
+                // carries a pointer; a stale handle only fails the post.
                 unsafe {
                     PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
                 }
@@ -78,6 +80,8 @@ impl AppWindow {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
             let hwnd = self.cef.window_handle().0 as windows_sys::Win32::Foundation::HWND;
             if !hwnd.is_null() {
+                // SAFETY: `hwnd` is non-null (null would post to this thread) and no parameter
+                // carries a pointer; a stale handle only fails the post.
                 unsafe {
                     PostMessageW(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
                 }
@@ -93,6 +97,8 @@ impl AppWindow {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
             let hwnd = self.cef.window_handle().0 as windows_sys::Win32::Foundation::HWND;
             if !hwnd.is_null() {
+                // SAFETY: `hwnd` is non-null (null would post to this thread) and no parameter
+                // carries a pointer; a stale handle only fails the post.
                 unsafe {
                     PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
                 }

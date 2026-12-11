@@ -25,6 +25,9 @@ unsafe extern "system" fn frameless_subclass_proc(
     use windows_sys::Win32::UI::Shell::DefSubclassProc;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    // SAFETY: comctl32 calls this on the window's thread with its own arguments, forwarded as
+    // they came. WM_NCCALCSIZE is sent by the system, and with `wparam` set its `lparam` is that
+    // call's NCCALCSIZE_PARAMS; the shared borrow ends before DefWindowProcW writes through it.
     unsafe {
         // Our restore-from-minimize hide/show recreates the taskbar button, wiping
         // its thumb toolbar; re-add the buttons when the taskbar signals recreation.
@@ -42,6 +45,8 @@ unsafe extern "system" fn frameless_subclass_proc(
                 if IsZoomed(hwnd) != 0 {
                     use windows_sys::Win32::Graphics::Gdi::*;
                     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    // MONITORINFO is plain integers, all zero valid; `cbSize` is set before the
+                    // call, which fails (0) on a null monitor.
                     let mut mi: MONITORINFO = core::mem::zeroed();
                     mi.cbSize = core::mem::size_of::<MONITORINFO>() as u32;
                     if GetMonitorInfoW(monitor, &mut mi) != 0 {
@@ -215,6 +220,9 @@ wrap_window_delegate! {
                 use windows_sys::Win32::UI::WindowsAndMessaging::*;
                 let hwnd = window.window_handle().0 as *mut core::ffi::c_void;
                 if !hwnd.is_null() {
+                    // SAFETY: runs on the UI thread that created the window, as subclassing
+                    // requires; only integers are passed besides the proc, whose signature is
+                    // SUBCLASSPROC. The null insert-after is ignored under SWP_NOZORDER.
                     unsafe {
                         let style = GetWindowLongPtrW(hwnd as _, GWL_STYLE) as u32;
                         let style = (style & !WS_POPUP)

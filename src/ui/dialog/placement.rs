@@ -4,10 +4,12 @@ use cef::*;
 #[cfg(target_os = "windows")]
 unsafe fn dip_scale(hwnd: windows_sys::Win32::Foundation::HWND) -> f64 {
     use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSX, ReleaseDC};
-    // SAFETY: hwnd is a valid window handle obtained from CEF's window_handle()
+    // SAFETY: no pointer is passed; a stale handle makes GetDC return null, checked below.
     let dc = unsafe { GetDC(hwnd) };
     let dpi = if !dc.is_null() {
+        // SAFETY: `dc` is the non-null DC GetDC returned on this thread, not yet released.
         let d = unsafe { GetDeviceCaps(dc, LOGPIXELSX as i32) };
+        // SAFETY: the same window and DC GetDC paired, released once, on the thread that got it.
         unsafe { ReleaseDC(hwnd, dc) };
         d
     } else {
@@ -48,9 +50,11 @@ pub(super) fn center_on_parent(window: &mut Window, dialog_w: i32, dialog_h: i32
         right: 0,
         bottom: 0,
     };
+    // SAFETY: `rect` is a local RECT borrowed for this call alone; a stale handle fails (0).
     if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
         return false;
     }
+    // SAFETY: `dip_scale` gets and releases its DC on this thread, the one calling it.
     let scale = unsafe { dip_scale(hwnd) };
     let parent_x = (rect.left as f64 / scale) as i32;
     let parent_y = (rect.top as f64 / scale) as i32;
@@ -58,6 +62,7 @@ pub(super) fn center_on_parent(window: &mut Window, dialog_w: i32, dialog_h: i32
     let parent_h = ((rect.bottom - rect.top) as f64 / scale) as i32;
 
     // Get monitor work area in DIP
+    // SAFETY: no pointer is passed; a null monitor is refused below.
     let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if hmonitor.is_null() {
         return false;
@@ -78,6 +83,8 @@ pub(super) fn center_on_parent(window: &mut Window, dialog_w: i32, dialog_h: i32
         },
         dwFlags: 0,
     };
+    // SAFETY: `hmonitor` is non-null and `mi` a local MONITORINFO whose `cbSize` is set, as
+    // GetMonitorInfoW requires.
     if unsafe { GetMonitorInfoW(hmonitor, &mut mi) } == 0 {
         return false;
     }
