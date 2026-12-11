@@ -481,6 +481,99 @@ async fn a_load_adopts_a_staging_download_before_its_head_lands() {
     preload_state().reset();
 }
 
+/// The staging's head deadline and a load's adoption race for one buffer. The staging cancelled
+/// its token before asking whether the slot was still its own: a load that had adopted the
+/// buffer lost its download and fetched the track again. The verdict now comes under the lock.
+#[tokio::test]
+async fn a_staging_deadline_after_an_adoption_leaves_the_download_running() {
+    let _serialised = PRELOAD_TESTS.lock().await;
+    let track = staged("https://cdn.invalid/media/track-a.flac?token=STAGED");
+    let publish = |cancel: &CancellationToken| {
+        let (buffer, _writer) = crate::player::buffer::RamBuffer::new_for_test(1_000_000);
+        let mut state = preload_state();
+        let attempt = state
+            .claim(&track, crate::player::current_gen())
+            .expect("nothing is staged, so the claim is granted");
+        assert!(state.arm_download(attempt, cancel.clone()));
+        assert!(state.publish(attempt, &track, buffer));
+        attempt
+    };
+
+    let cancel = CancellationToken::new();
+    let attempt = publish(&cancel);
+    let adopted = take_preloaded_if_match(&track)
+        .await
+        .expect("a load adopts the published buffer");
+    preload_state().abandon(attempt, &cancel);
+    assert!(
+        !cancel.is_cancelled(),
+        "the staging's deadline stopped a download the load had already adopted"
+    );
+    drop(adopted);
+
+    let cancel = CancellationToken::new();
+    let attempt = publish(&cancel);
+    preload_state().abandon(attempt, &cancel);
+    assert!(
+        cancel.is_cancelled(),
+        "with no adoption, the deadline still stops its own download"
+    );
+
+    preload_state().reset();
+}
+
+/// An adoption also ends the staging task. Left running, it kept waiting on the buffer beside the
+/// load and took the one wake-up the load was waiting for: the load then slept to its own
+/// deadline. A handle the staging installs after the adoption is stopped as well.
+#[tokio::test]
+async fn an_adoption_ends_the_staging_task() {
+    let _serialised = PRELOAD_TESTS.lock().await;
+    let track = staged("https://cdn.invalid/media/track-a.flac?token=STAGED");
+    let (buffer, _writer) = crate::player::buffer::RamBuffer::new_for_test(1_000_000);
+    let attempt = {
+        let mut state = preload_state();
+        let attempt = state
+            .claim(&track, crate::player::current_gen())
+            .expect("nothing is staged, so the claim is granted");
+        assert!(state.publish(attempt, &track, buffer));
+        attempt
+    };
+    // A task that never ends by itself: its sentinel drops only when the task is stopped.
+    let staging_task = || {
+        let (sentinel, watched) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _sentinel = sentinel;
+            std::future::pending::<()>().await;
+        });
+        (handle, watched)
+    };
+    let stopped = |watched: tokio::sync::oneshot::Receiver<()>| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), watched)
+            .await
+            .is_ok()
+    };
+
+    let (handle, watched) = staging_task();
+    preload_state().install_task(attempt, handle);
+    let adopted = take_preloaded_if_match(&track)
+        .await
+        .expect("a load adopts the published buffer");
+    assert!(
+        stopped(watched).await,
+        "the staging task outlived the adoption of its buffer"
+    );
+
+    let (late, watched) = staging_task();
+    preload_state().install_task(attempt, late);
+    assert!(
+        stopped(watched).await,
+        "a handle installed after the adoption was kept"
+    );
+
+    drop(adopted);
+    preload_state().reset();
+}
+
 /// The stamp says WHEN a record was staged and never WHO the load it answers to belongs to.
 ///
 /// A preload the renderer issues AFTER a Connect load has taken over stamps itself with that

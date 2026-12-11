@@ -234,11 +234,13 @@ impl PreloadState {
     /// would adopt it and wait on bytes that can never come. `next` survives, the track still
     /// being the one that comes after this one. Only the slot goes: `download_cancel` is spent
     /// rather than stale, and erasing it would erase the one record of a download to stop.
-    fn abandon(&mut self, attempt: u64) {
-        if attempt != self.attempt {
-            return;
+    ///
+    /// `cancel` stops the download only when the slot was still this attempt's, decided here
+    /// under the lock: a load that adopted the buffer first owns that download from then on.
+    fn abandon(&mut self, attempt: u64, cancel: &CancellationToken) {
+        if attempt == self.attempt && self.data.take().is_some() {
+            cancel.cancel();
         }
-        self.data = None;
     }
 
     /// Stop and forget whatever the current attempt owns, parking any complete ciphertext.
@@ -382,20 +384,10 @@ impl PreloadState {
         if self.data.as_ref().is_some_and(|staged| {
             crate::player::canonical_track_id(&staged.track.url) == committed_id
         }) {
-            // Taken rather than cleared, because the buffer has to be in hand to hand its
-            // download over. Its bytes are the listener's from here: they are charged to the
-            // playback bucket, where the fixed preload rate sits below what a hi-res track
-            // needs to stay fed, and a reconnect reads the credential `CURRENT_TRACK` carries.
-            if let Some(staged) = self.data.take() {
-                staged.buffer.adopt_as_playback();
-            }
-            self.staging_id = None;
-            // The download feeding those bytes is no longer ours to stop. A staged buffer is
-            // published while it is still filling; the track being committed here is playing
-            // from a download that must run to the end of the file: cancelling it on the next
-            // preload kills the audio of the track now playing, two minutes in. Clearing this
-            // copy strands nothing: the buffer carries the same token.
-            self.download_cancel = None;
+            // Its bytes are the listener's from here: they are charged to the playback bucket,
+            // where the fixed preload rate sits below what a hi-res track needs to stay fed,
+            // and a reconnect reads the credential `CURRENT_TRACK` carries.
+            self.hand_over_to_playback();
         }
         if self
             .next
@@ -468,16 +460,26 @@ impl PreloadState {
             return None;
         }
         self.next = None;
+        self.hand_over_to_playback()
+    }
+
+    /// Give the staged bytes to the playback, with everything of the attempt that served them.
+    ///
+    /// The staging task goes too, and its attempt with it: left running, it took the wake-up the
+    /// load waited for, and its deadline cancelled the download the load had adopted.
+    fn hand_over_to_playback(&mut self) -> Option<PreloadedTrack> {
+        let staged = self.data.take()?;
+        staged.buffer.adopt_as_playback();
         self.staging_id = None;
-        // Handed over with the buffer, for the same reason as in `commit`: the caller is about
-        // to play these bytes and the rest of them are still arriving. Clearing this copy
-        // strands nothing: the buffer carries the same token.
+        // No longer ours to stop: the buffer is published while still filling, and the track now
+        // playing needs this download to reach the end of the file. Clearing this copy strands
+        // nothing, the buffer carrying the same token.
         self.download_cancel = None;
-        let taken = self.data.take();
-        if let Some(staged) = taken.as_ref() {
-            staged.buffer.adopt_as_playback();
+        if let Some(task) = self.task.take() {
+            task.abort();
         }
-        taken
+        self.attempt += 1;
+        Some(staged)
     }
 }
 
@@ -627,11 +629,8 @@ async fn stage_streaming(
             // exit leaves the slot alone. Nothing retired anything here (the download
             // ended by itself), and this task owes the cleanup the deadline owes.
             HeadStatus::Ended(cause) => {
-                // Stops no download; this one is over. It keeps `abandon`'s precondition
-                // true, which reads this token as spent rather than as still naming
-                // something to stop.
-                cancel.cancel();
-                preload_state().abandon(attempt);
+                // The download is over: `abandon` takes the slot back, its cancel stopping nothing.
+                preload_state().abandon(attempt, &cancel);
                 match cause {
                     Some(cause) => crate::vprintln!(
                         "[PRELOAD] Download died at {} of {}, not staging: {cause}",
@@ -659,13 +658,12 @@ async fn stage_streaming(
             // feature already has. The download is stopped rather than left to finish:
             // uncapped, it would accumulate the whole track and compete for bandwidth with
             // the one being listened to, and none of it is recoverable anyway.
-            cancel.cancel();
             // And the slot has to go back, because it was published before this wait. A
             // buffer left standing after its download was stopped is worse than none: a load
             // would adopt it and wait on bytes that can no longer come. `next` survives: the
             // track is still the one after this, the completion path just loads it the
             // ordinary way, which is the hard cut this feature already falls back to.
-            preload_state().abandon(attempt);
+            preload_state().abandon(attempt, &cancel);
             crate::vprintln!(
                 "[PRELOAD] Head did not arrive in {}ms ({} of {}), not staging",
                 HEAD_WAIT_TIMEOUT_MS,
