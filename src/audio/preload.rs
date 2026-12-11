@@ -810,8 +810,8 @@ pub fn commit_peeked(committed: &TrackInfo) {
     // Unconditional, unlike the peeks above: this runs once per promotion and never again.
     // Skipping it on a busy lock leaves `download_cancel` naming the track that just BECAME
     // current, and the next ordinary preload cancels it, killing the download of the track
-    // being listened to. The wait is bounded by the longest critical section here, which is a
-    // handful of field writes: no holder of this lock suspends while holding it.
+    // being listened to. The wait is bounded because no holder of this lock suspends; the
+    // longest ones spawn a thread they never join, or unlink a staging file they drop.
     preload_state().commit(committed);
 }
 
