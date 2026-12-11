@@ -38,7 +38,7 @@ fn a_token_request_names_the_client_the_endpoint_reads() {
         ("grant_type=refresh_token&client_id=&client_id=b", None),
         ("grant_type=refresh_token&client_id=", None),
     ] {
-        let request = GrantRequest::parse(body).unwrap();
+        let request = GrantRequest::parse(&Form::of(body.as_bytes())).unwrap();
         assert_eq!(request.client_id(), expected, "{body}");
     }
 }
@@ -95,7 +95,7 @@ fn substituted(
     state: &crate::platform::secure_store::StoredTokenState,
     now: u64,
 ) -> Option<RefreshRewrite> {
-    GrantRequest::parse(body)
+    GrantRequest::parse(&Form::of(body.as_bytes()))
         .ok()?
         .substitute_refresh(Some(state), now)
 }
@@ -382,6 +382,12 @@ fn a_nonce_in_the_query_and_an_unreadable_body_are_held_back() {
             Fate::Withhold(TokenRefusal::Unreadable),
             "a blob, a stream or a file",
         ),
+        (
+            None,
+            &TokenBody::Oversize,
+            Fate::Withhold(TokenRefusal::Oversize),
+            "a body larger than any token request",
+        ),
         (None, &refresh, Fate::Substitute, "the SDK's refresh"),
     ] {
         assert_eq!(
@@ -420,6 +426,12 @@ fn only_the_sign_in_page_may_post_a_body_rust_does_not_rewrite() {
             &carrying,
             Fate::Withhold(TokenRefusal::NonceMisplaced),
             "a nonce in the body",
+        ),
+        (
+            None,
+            &TokenBody::Oversize,
+            Fate::Withhold(TokenRefusal::Oversize),
+            "a body too large to scan for a nonce",
         ),
     ] {
         assert_eq!(
@@ -517,7 +529,9 @@ fn a_code_exchange_leaves_only_naming_the_sign_in_return_held() {
 /// a code exchange names our callback exactly once, as written; any other grant is refused.
 #[test]
 fn a_grant_leaves_with_its_own_keys_and_our_callback_only() {
-    let sent = |body: &str| GrantRequest::parse(body).map(|request| pairs(&request.encode()));
+    let sent = |body: &str| {
+        GrantRequest::parse(&Form::of(body.as_bytes())).map(|request| pairs(&request.encode()))
+    };
     assert_eq!(
         sent("grant_type=refresh_token&refresh_token=r&client_id=c&scope=s&x=1&refresh_token=q"),
         Ok(vec![
@@ -594,27 +608,46 @@ fn a_grant_leaves_with_its_own_keys_and_our_callback_only() {
     );
 }
 
-/// Only one element of bytes is read; anything else CEF holds is refused, never read in part.
+/// The web-session exchange is armed only on a body Rust read: one too large to read is refused,
+/// not forwarded with the response filter armed on it.
 #[test]
-fn only_one_element_of_bytes_is_a_readable_body() {
+fn the_web_session_exchange_needs_a_body_rust_read() {
+    let route = AuthRoute::WebSessionCredentials;
+    for (body, expected) in [
+        (TokenBody::Bytes(b"{}".to_vec()), Ok(())),
+        (TokenBody::Oversize, Err(TokenRefusal::Oversize)),
+        (TokenBody::Unreadable, Err(TokenRefusal::Unreadable)),
+        (TokenBody::Absent, Err(TokenRefusal::Unreadable)),
+    ] {
+        assert_eq!(route_body(route, &body), expected);
+    }
+}
+
+/// Only one element of bytes is read, up to the cap; anything else CEF holds is refused, never
+/// read in part.
+#[test]
+fn only_one_element_of_bytes_within_the_cap_is_a_readable_body() {
     let bytes = Some(PostdataelementType::BYTES);
-    for (excluded, kinds, expected) in [
-        (false, vec![], BodyLayout::Absent),
-        (false, vec![bytes], BodyLayout::OneBytes),
-        (true, vec![bytes], BodyLayout::Unreadable),
-        (true, vec![], BodyLayout::Unreadable),
+    for (excluded, kinds, size, expected) in [
+        (false, vec![], 0, BodyLayout::Absent),
+        (false, vec![bytes], 0, BodyLayout::OneBytes),
+        (false, vec![bytes], MAX_TOKEN_BODY, BodyLayout::OneBytes),
+        (false, vec![bytes], MAX_TOKEN_BODY + 1, BodyLayout::Oversize),
+        (true, vec![bytes], 0, BodyLayout::Unreadable),
+        (true, vec![], 0, BodyLayout::Unreadable),
         (
             false,
             vec![Some(PostdataelementType::FILE)],
+            MAX_TOKEN_BODY + 1,
             BodyLayout::Unreadable,
         ),
-        (false, vec![bytes, bytes], BodyLayout::Unreadable),
-        (false, vec![None], BodyLayout::Unreadable),
+        (false, vec![bytes, bytes], 0, BodyLayout::Unreadable),
+        (false, vec![None], 0, BodyLayout::Unreadable),
     ] {
         assert_eq!(
-            body_layout(excluded, &kinds),
+            body_layout(excluded, &kinds, size),
             expected,
-            "{excluded} {kinds:?}"
+            "{excluded} {kinds:?} {size}"
         );
     }
 }

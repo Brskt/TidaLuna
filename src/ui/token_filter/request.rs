@@ -11,12 +11,18 @@ const AUTHORIZATION: &str = "Authorization";
 const CONTENT_TYPE: &str = "Content-Type";
 const PATH_SESSION_HYDRATE: &str = "/api/session/hydrate";
 
+/// The largest token body read. A legitimate one holds a 505-character code and a 128-character
+/// verifier. No protocol bounds the body: the page picks its size.
+const MAX_TOKEN_BODY: usize = 64 * 1024;
+
 /// A token-endpoint body as CEF exposes it, judged before a byte of it is read.
 pub(crate) enum TokenBody {
     /// No post data, or post data holding no element.
     Absent,
     /// One element of bytes: the form the SDK sends.
     Bytes(Vec<u8>),
+    /// One element of bytes larger than a token request ever is: never read.
+    Oversize,
     /// A blob, a stream, a file or several elements: what would leave cannot be read here.
     Unreadable,
 }
@@ -26,13 +32,18 @@ pub(crate) enum TokenBody {
 enum BodyLayout {
     Absent,
     OneBytes,
+    Oversize,
     Unreadable,
 }
 
-fn body_layout(excluded: bool, kinds: &[Option<PostdataelementType>]) -> BodyLayout {
+/// `size` is the byte count of the first element, judged only when it is the one element of bytes.
+fn body_layout(excluded: bool, kinds: &[Option<PostdataelementType>], size: usize) -> BodyLayout {
     match kinds {
         _ if excluded => BodyLayout::Unreadable,
         [] => BodyLayout::Absent,
+        [Some(kind)] if *kind == PostdataelementType::BYTES && size > MAX_TOKEN_BODY => {
+            BodyLayout::Oversize
+        }
         [Some(kind)] if *kind == PostdataelementType::BYTES => BodyLayout::OneBytes,
         _ => BodyLayout::Unreadable,
     }
@@ -43,6 +54,10 @@ pub(super) fn read_token_body(req: &mut Request) -> TokenBody {
         return TokenBody::Absent;
     };
     let count = post_data.element_count();
+    // Several elements are refused unread: nothing is sized by a count the page picks.
+    if count > 1 {
+        return TokenBody::Unreadable;
+    }
     let mut elements: Vec<Option<PostDataElement>> = vec![None; count];
     if count > 0 {
         post_data.elements(Some(&mut elements));
@@ -51,8 +66,15 @@ pub(super) fn read_token_body(req: &mut Request) -> TokenBody {
         .iter()
         .map(|el| el.as_ref().map(|el| el.get_type()))
         .collect();
-    match body_layout(post_data.has_excluded_elements() != 0, &kinds) {
+    // CEF asserts that only a bytes element is asked its byte count.
+    let size = elements
+        .first()
+        .and_then(Option::as_ref)
+        .filter(|el| el.get_type() == PostdataelementType::BYTES)
+        .map_or(0, |el| el.bytes_count());
+    match body_layout(post_data.has_excluded_elements() != 0, &kinds, size) {
         BodyLayout::Absent => TokenBody::Absent,
+        BodyLayout::Oversize => TokenBody::Oversize,
         BodyLayout::Unreadable => TokenBody::Unreadable,
         BodyLayout::OneBytes => {
             let Some(el) = elements.into_iter().flatten().next() else {
@@ -136,6 +158,28 @@ const CODE_KEYS: [&str; 8] = [
 /// Exactly these, each once: an extra key on the grant that mints the app token is refused.
 const CLIENT_CREDENTIALS_KEYS: [&str; 3] = ["client_id", "client_secret", "grant_type"];
 
+/// A token body's pairs, percent-decoded, in the order the page sent them: parsed once, read by
+/// every judgement of the body.
+pub(super) struct Form(Vec<(String, String)>);
+
+impl Form {
+    pub(super) fn of(body: &[u8]) -> Self {
+        Self(
+            url::form_urlencoded::parse(body)
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect(),
+        )
+    }
+
+    /// The value of `key`'s first occurrence, the one the endpoint reads.
+    fn first(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// A token request normalised by Rust: a grant it knows, each allowed key's first occurrence (the
 /// one the endpoint reads), in the order the page sent them. The page's bytes never leave: Rust
 /// encodes this.
@@ -145,21 +189,9 @@ pub(crate) struct GrantRequest {
 }
 
 impl GrantRequest {
-    pub(crate) fn parse(body: &str) -> Result<Self, TokenRefusal> {
-        let all: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let mut firsts: Vec<(String, String)> = Vec::new();
-        for (key, value) in &all {
-            if !firsts.iter().any(|(seen, _)| seen == key) {
-                firsts.push((key.clone(), value.clone()));
-            }
-        }
-        let grant_type = firsts
-            .iter()
-            .find(|(k, _)| k == "grant_type")
-            .map(|(_, v)| v.as_str());
-        let grant = RequestedGrant::of(grant_type);
+    pub(crate) fn parse(form: &Form) -> Result<Self, TokenRefusal> {
+        let all = &form.0;
+        let grant = RequestedGrant::of(form.first("grant_type"));
         let allowed: &[&str] = match grant {
             RequestedGrant::Refresh | RequestedGrant::UpdateClient => &REFRESH_KEYS,
             RequestedGrant::AuthorizationCode => {
@@ -182,11 +214,15 @@ impl GrantRequest {
             }
             RequestedGrant::Other => return Err(TokenRefusal::UnknownGrant),
         };
-        firsts.retain(|(key, _)| allowed.contains(&key.as_str()));
-        Ok(Self {
-            grant,
-            pairs: firsts,
-        })
+        // Filtered before the first-occurrence pass: that pass then scans at most `allowed`, not
+        // every key the page sent.
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(allowed.len());
+        for (key, value) in all {
+            if allowed.contains(&key.as_str()) && !pairs.iter().any(|(seen, _)| seen == key) {
+                pairs.push((key.clone(), value.clone()));
+            }
+        }
+        Ok(Self { grant, pairs })
     }
 
     fn first(&self, key: &str) -> Option<&str> {
@@ -353,6 +389,7 @@ impl RequestedGrant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokenRefusal {
     Unreadable,
+    Oversize,
     NotUtf8,
     ControlByte,
     NonceMisplaced,
@@ -371,6 +408,7 @@ impl std::fmt::Display for TokenRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Unreadable => "its body is not one element of bytes",
+            Self::Oversize => "its body is larger than a token request ever is",
             Self::NotUtf8 => "its body is not UTF-8",
             Self::ControlByte => "its body holds a control byte",
             Self::UnknownGrant => "it asks for a grant TIDAL's app never sends",
@@ -414,14 +452,9 @@ pub(crate) enum TokenFate {
 /// `refresh_token` of a refresh may carry one, which is then resolved, emptied or held back. What
 /// leaves is always Rust's own encoding of a grant it knows.
 pub(crate) fn decide(body: &[u8], ts: Option<&StoredTokenState>, now: u64) -> TokenFate {
-    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body)
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let grant_type = pairs
-        .iter()
-        .find(|(k, _)| k == "grant_type")
-        .map(|(_, v)| v.as_str());
-    let exit = RequestedGrant::of(grant_type).sdk_exit();
+    let form = Form::of(body);
+    let pairs = &form.0;
+    let exit = RequestedGrant::of(form.first("grant_type")).sdk_exit();
     let carrier = exit
         .and(pairs.iter().position(|(k, _)| k == "refresh_token"))
         .filter(|&i| is_opaque(&pairs[i].1));
@@ -437,7 +470,7 @@ pub(crate) fn decide(body: &[u8], ts: Option<&StoredTokenState>, now: u64) -> To
     if text.bytes().any(|b| b < 0x20) {
         return TokenFate::Withhold(TokenRefusal::ControlByte);
     }
-    let request = match GrantRequest::parse(text) {
+    let request = match GrantRequest::parse(&form) {
         Ok(request) => request,
         Err(why) => return TokenFate::Withhold(why),
     };
@@ -486,6 +519,7 @@ pub(crate) fn route_body(route: AuthRoute, body: &TokenBody) -> Result<(), Token
         (AuthRoute::WebSessionLogout | AuthRoute::Profile, TokenBody::Absent) => Ok(()),
         (AuthRoute::WebSessionLogout | AuthRoute::Profile, _) => Err(TokenRefusal::UnexpectedBody),
         (AuthRoute::WebSessionCredentials, TokenBody::Bytes(_)) => Ok(()),
+        (AuthRoute::WebSessionCredentials, TokenBody::Oversize) => Err(TokenRefusal::Oversize),
         (AuthRoute::WebSessionCredentials, _) => Err(TokenRefusal::Unreadable),
         (AuthRoute::TokenGrant | AuthRoute::LoginPage, _) => Ok(()),
         (AuthRoute::NotAuth | AuthRoute::Refused, _) => Err(TokenRefusal::NoRoute),
@@ -514,6 +548,8 @@ fn fate_of(
         (TokenSender::SignInPage, TokenBody::Bytes(bytes)) if any_pair_carries_a_nonce(bytes) => {
             TokenFate::Withhold(TokenRefusal::NonceMisplaced)
         }
+        // Unread, it could carry a nonce: never sent as it came.
+        (_, TokenBody::Oversize) => TokenFate::Withhold(TokenRefusal::Oversize),
         (TokenSender::SignInPage, _) => TokenFate::SignInPageAsSent,
         (TokenSender::App, TokenBody::Bytes(bytes)) => decide(bytes, ts, now),
         (TokenSender::App, TokenBody::Absent | TokenBody::Unreadable) => {

@@ -27,7 +27,7 @@ fn body_size(
 
 /// Only bytes elements carry anything here: CEF hands a scheme handler a `Blob` or stream body as
 /// an empty element list, which is why the page posts a typed array. Kept apart from
-/// `token_filter`'s reader, which has no cap and must keep answering as it does.
+/// `token_filter`'s reader, which takes exactly one element and reads an empty one as a body.
 pub(super) fn read_capped_body(
     request: &mut Request,
     max: usize,
