@@ -379,15 +379,29 @@ impl PreloadState {
     /// the signed url being a credential rather than an identity: a copy re-staged under a fresh
     /// url left the name standing while its bytes were spent. A different next track has a
     /// different canonical id and is still left alone.
-    fn commit(&mut self, committed: &TrackInfo) {
+    ///
+    /// `read` is the buffer the promoted fade decodes, and only that stream is handed over. Any
+    /// other staging of the track has no reader left (the fade read a copy off disk, or never saw
+    /// a restage) and is retired: handed over, its download ran to the end of the file unread.
+    fn commit(&mut self, committed: &TrackInfo, read: &crate::player::buffer::RamBuffer) {
         let committed_id = crate::player::canonical_track_id(&committed.url);
-        if self.data.as_ref().is_some_and(|staged| {
-            crate::player::canonical_track_id(&staged.track.url) == committed_id
-        }) {
-            // Its bytes are the listener's from here: they are charged to the playback bucket,
-            // where the fixed preload rate sits below what a hi-res track needs to stay fed,
-            // and a reconnect reads the credential `CURRENT_TRACK` carries.
-            self.hand_over_to_playback();
+        let stages_it = self.staging_id.as_deref() == Some(committed_id)
+            || self.data.as_ref().is_some_and(|staged| {
+                crate::player::canonical_track_id(&staged.track.url) == committed_id
+            });
+        if stages_it {
+            if self
+                .data
+                .as_ref()
+                .is_some_and(|staged| staged.buffer.is_same_stream(read))
+            {
+                // Its bytes are the listener's from here: they are charged to the playback
+                // bucket, where the fixed preload rate sits below what a hi-res track needs to
+                // stay fed, and a reconnect reads the credential `CURRENT_TRACK` carries.
+                self.hand_over_to_playback();
+            } else {
+                self.reset();
+            }
         }
         if self
             .next
@@ -805,14 +819,14 @@ pub fn bind_fade(
 /// committed to playing it.
 ///
 /// Both halves key on the canonical id; see [`PreloadState::commit`] for why the name cannot
-/// key on the signed url.
-pub fn commit_peeked(committed: &TrackInfo) {
+/// key on the signed url, and for `read`, the buffer the fade decodes.
+pub fn commit_peeked(committed: &TrackInfo, read: &crate::player::buffer::RamBuffer) {
     // Unconditional, unlike the peeks above: this runs once per promotion and never again.
     // Skipping it on a busy lock leaves `download_cancel` naming the track that just BECAME
     // current, and the next ordinary preload cancels it, killing the download of the track
     // being listened to. The wait is bounded because no holder of this lock suspends; the
     // longest ones spawn a thread they never join, or unlink a staging file they drop.
-    preload_state().commit(committed);
+    preload_state().commit(committed, read);
 }
 
 /// The staged bytes were handed to a decoder and it gave up on them. Drop the copy and

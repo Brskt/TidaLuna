@@ -391,6 +391,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.decode_handle = state.handle.take();
         self.decode_reader_cancel = Some(state.reader_cancel);
         self.decoded_samples = state.decoded;
+        // Kept for `commit_peeked`, which hands a staged download over only when the fade read it.
+        let read = state.buffer.clone();
         self.set_current_buffer(state.buffer);
 
         // The clock is deliberately NOT rebased here. Only the tick that swapped the rings
@@ -465,7 +467,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // was cancelled afterwards left the completion path with nothing to advance
         // to. Both fields clear on identity inside; a DIFFERENT track staged during the
         // overlap keeps its bytes (it revokes the fade; only a swap beating that lands here).
-        crate::audio::preload::commit_peeked(&state.next.track);
+        crate::audio::preload::commit_peeked(&state.next.track, &read);
 
         if let Some(snapshot) = state.media_format {
             self.last_media_format = Some(snapshot);

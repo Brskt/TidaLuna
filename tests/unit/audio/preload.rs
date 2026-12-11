@@ -176,9 +176,10 @@ async fn committing_spares_a_staged_record_that_names_another_track() {
         buffer: crate::player::buffer::RamBuffer::from_complete(Vec::new()),
     });
 
-    commit_peeked(&staged(
-        "https://cdn.invalid/media/track-a.flac?token=COMMITTED",
-    ));
+    commit_peeked(
+        &staged("https://cdn.invalid/media/track-a.flac?token=COMMITTED"),
+        &crate::player::buffer::RamBuffer::from_complete(Vec::new()),
+    );
 
     assert_eq!(
         PRELOAD_STATE
@@ -191,14 +192,16 @@ async fn committing_spares_a_staged_record_that_names_another_track() {
         "committing one track spent the bytes staged for a different one"
     );
 
+    let restaged = crate::player::buffer::RamBuffer::from_complete(Vec::new());
     PRELOAD_STATE.lock().unwrap_or_else(|e| e.into_inner()).data = Some(PreloadedTrack {
         track: staged("https://cdn.invalid/media/track-b.flac?token=STAGED&exp=1"),
-        buffer: crate::player::buffer::RamBuffer::from_complete(Vec::new()),
+        buffer: restaged.clone(),
     });
 
-    commit_peeked(&staged(
-        "https://cdn.invalid/media/track-b.flac?token=FRESH&exp=2",
-    ));
+    commit_peeked(
+        &staged("https://cdn.invalid/media/track-b.flac?token=FRESH&exp=2"),
+        &restaged,
+    );
 
     assert!(
         PRELOAD_STATE
@@ -945,14 +948,73 @@ async fn committing_spends_the_name_however_the_url_was_signed() {
         "https://cdn.invalid/media/track-a.flac?token=STAGED&exp=1",
     ));
 
-    commit_peeked(&staged(
-        "https://cdn.invalid/media/track-a.flac?token=FRESH&exp=2",
-    ));
+    commit_peeked(
+        &staged("https://cdn.invalid/media/track-a.flac?token=FRESH&exp=2"),
+        &crate::player::buffer::RamBuffer::from_complete(Vec::new()),
+    );
 
     assert!(
         preload_state().staged_next().is_none(),
         "the name outlived the track it names, and the readers act on it"
     );
+    preload_state().reset();
+}
+
+/// A promotion hands over only the stream its fade decoded. A fade that read the track off disk
+/// left the staging of that same track handed to playback unread, its download running to the end
+/// of the file. The stream the fade does read keeps its download: the track now audible needs it.
+#[tokio::test]
+async fn a_promotion_hands_over_only_the_stream_its_fade_read() {
+    let _serialised = PRELOAD_TESTS.lock().await;
+    let track = staged("https://cdn.invalid/media/track-a.flac?token=STAGED");
+    // The writer stays bound: dropping it would finish the buffer.
+    let stage = |cancel: &CancellationToken, publish: bool| {
+        let (buffer, writer) = crate::player::buffer::RamBuffer::new(
+            1_000_000,
+            DownloadOwner::Preload,
+            cancel.clone(),
+            GovernorHandle::ungoverned(),
+        );
+        let mut state = preload_state();
+        let attempt = state
+            .claim(&track, crate::player::current_gen())
+            .expect("nothing is staged, so the claim is granted");
+        assert!(state.arm_download(attempt, cancel.clone()));
+        if publish {
+            assert!(state.publish(attempt, &track, buffer.clone()));
+        }
+        (attempt, buffer, writer)
+    };
+    let off_disk = crate::player::buffer::RamBuffer::from_complete(Vec::new());
+
+    let cancel = CancellationToken::new();
+    let (_, read, writer) = stage(&cancel, true);
+    commit_peeked(&track, &read);
+    assert!(
+        !cancel.is_cancelled(),
+        "the promotion stopped the download of the track it made audible"
+    );
+    assert_eq!(
+        writer.owner(),
+        DownloadOwner::Playback,
+        "the audible track's download stayed on the preload bucket"
+    );
+
+    // Published, then still in flight: neither has a reader once the fade read the disk copy.
+    for publish in [true, false] {
+        let cancel = CancellationToken::new();
+        let (attempt, buffer, _writer) = stage(&cancel, publish);
+        commit_peeked(&track, &off_disk);
+        assert!(
+            cancel.is_cancelled(),
+            "a staging the fade never read kept its download"
+        );
+        assert!(
+            !preload_state().publish(attempt, &track, buffer),
+            "a staging the promotion retired published afterwards"
+        );
+    }
+
     preload_state().reset();
 }
 
