@@ -82,8 +82,7 @@ async fn ask(from: String, to: String, moves: Vec<StoreMove>) {
     let _turn = ASKING.lock().await;
     let answer = crate::ui::store_move_dialog::show_store_move_dialog(&from, &to, &moves)
         .await
-        .ok()
-        .flatten();
+        .unwrap_or(crate::ui::store_move_dialog::MoveReply::Closed);
     let settled =
         super::jsrt::in_section(Entry::Owed, move |pass| settle(pass, &to, moves, answer)).await;
     if let Err(e) = settled {
@@ -94,13 +93,19 @@ async fn ask(from: String, to: String, moves: Vec<StoreMove>) {
 /// Move re-keys the plugins with their storage and loads them at the new url; Cancel turns them
 /// off. No answer (closed, or never shown) loads them where they were, asked again next launch.
 /// A plugin the user enabled again meanwhile runs under its old url: it stays there.
-fn settle(pass: &PassGuard, to: &str, moves: Vec<StoreMove>, answer: Option<bool>) {
+fn settle(
+    pass: &PassGuard,
+    to: &str,
+    moves: Vec<StoreMove>,
+    answer: crate::ui::store_move_dialog::MoveReply,
+) {
+    use crate::ui::store_move_dialog::MoveReply;
     let db = crate::state::db();
     let (moves, live): (Vec<StoreMove>, Vec<StoreMove>) =
         moves.into_iter().partition(|m| is_unloaded(&m.from));
     let mut resume = Vec::new();
     match answer {
-        Some(true) => {
+        MoveReply::Move => {
             let applied = {
                 let moves = moves.clone();
                 db.call_plugins(move |pc| crate::plugins::store::apply_store_move(pc, &moves))
@@ -118,7 +123,7 @@ fn settle(pass: &PassGuard, to: &str, moves: Vec<StoreMove>, answer: Option<bool
                 }
             }
         }
-        Some(false) => {
+        MoveReply::Cancel => {
             let reason = format!("Turned off: its store moved to {to} and the move was declined");
             for m in &moves {
                 let url = m.from.clone();
@@ -131,7 +136,7 @@ fn settle(pass: &PassGuard, to: &str, moves: Vec<StoreMove>, answer: Option<bool
                 }
             }
         }
-        None => resume.extend(moves.iter().map(|m| m.from.clone())),
+        MoveReply::Closed => resume.extend(moves.iter().map(|m| m.from.clone())),
     }
     {
         let mut asking = asked();

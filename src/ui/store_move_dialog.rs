@@ -11,22 +11,33 @@ const MOVE_DENY: &str = "store-move://deny";
 const DIALOG_W: i32 = 620;
 const DIALOG_H: i32 = 520;
 
+/// The answer to a store move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveReply {
+    /// The plugins follow their store to its new address.
+    Move,
+    /// The plugins are turned off.
+    Cancel,
+    /// The window closed without a button: nothing is decided.
+    Closed,
+}
+
 /// `moves` are the rows Rust read, never what the caller said. Only a button answers: a close, by
 /// the user, another process or the app quitting, decides nothing. Callable from any thread.
 pub(crate) fn show_store_move_dialog(
     from_base: &str,
     to_base: &str,
     moves: &[StoreMove],
-) -> oneshot::Receiver<Option<bool>> {
+) -> oneshot::Receiver<MoveReply> {
     let html = build_html(from_base, to_base, moves);
-    show_dialog(html, (DIALOG_W, DIALOG_H), parse_move, None)
+    show_dialog(html, (DIALOG_W, DIALOG_H), parse_move, MoveReply::Closed)
 }
 
-fn parse_move(url: &str) -> Option<Option<bool>> {
+fn parse_move(url: &str) -> Option<MoveReply> {
     if url.starts_with(MOVE_ALLOW) {
-        Some(Some(true))
+        Some(MoveReply::Move)
     } else if url.starts_with(MOVE_DENY) {
-        Some(Some(false))
+        Some(MoveReply::Cancel)
     } else {
         None
     }

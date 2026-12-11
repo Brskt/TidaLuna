@@ -6,7 +6,7 @@ use super::*;
 /// no plugin off.
 #[test]
 fn only_the_two_buttons_answer_a_store_move() {
-    assert_eq!(parse_move(MOVE_ALLOW), Some(Some(true)));
-    assert_eq!(parse_move(MOVE_DENY), Some(Some(false)));
+    assert_eq!(parse_move(MOVE_ALLOW), Some(MoveReply::Move));
+    assert_eq!(parse_move(MOVE_DENY), Some(MoveReply::Cancel));
     assert_eq!(parse_move("about:blank"), None);
 }
