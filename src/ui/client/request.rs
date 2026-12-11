@@ -77,23 +77,23 @@ wrap_request_handler! {
             );
 
             if kind == PageKind::TidalCallback {
-                let web_url = url.replacen("tidal://", &format!("https://{}/", nav::HOST_DESKTOP), 1);
-                crate::vprintln!(
-                    "[AUTH]   Intercepted tidal:// redirect -> {}",
-                    crate::util::redact_url_query(&web_url)
-                );
                 let frame_url = frame
                     .as_ref()
                     .map(|f| crate::ui::token_filter::userfree_to_string(&f.url()));
                 let main_frame = frame.as_ref().is_some_and(|f| f.is_main() != 0);
-                let proof = nav::LoginProof::observe(&web_url, frame_url.as_deref(), main_frame);
+                let nav::SignInReturn::Admitted { proof, load } =
+                    nav::SignInReturn::of(&url, frame_url.as_deref(), main_frame)
+                else {
+                    crate::vprintln!(
+                        "[AUTH]   Dropped a tidal:// navigation not sent by the sign-in page: {}",
+                        crate::util::truncate_str(&safe_url, 200)
+                    );
+                    return 1;
+                };
                 crate::vprintln!(
-                    "[AUTH]   Sign-in return {}",
-                    if proof.is_some() {
-                        "recorded"
-                    } else {
-                        "not sent by the sign-in page: no proof"
-                    }
+                    "[AUTH]   Sign-in return -> {}, {}",
+                    crate::util::redact_url_query(&load),
+                    if proof.is_some() { "recorded" } else { "no code: no proof" }
                 );
                 with_state(|state| {
                     if let Some(proof) = proof {
@@ -102,7 +102,7 @@ wrap_request_handler! {
                     if let Some(ref browser) = state.browser
                         && let Some(main_frame) = browser.main_frame()
                     {
-                        let cef_url = CefString::from(web_url.as_str());
+                        let cef_url = CefString::from(load.as_str());
                         main_frame.load_url(Some(&cef_url));
                     }
                 });

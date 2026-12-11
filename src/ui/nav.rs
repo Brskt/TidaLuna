@@ -125,15 +125,8 @@ impl LoginProof {
         frame_url: Option<&str>,
         is_main_frame: bool,
     ) -> Option<Self> {
-        let sender = Url::parse(frame_url?).ok()?;
-        let from_login = sender.scheme() == "https"
-            && matches!(HostShape::of(&sender), HostShape::Name(name) if name.is(HOST_LOGIN));
         let callback = Url::parse(callback).ok()?;
-        if !is_main_frame
-            || !from_login
-            || callback.host_str() != Some(HOST_DESKTOP)
-            || callback.path() != PATH_LOGIN_CALLBACK
-        {
+        if !sent_by_sign_in_page(frame_url, is_main_frame) || !is_our_callback(&callback) {
             return None;
         }
         let mut codes = callback.query_pairs().filter(|(key, _)| key == "code");
@@ -142,6 +135,51 @@ impl LoginProof {
                 Some(Self::of_code(&code))
             }
             _ => None,
+        }
+    }
+}
+
+/// The main frame showing a page of `login.tidal.com` itself.
+fn sent_by_sign_in_page(frame_url: Option<&str>, is_main_frame: bool) -> bool {
+    let Some(sender) = frame_url.and_then(|url| Url::parse(url).ok()) else {
+        return false;
+    };
+    is_main_frame
+        && sender.scheme() == "https"
+        && matches!(HostShape::of(&sender), HostShape::Name(name) if name.is(HOST_LOGIN))
+}
+
+fn is_our_callback(callback: &Url) -> bool {
+    callback.host_str() == Some(HOST_DESKTOP) && callback.path() == PATH_LOGIN_CALLBACK
+}
+
+/// A `tidal://` URL a page navigated to. The sign-in page's return to our callback is loaded in
+/// the main frame, an error return included. Anything else is dropped: any frame could otherwise
+/// steer the main frame to a route and query of its choosing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignInReturn {
+    /// Loaded as `load`; `proof` when it carries exactly one usable code.
+    Admitted {
+        proof: Option<LoginProof>,
+        load: String,
+    },
+    Refused,
+}
+
+impl SignInReturn {
+    pub(crate) fn of(tidal_url: &str, frame_url: Option<&str>, is_main_frame: bool) -> Self {
+        let Some(rest) = tidal_url.strip_prefix("tidal://") else {
+            return Self::Refused;
+        };
+        let load = format!("https://{HOST_DESKTOP}/{rest}");
+        let admitted = sent_by_sign_in_page(frame_url, is_main_frame)
+            && Url::parse(&load).is_ok_and(|callback| is_our_callback(&callback));
+        if !admitted {
+            return Self::Refused;
+        }
+        Self::Admitted {
+            proof: LoginProof::observe(&load, frame_url, is_main_frame),
+            load,
         }
     }
 }

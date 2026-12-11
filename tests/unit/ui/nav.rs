@@ -251,6 +251,80 @@ fn a_sign_in_return_is_recorded_only_from_the_sign_in_page_in_the_main_frame() {
     }
 }
 
+/// Only the sign-in page's return to our callback is loaded, an error return without a code
+/// included: any other frame or route would steer the main frame with a query of its choosing.
+#[test]
+fn a_tidal_return_loads_only_from_the_sign_in_page_to_our_callback() {
+    let login = Some("https://login.tidal.com/success");
+    let admitted = |load: &str, code: Option<&str>| SignInReturn::Admitted {
+        proof: code.map(LoginProof::of_code),
+        load: load.to_owned(),
+    };
+    for (url, frame, main, expected, why) in [
+        (
+            "tidal://login/auth?code=abc",
+            login,
+            true,
+            admitted("https://desktop.tidal.com/login/auth?code=abc", Some("abc")),
+            "the sign-in page's return",
+        ),
+        (
+            "tidal://login/auth?error=access_denied",
+            login,
+            true,
+            admitted(
+                "https://desktop.tidal.com/login/auth?error=access_denied",
+                None,
+            ),
+            "an error return, loaded for TIDAL to show",
+        ),
+        (
+            "tidal://login/auth?code=abc",
+            Some("https://ads.example.com/frame"),
+            false,
+            SignInReturn::Refused,
+            "a third-party iframe",
+        ),
+        (
+            "tidal://login/auth?code=abc",
+            login,
+            false,
+            SignInReturn::Refused,
+            "a subframe of the sign-in page",
+        ),
+        (
+            "tidal://login/auth?code=abc",
+            Some("https://desktop.tidal.com/"),
+            true,
+            SignInReturn::Refused,
+            "sent by the desktop page",
+        ),
+        (
+            "tidal://oauth/p/return?claimId=x&code=y",
+            login,
+            true,
+            SignInReturn::Refused,
+            "a route that acts on its query",
+        ),
+        (
+            "tidal://LOGIN/auth?code=abc",
+            login,
+            true,
+            SignInReturn::Refused,
+            "another path",
+        ),
+        (
+            "tidal:foo",
+            login,
+            true,
+            SignInReturn::Refused,
+            "no authority: nothing to load",
+        ),
+    ] {
+        assert_eq!(SignInReturn::of(url, frame, main), expected, "{why}");
+    }
+}
+
 fn u(s: &str) -> RequestUrl {
     RequestUrl::new(s.to_string())
 }
