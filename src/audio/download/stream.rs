@@ -227,58 +227,46 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
 
                     decrypt_buf.clear();
                     decrypt_buf.extend_from_slice(&chunk);
-                    match decryptor
-                        .as_ref()
-                        .map(|d| d.decrypt_in_place(&mut decrypt_buf, offset))
-                        .unwrap_or(Ok(()))
+                    if let Some(d) = &decryptor {
+                        d.decrypt_in_place(&mut decrypt_buf, offset);
+                    }
+                    offset += chunk.len() as u64;
+                    reconnect_attempts = 0; // progress made; reset the reconnect budget
+                    let written = writer.write_counted(&decrypt_buf);
+                    // `chunk` is still ciphertext: decryption ran on the copy
+                    // in `decrypt_buf`. A discarded write is skipped by both;
+                    // the file and the head stay the same bytes.
+                    if streaming_head
+                        && written
+                        && let Some(sink) = cipher_sink.take()
                     {
-                        Ok(()) => {
-                            offset += chunk.len() as u64;
-                            reconnect_attempts = 0; // progress made; reset the reconnect budget
-                            let written = writer.write_counted(&decrypt_buf);
-                            // `chunk` is still ciphertext: decryption ran on the copy
-                            // in `decrypt_buf`. A discarded write is skipped by both;
-                            // the file and the head stay the same bytes.
-                            if streaming_head
-                                && written
-                                && let Some(sink) = cipher_sink.take()
-                            {
-                                cipher_sink = sink.append(&chunk).await;
-                            }
-                            chunk_count += 1;
-                            bytes_since_restart += chunk.len() as u64;
+                        cipher_sink = sink.append(&chunk).await;
+                    }
+                    chunk_count += 1;
+                    bytes_since_restart += chunk.len() as u64;
 
-                            // Log first chunk + progress every 512KB
-                            if chunk_count == 1 {
-                                crate::vprintln3!(
-                                    "[STREAM] First chunk: {}B at {}",
-                                    chunk.len(),
-                                    format_ms(stream_start.elapsed().as_secs_f64() * 1000.0),
-                                );
-                            }
-                            if !written {
-                                crate::vprintln3!(
-                                    "[STREAM] Write DISCARDED (restart pending) at {}KB",
-                                    bytes_since_restart / 1024
-                                );
-                            }
-                            if bytes_since_restart - last_progress_bytes >= 512 * 1024 {
-                                crate::vprintln3!(
-                                    "[STREAM] Progress: {}KB in {} ({} chunks)",
-                                    bytes_since_restart / 1024,
-                                    format_ms(stream_start.elapsed().as_secs_f64() * 1000.0),
-                                    chunk_count,
-                                );
-                                last_progress_bytes = bytes_since_restart;
-                            }
-                        }
-                        Err(e) => {
-                            writer.finish_with_error(
-                                DownloadFailure::Source,
-                                format!("decrypt error: {e}"),
-                            );
-                            return;
-                        }
+                    // Log first chunk + progress every 512KB
+                    if chunk_count == 1 {
+                        crate::vprintln3!(
+                            "[STREAM] First chunk: {}B at {}",
+                            chunk.len(),
+                            format_ms(stream_start.elapsed().as_secs_f64() * 1000.0),
+                        );
+                    }
+                    if !written {
+                        crate::vprintln3!(
+                            "[STREAM] Write DISCARDED (restart pending) at {}KB",
+                            bytes_since_restart / 1024
+                        );
+                    }
+                    if bytes_since_restart - last_progress_bytes >= 512 * 1024 {
+                        crate::vprintln3!(
+                            "[STREAM] Progress: {}KB in {} ({} chunks)",
+                            bytes_since_restart / 1024,
+                            format_ms(stream_start.elapsed().as_secs_f64() * 1000.0),
+                            chunk_count,
+                        );
+                        last_progress_bytes = bytes_since_restart;
                     }
                 }
                 Some(Err(e)) => {

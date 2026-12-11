@@ -86,7 +86,7 @@ fn a_track_decrypted_in_chunks_is_the_track() {
     let key = || crate::audio::decrypt::FlacDecryptor::from_parts([7u8; 16], [3u8; 8]);
     let plain = flac_of(500);
     let mut cipher = plain.clone();
-    key().decrypt_in_place(&mut cipher, 0).unwrap();
+    key().decrypt_in_place(&mut cipher, 0);
 
     let done = staged(&dest, &cipher, 13, Some(key())).expect("the track decrypts");
 

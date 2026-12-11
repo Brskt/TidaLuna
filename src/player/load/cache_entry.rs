@@ -99,11 +99,11 @@ pub(in crate::player) fn read_cache_entry(
         Err(e) => return Err(CacheReadError::Unreadable(format!("read failed: {e}"))),
     };
 
-    // Key-side only: `new` unwraps the key ID and `decrypt_in_place` can fail solely
-    // while building the cipher from it; neither outcome depends on the disk bytes.
+    // Key-side only: `new` unwraps the key ID, the one step that can fail; its outcome does
+    // not depend on the disk bytes.
     if !key.is_empty()
-        && let Err(e) = crate::audio::decrypt::FlacDecryptor::new(key)
-            .and_then(|d| d.decrypt_in_place(&mut data, 0))
+        && let Err(e) =
+            crate::audio::decrypt::FlacDecryptor::new(key).map(|d| d.decrypt_in_place(&mut data, 0))
     {
         return Err(CacheReadError::Unreadable(format!("unusable key: {e}")));
     }

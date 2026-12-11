@@ -56,7 +56,7 @@ pub(super) fn stage(
     let mut writer: Option<Writer> = None;
     while let Some(mut chunk) = chunks.blocking_recv() {
         if let Some(decryptor) = &decryptor {
-            decryptor.decrypt_in_place(&mut chunk, offset)?;
+            decryptor.decrypt_in_place(&mut chunk, offset);
         }
         offset += chunk.len() as u64;
         if let Some(writer) = writer.as_mut() {

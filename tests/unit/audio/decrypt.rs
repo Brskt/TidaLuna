@@ -20,13 +20,13 @@ fn whole_file_decrypt_matches_streamed_chunk_decrypt() {
     let ciphertext: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
 
     let mut whole = ciphertext.clone();
-    dec.decrypt_in_place(&mut whole, 0).unwrap();
+    dec.decrypt_in_place(&mut whole, 0);
 
     let mut streamed = Vec::with_capacity(ciphertext.len());
     let mut offset = 0u64;
     for chunk in ciphertext.chunks(777) {
         let mut buf = chunk.to_vec();
-        dec.decrypt_in_place(&mut buf, offset).unwrap();
+        dec.decrypt_in_place(&mut buf, offset);
         offset += chunk.len() as u64;
         streamed.extend_from_slice(&buf);
     }

@@ -83,16 +83,15 @@ impl FlacDecryptor {
 
     /// Decrypt in-place: applies AES-128-CTR keystream directly on the mutable buffer.
     /// Avoids heap allocations - the caller's buffer IS the output.
-    pub fn decrypt_in_place(&self, data: &mut [u8], byte_offset: u64) -> anyhow::Result<()> {
+    pub fn decrypt_in_place(&self, data: &mut [u8], byte_offset: u64) {
         if data.is_empty() {
-            return Ok(());
+            return;
         }
 
         let iv = self.build_iv_for_offset(byte_offset);
 
-        type Aes128Ctr = Ctr128BE<Aes128>;
-        let mut cipher = Aes128Ctr::new_from_slices(&self.key, &iv)
-            .map_err(|e| anyhow::anyhow!("Failed to create CTR cipher: {}", e))?;
+        // Both lengths are fixed by the types: the cipher cannot refuse them.
+        let mut cipher = Ctr128BE::<Aes128>::new((&self.key).into(), (&iv).into());
 
         let block_offset = (byte_offset % 16) as usize;
         if block_offset > 0 {
@@ -102,7 +101,6 @@ impl FlacDecryptor {
         }
 
         cipher.apply_keystream(data);
-        Ok(())
     }
 }
 

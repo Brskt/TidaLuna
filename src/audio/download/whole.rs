@@ -123,7 +123,7 @@ pub(in crate::audio) async fn fetch_and_decrypt_inner(
         decrypt_buf.clear();
         decrypt_buf.extend_from_slice(&chunk);
         if let Some(ref dec) = decryptor {
-            dec.decrypt_in_place(&mut decrypt_buf, offset)?;
+            dec.decrypt_in_place(&mut decrypt_buf, offset);
         }
         offset += chunk.len() as u64;
 
