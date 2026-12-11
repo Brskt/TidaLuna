@@ -41,10 +41,10 @@ pub(crate) fn trigger_if_needed() {
 /// What the token endpoint said of a refresh token Rust sent. Read on the status and `error`
 /// alone, never on `error_description`. Only a request Rust sent reaches here: the page's own
 /// answers never decide that a session is dead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RefreshVerdict {
-    /// A 200 carrying an access token.
-    Fresh,
+    /// A 200 carrying an access token, read once here.
+    Fresh(RefreshedTokens),
     /// `400 invalid_grant`: the refresh token is dead.
     Dead,
     /// `401 invalid_client`: the token lives but not with that client. Nothing is touched: the
@@ -63,11 +63,53 @@ impl RefreshVerdict {
                 .unwrap_or("")
         };
         match (status, field("error")) {
-            (200, _) if !field("access_token").is_empty() => Self::Fresh,
+            (200, _) => json
+                .as_ref()
+                .and_then(RefreshedTokens::read)
+                .map_or(Self::Inconclusive, Self::Fresh),
             (400, "invalid_grant") => Self::Dead,
             (401, "invalid_client") => Self::ClientRefused,
             _ => Self::Inconclusive,
         }
+    }
+}
+
+/// What a 200 to a refresh carried. It holds live credentials: its `Debug` never prints them.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RefreshedTokens {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    user_id: Option<String>,
+    granted_scopes: Vec<String>,
+}
+
+impl RefreshedTokens {
+    /// `None` unless the answer carries an access token that is not empty.
+    fn read(json: &serde_json::Value) -> Option<Self> {
+        let field = |key: &str| json.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        Some(Self {
+            access_token: field("access_token").filter(|at| !at.is_empty())?,
+            refresh_token: field("refresh_token"),
+            expires_in: json.get("expires_in").and_then(|v| v.as_u64()),
+            user_id: json
+                .get("user_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.to_string()),
+            granted_scopes: field("scope")
+                .map(|s| s.split(' ').map(str::to_owned).collect())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+impl std::fmt::Debug for RefreshedTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshedTokens")
+            .field("expires_in", &self.expires_in)
+            .field("user_id", &self.user_id)
+            .field("granted_scopes", &self.granted_scopes)
+            .finish_non_exhaustive()
     }
 }
 
@@ -133,8 +175,8 @@ async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
     let status = resp.status().as_u16();
     let resp_body = resp.text().await.unwrap_or_default();
 
-    match RefreshVerdict::classify(status, &resp_body) {
-        RefreshVerdict::Fresh => {}
+    let tokens = match RefreshVerdict::classify(status, &resp_body) {
+        RefreshVerdict::Fresh(tokens) => tokens,
         RefreshVerdict::Dead => {
             end_dead_session(&sent);
             return;
@@ -152,24 +194,7 @@ async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
             );
             return;
         }
-    }
-
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&resp_body) else {
-        return;
     };
-    let field = |key: &str| json.get(key).and_then(|v| v.as_str()).map(str::to_owned);
-    let Some(at) = field("access_token") else {
-        return;
-    };
-    let new_rt = field("refresh_token");
-    let expires_in = json.get("expires_in").and_then(|v| v.as_u64());
-    let user_id = json
-        .get("user_id")
-        .and_then(|v| v.as_u64())
-        .map(|v| v.to_string());
-    let granted_scopes: Vec<String> = field("scope")
-        .map(|s| s.split(' ').map(str::to_owned).collect())
-        .unwrap_or_default();
 
     // An update in place keeps the nonces the page holds: none is minted for it. A rotation mints
     // them off the AppState lock, and skips this cycle on RNG failure.
@@ -178,7 +203,7 @@ async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
             let Some(opaque_at) = crate::ui::token_filter::generate_opaque() else {
                 return;
             };
-            let opaque_rt = match new_rt {
+            let opaque_rt = match tokens.refresh_token {
                 Some(_) => match crate::ui::token_filter::generate_opaque() {
                     Some(o) => Some(o),
                     None => return,
@@ -191,13 +216,13 @@ async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
     };
 
     let grant = crate::app_state::TokenGrant {
-        access_token: &at,
-        refresh_token: new_rt.as_deref(),
+        access_token: &tokens.access_token,
+        refresh_token: tokens.refresh_token.as_deref(),
         opaque_at: &opaque_at,
         opaque_rt: opaque_rt_new.as_deref(),
-        expires_in,
-        user_id: user_id.as_deref(),
-        granted_scopes: &granted_scopes,
+        expires_in: tokens.expires_in,
+        user_id: tokens.user_id.as_deref(),
+        granted_scopes: &tokens.granted_scopes,
         client_id: Some(&sent.client_id),
     };
     // The check lives INSIDE the closure, atomic with the writes it guards; `committed` carries its
@@ -246,7 +271,10 @@ async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
     if !committed {
         return;
     }
-    crate::vprintln!("[AUTH]   Proactive refresh complete ({} chars)", at.len());
+    crate::vprintln!(
+        "[AUTH]   Proactive refresh complete ({} chars)",
+        tokens.access_token.len()
+    );
 }
 
 /// The stored refresh token is dead: the session ends and the store is erased, then the page
