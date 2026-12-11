@@ -199,6 +199,34 @@ const CEF_DISABLED_FEATURES: &[&str] = &[
 
 const CEF_ENABLED_FEATURES: &[&str] = &["PartitionAllocMemoryReclaimer"];
 
+/// Writes `ours` into a comma-list switch and keeps what it already holds: CEF merges its own
+/// `disable-features` before calling `on_before_command_line_processing`, and a plain append
+/// replaces a switch's value.
+fn append_features(cmd: &CommandLine, switch: &str, ours: &[&str]) {
+    let name = CefString::from(switch);
+    let existing = crate::ui::token_filter::userfree_to_string(&cmd.switch_value(Some(&name)));
+    let value = CefString::from(merged_feature_list(ours, &existing).as_str());
+    // An append alone leaves the old entry in argv beside the new one.
+    cmd.remove_switch(Some(&name));
+    cmd.append_switch_with_value(Some(&name), Some(&value));
+}
+
+/// `ours` first, then each entry of `existing`, every entry once. Chromium keeps the first entry
+/// of a name: a `*Name` already on the command line must not shadow ours.
+fn merged_feature_list(ours: &[&str], existing: &str) -> String {
+    let mut merged: Vec<&str> = Vec::new();
+    for name in ours
+        .iter()
+        .copied()
+        .chain(existing.split(',').map(str::trim))
+    {
+        if !name.is_empty() && !merged.contains(&name) {
+            merged.push(name);
+        }
+    }
+    merged.join(",")
+}
+
 wrap_app! {
     pub(crate) struct TidalApp {
         renderer_router: Arc<RendererSideRouter>,
@@ -223,15 +251,8 @@ wrap_app! {
                 cmd.append_switch(Some(&name));
             }
 
-            let disable = CEF_DISABLED_FEATURES.join(",");
-            let disable_name = CefString::from("disable-features");
-            let disable_val = CefString::from(disable.as_str());
-            cmd.append_switch_with_value(Some(&disable_name), Some(&disable_val));
-
-            let enable = CEF_ENABLED_FEATURES.join(",");
-            let enable_name = CefString::from("enable-features");
-            let enable_val = CefString::from(enable.as_str());
-            cmd.append_switch_with_value(Some(&enable_name), Some(&enable_val));
+            append_features(cmd, "disable-features", CEF_DISABLED_FEATURES);
+            append_features(cmd, "enable-features", CEF_ENABLED_FEATURES);
 
             // Linux: force Chromium's "basic" password store. Otherwise OSCrypt
             // reaches for the Secret Service (gnome-libsecret/kwallet) to protect
@@ -483,3 +504,7 @@ wrap_browser_process_handler! {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/ui/app_bootstrap.rs"]
+mod tests;
