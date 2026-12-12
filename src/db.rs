@@ -388,6 +388,17 @@ fn logged_frames(conn: &Connection) -> i64 {
         .unwrap_or(0)
 }
 
+/// Removes the working files a run killed mid-repair left beside the two stores. No repair
+/// resumes one, and every repair clears its own first: only the disk is taken back. Called once
+/// the stores are open, when no other instance can be repairing them.
+pub(crate) fn clear_working_files(data_dir: &Path) {
+    for store in ["plugins.db", "settings.db"] {
+        let _ = crate::settings::clear_working_file(&crate::settings::working_file(
+            &data_dir.join(store),
+        ));
+    }
+}
+
 /// A file SQLite cannot read as a database (`CORRUPT`, `NOTADB`) is copied aside
 /// and replaced by an empty store: plugin code is fetched again, a reinstall starts disabled, and
 /// trust decisions live in settings.db. The replacement leaves a reset notice in the new store, for the

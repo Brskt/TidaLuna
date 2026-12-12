@@ -350,6 +350,10 @@ fn main() {
     // And the staged files a killed run left beside their destinations; a live one is locked.
     crate::util::staged_file::sweep_staged(&data_dir);
     crate::video::codec::sweep_staged();
+    // Its repairs ran inside the open above; another instance's may still be running.
+    if let platform::app_lock::Writers::Sole = app_lock.writers() {
+        db::clear_working_files(&data_dir);
+    }
 
     // The front files, read once here: before CEF (no CEF thread waits on the disk), and after
     // the log level, which gates the folder line below.

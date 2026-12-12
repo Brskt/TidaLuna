@@ -336,6 +336,15 @@ impl std::fmt::Display for Unguarded {
     }
 }
 
+/// Who else may write the data folder while this process runs.
+#[derive(Clone, Copy)]
+pub(crate) enum Writers {
+    /// This process alone (the instance lock is held).
+    Sole,
+    /// Another instance may be mid-write, no lock keeping it out.
+    Shared,
+}
+
 /// Held for the process lifetime; dropping it releases the lock.
 pub(crate) struct AppLock {
     #[cfg(windows)]
@@ -353,6 +362,31 @@ pub(crate) struct AppLock {
 }
 
 impl AppLock {
+    /// `Sole` only while the lock is actually held. Without it another instance may be writing
+    /// the data folder too.
+    pub(crate) fn writers(&self) -> Writers {
+        if self.is_held() {
+            Writers::Sole
+        } else {
+            Writers::Shared
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn is_held(&self) -> bool {
+        !self
+            .unserved
+            .iter()
+            .any(|unserved| matches!(unserved, Unserved::Unguarded(_)))
+    }
+
+    /// macOS takes no lock: LaunchServices keeps a URL from starting a second process, but
+    /// nothing stops a second launch made by hand.
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn is_held(&self) -> bool {
+        false
+    }
+
     /// Say what the first instance went without, once the session log is ours to write.
     ///
     /// The verdict waits on the type instead of leaving as a `verr!` where it is
