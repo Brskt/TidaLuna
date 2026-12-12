@@ -18,7 +18,39 @@ pub(crate) struct Recovered(());
     not(any(target_os = "windows", target_os = "linux")),
     expect(dead_code, reason = "macOS has no updater to hold the lock")
 )]
-pub(crate) struct UpdateInProgress;
+pub(crate) enum UpdateInProgress {
+    /// The installer, on its wizard pages: only the user ends it.
+    Installer,
+    /// The updater, which relaunches the app once done, or a holder this build cannot name.
+    Unknown,
+}
+
+impl UpdateInProgress {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn from_marker(installer_open: bool) -> Self {
+        if installer_open {
+            Self::Installer
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// What the user is told, given whether the link this launch carried was kept. Only an open
+    /// installer waits on them; the updater relaunches the app by itself.
+    pub(crate) fn notice(&self, link_kept: bool) -> Option<String> {
+        match self {
+            Self::Unknown => None,
+            Self::Installer => Some(format!(
+                "The TidaLunar installer is open. Finish or close it, then start TidaLunar again.{}",
+                if link_kept {
+                    " The link you opened will open then."
+                } else {
+                    ""
+                }
+            )),
+        }
+    }
+}
 
 /// Check for and resolve any interrupted update journal, under the install lock: a journal found
 /// with the lock free is a dead updater's. Must be called early in main(), before CEF init.
@@ -53,7 +85,15 @@ fn hold_install(
     let taken = super::install_lock::try_acquire_in(app_dir);
     match taken {
         Ok(Some(lock)) => Ok(Some(lock)),
-        Ok(None) => Err(UpdateInProgress),
+        Ok(None) => {
+            // Read with the lock's namespace let go, which this process could not open twice.
+            #[cfg(target_os = "windows")]
+            let installer_open = super::install_wizard::is_open();
+            // Only the updater takes the folder lock here; no installer runs on Linux.
+            #[cfg(target_os = "linux")]
+            let installer_open = false;
+            Err(UpdateInProgress::from_marker(installer_open))
+        }
         Err(e) => {
             crate::verr!("[UPDATER] Install lock unavailable, recovering without it: {e}");
             Ok(None)

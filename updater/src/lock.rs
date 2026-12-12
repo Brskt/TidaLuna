@@ -56,7 +56,7 @@ use windows_sys::Win32::System::Threading::{
 /// boundaries of one name and SID are one namespace. Distinct from the app's
 /// `TidaLunarApp`, which only the app touches. The installer names it too
 /// (`INSTALL_NAMESPACE` in installer/windows/tidalunar.nsi): the two must match.
-const NAMESPACE: &str = "TidaLunarInstall";
+pub(crate) const NAMESPACE: &str = "TidaLunarInstall";
 const MUTEX_LEAF: &str = "Lock";
 /// Earlier builds lock this prefix plus the SID. The installer takes the same
 /// name (`LEGACY_INSTALL_LOCK` in installer/windows/tidalunar.nsi): the two must
@@ -69,7 +69,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// The current process user: its `TOKEN_USER`, from a buffer the kernel filled
 /// for that class, and the string forms an owner check compares.
-struct CurrentUser {
+pub(crate) struct CurrentUser {
     token_user: Vec<u8>,
     sid_text: String,
     /// The owner our token stamps on what it creates, BUILTIN\Administrators
@@ -116,7 +116,7 @@ fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> 
 /// Fail-closed on the user: any failure returns Err; the caller aborts rather
 /// than fall back to a shared name that loses per-user scoping. The default
 /// owner only feeds the legacy check, which fails open.
-fn current_user() -> Result<CurrentUser> {
+pub(crate) fn current_user() -> Result<CurrentUser> {
     unsafe {
         let mut token: HANDLE = ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -166,14 +166,14 @@ fn sid_string(sid: PSID) -> Result<String> {
 /// outlives its creator while any process holds it, and ends with the last
 /// handle. One per process: a process that holds it cannot open it again
 /// (`ERROR_DUP_NAME`), so the lock is taken once per process.
-struct UserNamespace {
+pub(crate) struct UserNamespace {
     handle: HANDLE,
     descriptor: PSECURITY_DESCRIPTOR,
 }
 
 impl UserNamespace {
     /// Create-or-open, bounded by the SID in `user`.
-    fn open(user: &CurrentUser) -> Result<Self> {
+    pub(crate) fn open(user: &CurrentUser) -> Result<Self> {
         let sid = user.sid();
         let sddl = wide(&format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", user.sid_text));
         let name = wide(NAMESPACE);

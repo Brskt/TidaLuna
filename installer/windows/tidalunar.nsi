@@ -305,6 +305,12 @@ FunctionEnd
 
 Var InstallMutex
 Var LegacyInstallMutex
+Var WizardMarker
+
+; Present while the wizard pages wait on the user: an app launched meanwhile finds the install lock
+; held, and this tells it the installer holds it. Gone before the install section kills what runs
+; from $INSTDIR, and before the lock. Must match WIZARD_LEAF in src/updater/install_wizard.rs.
+!define WIZARD_MARKER "Wizard"
 
 ; .onInit runs before any UI. It takes the mutex (fail-closed on SID lookup),
 ; then discards a pending updater journal that would interfere with this
@@ -316,6 +322,10 @@ Function .onInit
   ; Kept apart for the finish page: the install section reuses $2.
   StrCpy $InstallMutex $2
   StrCpy $LegacyInstallMutex $R1
+  ; Only its existence is read. A failed create leaves 0, and an app launched meanwhile leaves in
+  ; silence.
+  System::Call 'kernel32::CreateMutexW(p r8, i 0, w "${INSTALL_NAMESPACE}\${WIZARD_MARKER}") p .r3'
+  StrCpy $WizardMarker $3
 
   ; Discard any incomplete updater transaction, keeping post-install recovery
   ; from undoing this install. Verified delete: Delete failure (AV held,
@@ -351,6 +361,13 @@ Function ReleaseInstallMutex
   mutex_released:
 FunctionEnd
 
+Function ReleaseWizardMarker
+  StrCmp $WizardMarker 0 marker_released
+    System::Call 'kernel32::CloseHandle(p $WizardMarker)'
+    StrCpy $WizardMarker 0
+  marker_released:
+FunctionEnd
+
 Function CreateDesktopShortcut
   CreateShortCut "$DESKTOP\TidaLunar.lnk" "$INSTDIR\tidalunar.exe" "" "$INSTDIR\tidalunar.exe" 0
 FunctionEnd
@@ -358,6 +375,10 @@ FunctionEnd
 Section "TidaLunar" SecMain
   SectionIn RO
   SetOutPath $INSTDIR
+
+  ; Before the kill below: a launch reading the marker after it would keep its exe and libcef
+  ; loaded behind a notice, out of the kill's reach, and the extraction could not replace them.
+  Call ReleaseWizardMarker
 
   ; 1. Stop running TidaLunar + its updater. Path-scoped via tracked .ps1
   ;    extracted to $PLUGINSDIR. taskkill /IM by image name would terminate

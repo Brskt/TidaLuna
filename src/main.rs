@@ -325,7 +325,7 @@ fn main() {
     // Locals drop in reverse: this one after the runtime declared below (tasks left past its
     // bound find the stores closed) and before `app_lock` (no second instance opens the files
     // mid-checkpoint).
-    let _close_stores = CloseStoresOnReturn;
+    let close_stores = CloseStoresOnReturn;
     // From here a quit signal flushes the queued writes before it ends the boot.
     #[cfg(unix)]
     platform::quit::signal::install();
@@ -347,14 +347,14 @@ fn main() {
     let recovered = match updater::recover_interrupted_update() {
         Ok(recovered) => recovered,
         // Booted on files the updater or the installer is replacing.
-        Err(_) => {
+        Err(holder) => {
             // Closed first: a link the channel handed over meanwhile waits in the pending slot,
             // and is newer than the command line's.
             platform::app_lock::close_channel();
             let link = ui::deep_link::take_pending()
                 .map(|target| target.to_link())
                 .or(launch_url);
-            // `None` without a link; else whether it was kept, read by the log.
+            // `None` without a link; else whether it was kept, read by the log and the notice.
             let deferred = link.map(|raw| match app_lock.writers() {
                 platform::app_lock::Writers::Sole => {
                     ui::deep_link::defer_link(&data_dir, &raw).map_err(|e| e.to_string())
@@ -369,6 +369,13 @@ fn main() {
                 Some(Err(why)) => format!(", and the link it carried is dropped: {why}"),
             };
             crate::verr!("[UPDATER] The install lock is held; this launch exits{fate}");
+            if let Some(notice) = holder.notice(matches!(deferred, Some(Ok(())))) {
+                // Let go before the notice, which stays up as long as its reader does: a launch
+                // meanwhile then shows its own instead of waiting on this one.
+                drop(close_stores);
+                drop(app_lock);
+                platform::refusal::tell(&notice);
+            }
             return;
         }
     };

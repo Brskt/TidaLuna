@@ -124,20 +124,28 @@ pub(crate) fn refuse_to_start(why: &str) -> ! {
     // A flush, not a close: past `initialize` this also runs from the panic guard, with CEF
     // threads that may still call the stores, and a call after a close panics.
     crate::platform::quit::flush_bounded();
-    if !cfg!(test) && !is_helper_process(std::env::args_os()) {
-        #[cfg(target_os = "windows")]
-        dialog(
-            why,
-            windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
-        );
-        #[cfg(target_os = "macos")]
-        alert(why);
-        #[cfg(target_os = "linux")]
-        if let Err(e) = notify(why) {
-            crate::verr!("[BOOT]   notification not delivered: {e}");
-        }
-    }
+    tell(why);
     std::process::exit(1);
+}
+
+/// Shows why this launch does not start where a desktop-launched user sees it, blocking until
+/// read on Windows and macOS. For a launch that leaves without the refusal's exit: the caller lets
+/// its locks go first, or a later launch would wait on this one for as long as the text is up.
+pub(crate) fn tell(why: &str) {
+    if cfg!(test) || is_helper_process(std::env::args_os()) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    dialog(
+        why,
+        windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+    );
+    #[cfg(target_os = "macos")]
+    alert(why);
+    #[cfg(target_os = "linux")]
+    if let Err(e) = notify(why) {
+        crate::verr!("[BOOT]   notification not delivered: {e}");
+    }
 }
 
 /// Stops a launch with no absolute UTF-8 data directory, saying why, before any

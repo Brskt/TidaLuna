@@ -7,6 +7,8 @@ mod install_lock;
 #[cfg(target_os = "windows")]
 #[path = "../../updater/src/lock.rs"]
 mod install_lock;
+#[cfg(target_os = "windows")]
+mod install_wizard;
 mod recovery;
 mod repo;
 mod staging;
