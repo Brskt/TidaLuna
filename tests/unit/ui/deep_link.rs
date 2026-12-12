@@ -181,3 +181,19 @@ fn a_launch_is_let_through_only_when_the_link_is_all_it_carries() {
         assert_eq!(classify_launch(&line(args)), expected, "{args:?}");
     }
 }
+
+/// The channel serves clicks from the moment the instance lock is taken, long before the boot
+/// delivers the link it carried: that older link replacing a click lost the click without a word.
+#[test]
+fn a_carried_link_never_replaces_one_held() {
+    let mut slot = target_for("tidal://album/2");
+
+    let lost = admit(
+        &mut slot,
+        target_for("tidal://album/1").unwrap(),
+        Arrival::Carried,
+    );
+
+    assert_eq!(slot.as_ref().map(DeepLinkTarget::route), Some("/album/2"));
+    assert_eq!(lost.as_ref().map(DeepLinkTarget::route), Some("/album/1"));
+}

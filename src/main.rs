@@ -409,9 +409,10 @@ fn main() {
         platform::app_lock::Writers::Shared => None,
     };
     let launch_url = launch_url.or(deferred);
-    // Validated and held; the startup navigation drains it in place of the home page.
+    // Validated and held; the startup navigation drains it in place of the home page. A link the
+    // channel handed over during the boot is newer, and stays.
     if let Some(raw) = &launch_url {
-        ui::deep_link::deliver(raw);
+        ui::deep_link::deliver_carried(raw);
     }
 
     // Past the subprocess early-exit and the instance lock, only the surviving

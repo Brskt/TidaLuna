@@ -265,15 +265,50 @@ static PENDING: Mutex<Option<DeepLinkTarget>> = Mutex::new(None);
 /// not try. A refused link still answers the click with a window instead of
 /// nothing at all.
 pub(crate) fn deliver(raw: &str) {
+    hold(raw, Arrival::Live);
+}
+
+/// A link this launch carried in, its command line's or the one a turned-away launch deferred:
+/// older than any the channel handed over since it opened, which it never replaces.
+pub(crate) fn deliver_carried(raw: &str) {
+    hold(raw, Arrival::Carried);
+}
+
+/// How a link reached this process, which orders it against the one held.
+enum Arrival {
+    /// Clicked while this process ran: newer than any held.
+    Live,
+    /// Brought in by the launch itself: older than any clicked since.
+    Carried,
+}
+
+/// Holds `incoming` unless it is older than the link held; returns the link that lost.
+fn admit(
+    slot: &mut Option<DeepLinkTarget>,
+    incoming: DeepLinkTarget,
+    arrival: Arrival,
+) -> Option<DeepLinkTarget> {
+    match arrival {
+        Arrival::Live => slot.replace(incoming),
+        Arrival::Carried if slot.is_some() => Some(incoming),
+        Arrival::Carried => {
+            *slot = Some(incoming);
+            None
+        }
+    }
+}
+
+fn hold(raw: &str, arrival: Arrival) {
     if let Some(target) = target_for(raw) {
         crate::vprintln!("[deep_link] accepted {}", for_log(&target));
-        // Last one wins, as a browser does with two clicked links. Saying so
-        // beats dropping the first without a word. The lock is let go before the
-        // log line: a forced end takes it, and a stderr that blocks must not hold it.
-        let replaced = PENDING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(target);
+        // Among clicks the last one wins, as a browser does with two clicked links; the loser is
+        // logged, not dropped without a word. The lock is let go before the log line: a forced
+        // end takes it, and a stderr that blocks must not hold it.
+        let replaced = admit(
+            &mut PENDING.lock().unwrap_or_else(|e| e.into_inner()),
+            target,
+            arrival,
+        );
         if let Some(replaced) = replaced {
             crate::vprintln!(
                 "[deep_link] {} superseded before it was shown",
