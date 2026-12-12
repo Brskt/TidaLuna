@@ -265,7 +265,7 @@ fn save_platform(data_dir: &Path, plaintext: &[u8]) -> Result<(), StoreError> {
     let path = data_dir.join("auth_tokens.dpapi");
     // sync_all flushes the content, durable_fs::persist the rename: a save lost to a power cut
     // would put back an older generation.
-    let mut f = tempfile::NamedTempFile::new_in(data_dir)
+    let mut f = crate::util::staged_file::stage_in(data_dir)
         .map_err(|e| StoreError::Backend(e.to_string()))?;
     f.write_all(&encrypted)
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -363,7 +363,7 @@ fn save_platform(data_dir: &Path, plaintext: &[u8]) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
 
     let path = data_dir.join("auth_tokens.json");
-    let mut f = tempfile::NamedTempFile::new_in(data_dir)
+    let mut f = crate::util::staged_file::stage_in(data_dir)
         .map_err(|e| StoreError::Backend(e.to_string()))?;
     f.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o600))

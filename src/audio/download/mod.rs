@@ -66,7 +66,7 @@ impl CipherSink {
                 Some(file) => file,
                 None => {
                     std::fs::create_dir_all(&self.dir).ok()?;
-                    tempfile::NamedTempFile::new_in(&self.dir).ok()?
+                    crate::util::staged_file::stage_in(&self.dir).ok()?
                 }
             };
             self.file.insert(file).write_all(&self.pending).ok()?;

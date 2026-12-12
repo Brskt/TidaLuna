@@ -10,7 +10,7 @@ mod install;
 mod supervisor;
 
 pub(crate) use install::{
-    load_api, persist_outlasting_holds, sha256_bytes, start_decoder, write_chain,
+    load_api, persist_outlasting_holds, sha256_bytes, start_decoder, sweep_staged, write_chain,
 };
 pub(crate) use supervisor::{
     Superseded, decoder, is_ready, note_demand, recheck, set_enabled, settled_state, start,

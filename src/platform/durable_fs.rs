@@ -57,9 +57,10 @@ pub(crate) fn persist(tmp: tempfile::NamedTempFile, dest: &Path) -> io::Result<(
         path.as_os_str().encode_wide().chain(Some(0)).collect()
     }
 
-    // Closes the handle (the move wants no open writer) and keeps the delete-on-drop: a failed
-    // move leaves no temporary file, a successful one leaves nothing for the drop to find.
-    let staged = tmp.into_temp_path();
+    // The handle stays open through the move, and its lock with it: closed first, a boot sweep
+    // could take the file in between. The delete-on-drop stays too: a failed move leaves no
+    // temporary file, a successful one leaves nothing for the drop to find.
+    let (held, staged) = tmp.into_parts();
     // SAFETY: both buffers are NUL-terminated and outlive the call.
     let moved = unsafe {
         MoveFileExW(
@@ -68,10 +69,13 @@ pub(crate) fn persist(tmp: tempfile::NamedTempFile, dest: &Path) -> io::Result<(
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     };
-    if moved == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    let result = if moved == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    drop(held);
+    result
 }
 
 /// Empties the file at `path` and syncs it: afterwards the file reads as absent to

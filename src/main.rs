@@ -347,6 +347,9 @@ fn main() {
     let recovered = updater::recover_interrupted_update();
     // Deletes what a previous run set aside or left unfinished when it quit: no scan reads those.
     updater::sweep_staging_trash();
+    // And the staged files a killed run left beside their destinations; a live one is locked.
+    crate::util::staged_file::sweep_staged(&data_dir);
+    crate::video::codec::sweep_staged();
 
     // The front files, read once here: before CEF (no CEF thread waits on the disk), and after
     // the log level, which gates the folder line below.

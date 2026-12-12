@@ -13,6 +13,7 @@ pub(crate) mod one_at_a_time;
 pub(crate) mod path_reach;
 pub(crate) mod reply;
 pub(crate) mod slot_pool;
+pub(crate) mod staged_file;
 
 /// Truncate `s` to at most `max_bytes`, snapping the end down to a UTF-8 char
 /// boundary; it never panics on multi-byte characters.

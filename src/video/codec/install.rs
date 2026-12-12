@@ -318,7 +318,7 @@ fn write_atomically(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .parent()
         .ok_or_else(|| std::io::Error::other("codec destination has no directory"))?;
     std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut tmp = crate::util::staged_file::stage_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     #[cfg(unix)]
@@ -327,6 +327,12 @@ fn write_atomically(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))?;
     }
     persist_outlasting_holds(tmp, dest)
+}
+
+/// Takes back what a killed install left in `<data_dir>/codec`. Runs at boot ahead of the
+/// supervisor, the codec switched off or not.
+pub(crate) fn sweep_staged() {
+    crate::util::staged_file::sweep_staged(&codec_dir());
 }
 
 /// Renames the synced `tmp` onto `dest`, waiting out another program that holds either for a
