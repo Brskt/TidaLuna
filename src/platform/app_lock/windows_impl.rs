@@ -60,8 +60,8 @@ const LEGACY_FOCUS_PREFIX: &str = "Global\\TidaLunarAppFocus-";
 const LINK_PIPE_PREFIX: &str = "\\\\.\\pipe\\TidaLunarAppLink-";
 
 /// Bounds one message. A longer write is refused rather than reassembled. The
-/// pipe is in message mode, and a deep link this size is not a deep link.
-const MAX_LINK: usize = 4096;
+/// pipe is in message mode.
+const MAX_LINK: usize = super::MAX_LINK;
 
 /// One slice of the budget, letting an instance that frees up early be
 /// answered early instead of after the whole of it.

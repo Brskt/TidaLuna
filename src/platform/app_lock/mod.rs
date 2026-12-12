@@ -156,6 +156,10 @@ impl Attempt {
     }
 }
 
+/// The longest link one launch hands another, over a channel or left on disk; a deep link this
+/// size is not a deep link.
+pub(crate) const MAX_LINK: usize = 4096;
+
 /// How long a second launch keeps trying before it gives the launch up: to reach
 /// the channel, and to outwait a running instance that is leaving.
 ///

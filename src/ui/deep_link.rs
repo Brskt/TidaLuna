@@ -13,11 +13,15 @@
 //! or mutate state from their query string alone, and `/login` was one.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::Mutex;
 
 use cef::*;
 use url::Url;
 
+use crate::platform::app_lock::MAX_LINK;
 use crate::ui::nav::HOST_DESKTOP;
 
 /// Registration and routing read this same constant; a packaging channel that
@@ -50,6 +54,12 @@ impl DeepLinkTarget {
     /// authority (`//album/1` names the host `album`, not a path of ours).
     pub(crate) fn route(&self) -> &str {
         &self.0[url::Position::BeforePath..]
+    }
+
+    /// Back to the `tidal://` form [`target_for`] reads; `Display` is the grafted `https` URL,
+    /// which it refuses.
+    pub(crate) fn to_link(&self) -> String {
+        format!("{SCHEME}:/{}", self.route())
     }
 }
 
@@ -300,6 +310,50 @@ pub(crate) fn report_unshown() {
             for_log(&target)
         );
     }
+}
+
+/// Where a launch turned away by an update or the installer leaves its link, in the data folder.
+const DEFERRED_LINK: &str = "deferred-link";
+
+/// Leaves `raw` for the next launch that boots (the updater's relaunch, or the user's). Call it
+/// under the instance lock, held by this process alone: the next reader takes the same lock first.
+pub(crate) fn defer_link(data_dir: &Path, raw: &str) -> io::Result<()> {
+    if raw.len() > MAX_LINK {
+        return Err(io::Error::other("longer than any link a launch carries"));
+    }
+    let mut staged = crate::util::staged_file::stage_in(data_dir)?;
+    staged.write_all(raw.as_bytes())?;
+    staged
+        .persist(data_dir.join(DEFERRED_LINK))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// The link a launch turned away left, removed once read whether or not it is used. Untrusted:
+/// it goes through [`deliver`] like a click. A regular file only (a pipe at the name would hold
+/// the boot on its read).
+pub(crate) fn take_deferred(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join(DEFERRED_LINK);
+    let kind = std::fs::symlink_metadata(&path).ok()?.file_type();
+    let mut read = Vec::new();
+    let taken = if kind.is_file() {
+        File::open(&path)
+            .and_then(|file| file.take(MAX_LINK as u64 + 1).read_to_end(&mut read))
+            .map(drop)
+    } else {
+        Err(io::Error::other("not a regular file"))
+    };
+    if let Err(e) = std::fs::remove_file(&path) {
+        crate::vprintln!("[deep_link] deferred link not removed: {e}");
+    }
+    if let Err(e) = taken {
+        crate::vprintln!("[deep_link] deferred link not read: {e}");
+        return None;
+    }
+    if read.len() > MAX_LINK {
+        return None;
+    }
+    String::from_utf8(read).ok()
 }
 
 /// Called when the browser is registered, which is the fact a navigation waits

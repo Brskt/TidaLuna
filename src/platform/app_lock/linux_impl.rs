@@ -139,7 +139,7 @@ pub(super) const FOCUS_SIGNAL: &str = "focus";
 /// Sized for a deep link rather than the 5-byte focus word. A datagram longer
 /// than this is truncated by the kernel, and the truncated remainder fails the
 /// URL rule rather than navigating somewhere unintended.
-pub(super) const MAX_SIGNAL: usize = 4096;
+pub(super) const MAX_SIGNAL: usize = super::MAX_LINK;
 
 /// How often a launch waiting for the lock tries it again: `std` has no lock
 /// wait with a deadline, and a try is one syscall.

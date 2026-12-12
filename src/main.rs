@@ -348,8 +348,27 @@ fn main() {
         Ok(recovered) => recovered,
         // Booted on files the updater or the installer is replacing.
         Err(_) => {
+            // Closed first: a link the channel handed over meanwhile waits in the pending slot,
+            // and is newer than the command line's.
             platform::app_lock::close_channel();
-            crate::verr!("[UPDATER] The install lock is held; this launch exits");
+            let link = ui::deep_link::take_pending()
+                .map(|target| target.to_link())
+                .or(launch_url);
+            // `None` without a link; else whether it was kept, read by the log.
+            let deferred = link.map(|raw| match app_lock.writers() {
+                platform::app_lock::Writers::Sole => {
+                    ui::deep_link::defer_link(&data_dir, &raw).map_err(|e| e.to_string())
+                }
+                // Without the instance lock the next boot may not be the one to read it, and the
+                // link would open at some later launch.
+                platform::app_lock::Writers::Shared => Err("another instance may run".to_owned()),
+            });
+            let fate = match &deferred {
+                None => String::new(),
+                Some(Ok(())) => ", its link kept for the next launch".to_owned(),
+                Some(Err(why)) => format!(", and the link it carried is dropped: {why}"),
+            };
+            crate::verr!("[UPDATER] The install lock is held; this launch exits{fate}");
             return;
         }
     };
@@ -383,6 +402,13 @@ fn main() {
     #[cfg(target_os = "macos")]
     install_protected(protected_bundle().as_deref(), &recovered);
 
+    // A launch turned away by an update or the installer left its link, read under the instance
+    // lock alone; a link this launch carries is newer.
+    let deferred = match app_lock.writers() {
+        platform::app_lock::Writers::Sole => ui::deep_link::take_deferred(&data_dir),
+        platform::app_lock::Writers::Shared => None,
+    };
+    let launch_url = launch_url.or(deferred);
     // Validated and held; the startup navigation drains it in place of the home page.
     if let Some(raw) = &launch_url {
         ui::deep_link::deliver(raw);
