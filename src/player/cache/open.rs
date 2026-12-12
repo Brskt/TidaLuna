@@ -219,14 +219,18 @@ impl AudioCache {
 
     /// Delete staging files orphaned by an unclean exit: they sit at the audio dir
     /// root (an indexed file always lives inside a 2-hex shard): neither the index
-    /// nor eviction can see them and they would hold disk outside the size cap.
+    /// nor eviction can see them and they would hold disk outside the size cap. A file another
+    /// instance is still downloading into is locked by its writer, and stays.
     fn sweep_orphaned_staging(audio_dir: &Path) {
         let Ok(entries) = fs::read_dir(audio_dir) else {
             return;
         };
         let mut removed = 0u32;
+        let mut untestable = crate::util::staged_file::Untestable::default();
         for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_file()) && fs::remove_file(entry.path()).is_ok()
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && crate::util::staged_file::remove_if_unheld(&entry.path())
+                    .is_ok_and(|writer| untestable.tally(writer))
             {
                 removed += 1;
             }
@@ -234,6 +238,7 @@ impl AudioCache {
         if removed > 0 {
             crate::vprintln!("[CACHE]  Removed {removed} orphaned staging file(s)");
         }
+        untestable.report(audio_dir);
     }
 
     /// A cache with no backing index, for when no location can host
