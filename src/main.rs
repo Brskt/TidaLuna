@@ -344,7 +344,15 @@ fn main() {
     }
 
     // After the log level, for its lines to reach the log; `Recovered` says what waits on it.
-    let recovered = updater::recover_interrupted_update();
+    let recovered = match updater::recover_interrupted_update() {
+        Ok(recovered) => recovered,
+        // Booted on files the updater or the installer is replacing.
+        Err(_) => {
+            platform::app_lock::close_channel();
+            crate::verr!("[UPDATER] The install lock is held; this launch exits");
+            return;
+        }
+    };
     // Deletes what a previous run set aside or left unfinished when it quit: no scan reads those.
     updater::sweep_staging_trash();
     // And the staged files a killed run left beside their destinations; a live one is locked.

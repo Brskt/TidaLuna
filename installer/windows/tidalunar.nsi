@@ -48,6 +48,9 @@ VIAddVersionKey  "LegalCopyright"  "TidaLunar contributors. Licensed under Ms-PL
 !insertmacro MUI_PAGE_LICENSE "LICENSE.txt"
 !insertmacro MUI_PAGE_INSTFILES
 
+; The files are in place by the finish page, whose Run box starts the app: the install lock goes
+; first, the app reading a held one as an update under way and exiting.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ReleaseInstallMutex
 !define MUI_FINISHPAGE_RUN "$INSTDIR\tidalunar.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Run TidaLunar"
 !define MUI_FINISHPAGE_SHOWREADME ""
@@ -300,6 +303,9 @@ FunctionEnd
   mutex_proceed:
 !macroend
 
+Var InstallMutex
+Var LegacyInstallMutex
+
 ; .onInit runs before any UI. It takes the mutex (fail-closed on SID lookup),
 ; then discards a pending updater journal that would interfere with this
 ; install, aborting when the discard is declined or leaves the file on disk.
@@ -307,6 +313,9 @@ Function .onInit
   Call GetCurrentUserSid                         ; sets $9 = SID, aborts on failure
   !insertmacro AcquireInstallMutex "Another TidaLunar installer or updater is running.$\nClick Retry once it finishes."
   ; $2 holds the owned mutex handle, $R1 the legacy one or 0; OS releases on process exit.
+  ; Kept apart for the finish page: the install section reuses $2.
+  StrCpy $InstallMutex $2
+  StrCpy $LegacyInstallMutex $R1
 
   ; Discard any incomplete updater transaction, keeping post-install recovery
   ; from undoing this install. Verified delete: Delete failure (AV held,
@@ -326,6 +335,20 @@ Function .onInit
       "Failed to discard pending update journal at $INSTDIR\.update-journal.json. Close TidaLunar and any antivirus blocker, then retry."
     Abort
   journal_clear:
+FunctionEnd
+
+; On the thread that took both in .onInit, which owns them: released, then closed.
+Function ReleaseInstallMutex
+  StrCmp $LegacyInstallMutex 0 legacy_released
+    System::Call 'kernel32::ReleaseMutex(p $LegacyInstallMutex)'
+    System::Call 'kernel32::CloseHandle(p $LegacyInstallMutex)'
+    StrCpy $LegacyInstallMutex 0
+  legacy_released:
+  StrCmp $InstallMutex 0 mutex_released
+    System::Call 'kernel32::ReleaseMutex(p $InstallMutex)'
+    System::Call 'kernel32::CloseHandle(p $InstallMutex)'
+    StrCpy $InstallMutex 0
+  mutex_released:
 FunctionEnd
 
 Function CreateDesktopShortcut

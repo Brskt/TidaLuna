@@ -2,6 +2,11 @@ mod check;
 mod download;
 mod handlers;
 mod highwater;
+#[cfg(target_os = "linux")]
+mod install_lock;
+#[cfg(target_os = "windows")]
+#[path = "../../updater/src/lock.rs"]
+mod install_lock;
 mod recovery;
 mod repo;
 mod staging;

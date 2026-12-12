@@ -12,13 +12,59 @@ use super::util::{exe_dir, is_safe_relative_path};
 /// recovery by position alone.
 pub(crate) struct Recovered(());
 
-/// Check for and resolve any interrupted update journal.
-/// Must be called early in main(), before CEF init.
-pub(crate) fn recover_interrupted_update() -> Recovered {
+/// The install lock is held, by whoever is replacing this launch's files. A journal it is still
+/// writing is not a crash to roll back.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux")),
+    expect(dead_code, reason = "macOS has no updater to hold the lock")
+)]
+pub(crate) struct UpdateInProgress;
+
+/// Check for and resolve any interrupted update journal, under the install lock: a journal found
+/// with the lock free is a dead updater's. Must be called early in main(), before CEF init.
+pub(crate) fn recover_interrupted_update() -> Result<Recovered, UpdateInProgress> {
     if let Some(app_dir) = exe_dir() {
-        recover_in(&app_dir);
+        recover_at(&app_dir)?;
     }
-    Recovered(())
+    Ok(Recovered(()))
+}
+
+fn recover_at(app_dir: &Path) -> Result<(), UpdateInProgress> {
+    let _held = hold_install(app_dir)?;
+    recover_in(app_dir);
+    Ok(())
+}
+
+/// The install lock, held through the recovery; `None` where none can be taken. A managed install
+/// has none.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn hold_install(
+    app_dir: &Path,
+) -> Result<Option<super::install_lock::InstallLock>, UpdateInProgress> {
+    if crate::util::is_managed_install() {
+        return Ok(None);
+    }
+    #[cfg(target_os = "windows")]
+    let taken = {
+        let _ = app_dir;
+        super::install_lock::try_acquire()
+    };
+    #[cfg(target_os = "linux")]
+    let taken = super::install_lock::try_acquire_in(app_dir);
+    match taken {
+        Ok(Some(lock)) => Ok(Some(lock)),
+        Ok(None) => Err(UpdateInProgress),
+        Err(e) => {
+            crate::verr!("[UPDATER] Install lock unavailable, recovering without it: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// macOS has no updater: nothing to wait out.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn hold_install(_app_dir: &Path) -> Result<Option<()>, UpdateInProgress> {
+    Ok(None)
 }
 
 /// Resolve the update journal in `app_dir`, if there is one.

@@ -19,7 +19,9 @@
 //! account can claim a `Global\` name, which rules it out as the lock: a
 //! failure on it, or a holder we cannot attribute to us, does not block.
 //!
-//! Used only by the apply transaction. The `--cleanup-stale` CLI mode
+//! Used by the apply transaction, and by the app at boot (shared with it by
+//! `#[path]`: keep this file free of anything from either crate), which reads
+//! a held lock as an apply under way. The `--cleanup-stale` CLI mode
 //! deliberately bypasses this: it's a passive helper invoked synchronously
 //! by the installer, which already holds the mutex; re-acquiring would
 //! deadlock against the caller.

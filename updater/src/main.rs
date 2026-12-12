@@ -31,6 +31,10 @@ mod process;
 #[path = "../../src/updater/repo.rs"]
 mod repo;
 
+#[cfg(target_os = "linux")]
+#[path = "../../src/updater/install_lock.rs"]
+mod install_lock;
+
 use cli::{parse_args, run_cleanup_stale};
 use download::{download_and_verify_manifest, download_file, fetch_release};
 use extract::extract_archive;
@@ -141,13 +145,28 @@ fn run() -> Result<()> {
     // Cross-process install/update mutex, in a namespace bounded by our SID; serialises
     // against an installer holding the same lock. RAII via Drop: released on
     // function return / process exit. Cleanup-mode bypasses this path entirely
-    // (see fn main).
+    // (see fn main). Taken before the app's exit is awaited and dropped before the
+    // relaunch: an app started in between reads it as an apply under way and leaves
+    // the journal alone, and the relaunched one finds it free.
     #[cfg(target_os = "windows")]
-    let _install_lock = match lock::try_acquire()? {
+    let install_lock = match lock::try_acquire()? {
         Some(lock) => lock,
         None => {
             show_error("Another TidaLunar installer is running. Update aborted.");
             bail!("install/update mutex held by another process");
+        }
+    };
+    // A filesystem that takes no lock leaves the apply unmarked, as it always was.
+    #[cfg(target_os = "linux")]
+    let install_lock = match install_lock::try_acquire_in(&args.app_dir) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            show_error("Another TidaLunar update is running. Update aborted.");
+            bail!("update lock held by another process");
+        }
+        Err(e) => {
+            say!("[updater] Update lock unavailable ({e}); applying without it");
+            None
         }
     };
 
@@ -174,6 +193,8 @@ fn run() -> Result<()> {
     if files_to_update.is_empty() {
         say!("[updater] All files already up to date");
         cleanup(&staging_dir, &args.app_dir, &[]);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        drop(install_lock);
         relaunch(&args.app_dir)?;
         return Ok(());
     }
@@ -204,6 +225,8 @@ fn run() -> Result<()> {
     cleanup(&staging_dir, &args.app_dir, &committed.files);
 
     say!("[updater] Update complete, relaunching...");
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    drop(install_lock);
     relaunch(&args.app_dir)?;
 
     Ok(())

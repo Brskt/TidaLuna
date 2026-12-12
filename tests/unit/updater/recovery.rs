@@ -144,3 +144,41 @@ fn committed_cleanup_removes_safe_backup() {
 
     assert!(!app_dir.join("app.bin.bak").exists());
 }
+
+/// An app started while the updater applies finds a pending journal. Rolled back then, the updater
+/// renames over files put back, and the journal its own failure would need is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_journal_its_updater_still_holds_is_left_to_it_and_a_dead_ones_is_rolled_back() {
+    let root = tempfile::tempdir().unwrap();
+    let app_dir = root.path();
+    let journal_path = app_dir.join(".update-journal.json");
+    let staging = app_dir.join(".update-staging");
+    fs::create_dir(&staging).unwrap();
+    fs::write(app_dir.join("app.bin"), b"new").unwrap();
+    fs::write(app_dir.join("app.bin.bak"), b"old").unwrap();
+    let pending = journal("pending", vec![jfile("app.bin", "app.bin.bak", false)]);
+    fs::write(&journal_path, serde_json::to_vec(&pending).unwrap()).unwrap();
+
+    let updater = super::super::install_lock::try_acquire_in(app_dir)
+        .unwrap()
+        .expect("no other updater holds this folder");
+    assert!(
+        super::recover_at(app_dir).is_err(),
+        "the app recovered from an apply still running"
+    );
+    assert!(journal_path.exists() && staging.exists());
+    assert_eq!(fs::read(app_dir.join("app.bin")).unwrap(), b"new");
+
+    drop(updater);
+    assert!(super::recover_at(app_dir).is_ok());
+    assert!(
+        !journal_path.exists(),
+        "a dead updater's journal outlived the recovery"
+    );
+    assert_eq!(
+        fs::read(app_dir.join("app.bin")).unwrap(),
+        b"old",
+        "a dead updater's apply was not rolled back"
+    );
+}
