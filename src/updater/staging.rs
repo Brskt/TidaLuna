@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 
 use super::util::exe_dir;
+use crate::util::staged_file::{Untestable, Writer, remove_if_unheld};
 
 const STAGING_DIR: &str = ".update-staging";
 
@@ -22,6 +23,11 @@ const TRASH_PREFIX: &str = ".update-staging.trash-";
 /// Where a download works until it is promoted to [`STAGING_DIR`]. It needs its own name: an
 /// extraction outlives its download, and under a shared name it would write into the next staging.
 const ATTEMPT_PREFIX: &str = ".update-staging.attempt-";
+
+/// Beside each attempt folder, a file its download holds locked: the sweep of another instance
+/// tells a live download from a dead one by it. Outside the folder, which an open file inside would
+/// keep Windows from renaming.
+const LOCK_SUFFIX: &str = ".lock";
 
 /// How many attempt folders may exist at once, from creation until their deletion was tried. A
 /// cancelled extraction runs to its end and each folder holds a whole tree; two leaves room for a
@@ -68,6 +74,8 @@ pub(super) struct Attempt(Arc<AttemptDir>);
 struct AttemptDir {
     app_dir: PathBuf,
     path: PathBuf,
+    lock_path: PathBuf,
+    lock: Option<fs::File>,
     slot: Option<LiveSlot>,
 }
 
@@ -98,17 +106,42 @@ impl Attempt {
 
     fn create_in(app_dir: &Path, name: &str, live: &'static AtomicUsize) -> anyhow::Result<Self> {
         let slot = LiveSlot::take(live)?;
+        let lock_path = app_dir.join(format!("{name}{LOCK_SUFFIX}"));
+        let lock = hold_attempt_lock(&lock_path).context("lock staging dir")?;
         let path = app_dir.join(name);
-        fs::create_dir(&path).context("create staging dir")?;
+        if let Err(e) = fs::create_dir(&path) {
+            let _ = fs::remove_file(&lock_path);
+            return Err(e).context("create staging dir");
+        }
         Ok(Self(Arc::new(AttemptDir {
             app_dir: app_dir.to_path_buf(),
             path,
+            lock_path,
+            lock: Some(lock),
             slot: Some(slot),
         })))
     }
 
     pub(super) fn path(&self) -> &Path {
         &self.0.path
+    }
+}
+
+/// Created before the folder, then locked, then checked still there: a sweep that took it in
+/// between shows, and this download stops rather than run unmarked. Where the filesystem takes no
+/// lock it goes on unlocked.
+fn hold_attempt_lock(path: &Path) -> io::Result<fs::File> {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) if path.exists() => Ok(file),
+        Err(std::fs::TryLockError::Error(_)) => Ok(file),
+        Ok(()) | Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::other(
+            "a sweep took the staging lock before it was held",
+        )),
     }
 }
 
@@ -127,6 +160,8 @@ impl Drop for AttemptDir {
     /// cap counts trees still on disk, not owners.
     fn drop(&mut self) {
         let path = std::mem::take(&mut self.path);
+        let lock_path = std::mem::take(&mut self.lock_path);
+        let lock = self.lock.take();
         let slot = self.slot.take();
         off_the_worker(move || {
             if let Err(e) = fs::remove_dir_all(&path)
@@ -134,6 +169,9 @@ impl Drop for AttemptDir {
             {
                 crate::verr!("[UPDATER] Unfinished staging {path:?} not deleted: {e}");
             }
+            // The deletion tried, the mark goes: whatever is left of the folder is a sweep's now.
+            let _ = fs::remove_file(&lock_path);
+            drop(lock);
             drop(slot);
         });
     }
@@ -263,8 +301,9 @@ fn finish_in(app_dir: &Path, retired: Retired, after: &str) {
     }
 }
 
-/// Deletes the trash and the unfinished downloads a previous run left in the install folder.
-/// Runs before CEF, like the recovery.
+/// Deletes the trash and the unfinished downloads a previous run left in the install folder; a
+/// download another instance still runs holds its mark, and keeps its folder. Runs before CEF,
+/// like the recovery.
 pub(crate) fn sweep_staging_trash() {
     if let Some(app_dir) = exe_dir() {
         sweep_trash_in(&app_dir);
@@ -275,19 +314,59 @@ fn sweep_trash_in(app_dir: &Path) {
     let Ok(entries) = fs::read_dir(app_dir) else {
         return;
     };
+    let mut untestable = Untestable::default();
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let is_trash = name
-            .to_str()
-            .is_some_and(|n| n.starts_with(TRASH_PREFIX) || n.starts_with(ATTEMPT_PREFIX));
-        // `file_type` does not follow a link: a link named like trash is not ours to follow.
-        if !is_trash || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
-        }
-        if let Err(e) = fs::remove_dir_all(entry.path()) {
+        };
+        // `file_type` does not follow a link: a link named like trash is not ours to follow.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let swept = if kind.is_dir() && name.starts_with(TRASH_PREFIX) {
+            fs::remove_dir_all(entry.path())
+        } else if kind.is_dir() && name.starts_with(ATTEMPT_PREFIX) {
+            sweep_attempt(app_dir, &entry.path(), &name).map(|writer| {
+                untestable.tally(writer);
+            })
+        } else if kind.is_file()
+            && name.starts_with(ATTEMPT_PREFIX)
+            && name
+                .strip_suffix(LOCK_SUFFIX)
+                .is_some_and(|folder| !app_dir.join(folder).exists())
+        {
+            // The mark of a download whose folder is gone: promoted, or deleted before a kill.
+            remove_if_unheld(&entry.path()).map(|writer| {
+                untestable.tally(writer);
+            })
+        } else {
+            continue;
+        };
+        if let Err(e) = swept {
             crate::verr!("[UPDATER] Leftover staging {name:?} not deleted: {e}");
         }
     }
+    untestable.report(app_dir);
+}
+
+/// Deletes an attempt folder whose download is over: one without its mark (made first, removed
+/// last), or one whose mark this sweep can lock. A held mark, or one that cannot be tested,
+/// keeps the folder.
+fn sweep_attempt(app_dir: &Path, folder: &Path, name: &str) -> io::Result<Writer> {
+    let lock_path = app_dir.join(format!("{name}{LOCK_SUFFIX}"));
+    let held = match fs::File::options().read(true).write(true).open(&lock_path) {
+        Ok(mark) => match Writer::from(mark.try_lock()) {
+            Writer::Gone => Some(mark),
+            kept => return Ok(kept),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    fs::remove_dir_all(folder)?;
+    if held.is_some() {
+        fs::remove_file(&lock_path)?;
+    }
+    Ok(Writer::Gone)
 }
 
 #[cfg(test)]
