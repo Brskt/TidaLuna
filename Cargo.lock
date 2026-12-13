@@ -4672,7 +4672,7 @@ dependencies = [
 
 [[package]]
 name = "tidalunar"
-version = "0.0.22-alpha"
+version = "0.0.23-alpha"
 dependencies = [
  "aes",
  "aes-kw",
