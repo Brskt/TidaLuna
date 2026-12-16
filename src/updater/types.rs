@@ -103,11 +103,10 @@ impl UpdaterPhase {
     /// before the claim.
     ///
     /// Only a staged version may be applied: the version travels from the caller straight to
-    /// the updater child, which downloads whatever it is handed, so anything able to send the
-    /// message could install a version nothing had staged. One apply at a time, since two claims
-    /// race the staging directory and spawn two updater children for the same pid. Split from
-    /// the handler, which needs an exe path, a process and a CEF task before this decision, to
-    /// keep the rule testable.
+    /// the updater child, and anything able to send the message could name one nothing had
+    /// staged. One apply at a time: two claims race the staging directory and spawn two
+    /// updater children for the same pid. Split from the handler, which needs an exe path, a
+    /// process and a CEF task before this decision, to keep the rule testable.
     ///
     /// The setting, not the state's channel: a switch sent just before this apply is in the
     /// setting already, while the state learns of it only once its own task runs.
@@ -482,6 +481,17 @@ impl UpdaterState {
         }
         self.phase = UpdaterPhase::Ready(version.to_string());
         false
+    }
+
+    /// Release a claim whose staging no longer holds its version, and say whether a staging
+    /// directory has to go. The phase falls to `Idle`: `Ready` would name staged files that are
+    /// not there, and refuse the new download as already done.
+    pub(super) fn abandon_apply(&mut self, version: &str) -> bool {
+        if !matches!(&self.phase, UpdaterPhase::Applying(v) if v == version) {
+            return false;
+        }
+        self.reset_to_idle();
+        true
     }
 
     /// End everything a dismissal names, and say whether a staging directory has to go with it.

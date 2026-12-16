@@ -1,5 +1,8 @@
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use updater_contract::{STAGING_DIR, manifest_asset_name};
 
 use crate::util::one_at_a_time::OneAtATime;
 
@@ -391,8 +394,8 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
                     return;
                 }
                 // The setting already names stable while this staged build is a dev build, and the
-                // switch's own task has not run yet: the child installs whatever it is handed, and
-                // nothing after this would stop it.
+                // switch's own task has not run yet: the updater child installs the staged build,
+                // and nothing after this would stop it.
                 ClaimVerdict::ChannelLeft => {
                     crate::verr!("[UPDATER] Refused apply of v{version}: the channel was left");
                     crate::app_state::emit_ipc_event_with_args(
@@ -419,42 +422,25 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
             app_dir.display()
         );
 
-        // Everything below leaves the UI thread. A staged download that no longer matches is a
-        // directory of a few hundred megabytes, and deleting it here froze the window BEFORE the
-        // exit rather than during it, with nothing to show for the freeze if the spawn then
-        // failed and the app kept running.
+        // Everything below leaves the UI thread: the staged manifest is read from disk.
         let spawned = crate::state::rt_handle()
             .spawn_blocking(move || {
-                let manifest_name = updater_contract::manifest_asset_name();
-                let staging_manifest_path = app_dir.join(".update-staging").join(&manifest_name);
-                let skip_download = match fs::read_to_string(&staging_manifest_path) {
-                    Ok(data) => match serde_json::from_str::<Manifest>(&data) {
-                        Ok(m) => m.version == version && m.verify_target().is_ok(),
-                        Err(_) => false,
-                    },
-                    Err(_) => false,
-                };
-
-                if !skip_download {
-                    let staging = app_dir.join(".update-staging");
-                    if staging.exists() {
-                        fs::remove_dir_all(&staging).ok();
-                    }
+                // The updater child applies only what is staged. A staging gone or replaced after
+                // `Ready` is refused here, before the app quits.
+                if !staged_names(&app_dir, &version) {
+                    return Spawn::NotStaged;
                 }
 
                 let mut cmd = std::process::Command::new(&updater_path);
-                cmd.args([
-                    "--pid",
-                    &pid.to_string(),
-                    "--version",
-                    &version,
-                    "--app-dir",
-                    &app_dir.display().to_string(),
-                ]);
-                if skip_download {
-                    cmd.arg("--skip-download");
-                    crate::vprintln!("[UPDATER] Using pre-downloaded staging");
-                }
+                // The folder as the OS names it: a lossy conversion would hand the updater child
+                // a folder that does not exist.
+                cmd.arg("--pid")
+                    .arg(pid.to_string())
+                    .arg("--version")
+                    .arg(&version)
+                    .arg("--app-dir")
+                    .arg(&app_dir)
+                    .arg("--skip-download");
 
                 #[cfg(target_os = "windows")]
                 {
@@ -469,22 +455,43 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
                         // Closing the window and stopping the loop are UI-thread-only per CEF's
                         // header; the exit is posted rather than finished inline.
                         crate::platform::quit::post_force_quit();
-                        true
+                        Spawn::Started
                     }
                     Err(e) => {
                         crate::vprintln!("[UPDATER] Failed to spawn updater: {e}");
-                        false
+                        Spawn::Failed
                     }
                 }
             })
             .await
-            .unwrap_or(false);
+            .unwrap_or(Spawn::Failed);
 
-        if !spawned {
-            // The app is still running and no updater child exists, so the claim goes back to
-            // the offer it took, or the guard above refuses every later attempt for the rest
-            // of the session. Unless the channel moved while it was held: the offer would then
-            // be one the switch declined, and the staging spared is owed that switch's deletion.
+        if spawned == Spawn::NotStaged {
+            crate::verr!("[UPDATER] Refused apply of v{claimed_version}: its staging is gone");
+            // The phase named a staging that no longer holds this version: back to the offer, for
+            // a new download, with whatever is left there deleted.
+            let retirement = {
+                let mut state = UPDATER_STATE.lock().await;
+                state
+                    .abandon_apply(&claimed_version)
+                    .then(retire_staging)
+                    .flatten()
+            };
+            if let Some(retirement) = retirement
+                && let Err(e) =
+                    tokio::task::spawn_blocking(move || retirement.finish("a lost staging")).await
+            {
+                crate::verr!("[UPDATER] Staging cleanup after a lost staging failed: {e}");
+            }
+            crate::app_state::emit_ipc_event_with_args(
+                "updater.error",
+                &["That update is no longer the one staged; check for updates again"],
+            );
+        } else if spawned == Spawn::Failed {
+            // The app is still running and no updater child exists: the claim goes back to the
+            // offer it took, or the guard above refuses every later attempt for the rest of the
+            // session. Unless the channel moved while it was held: the offer would then be one the
+            // switch declined, and the staging spared is owed that switch's deletion.
             let retirement = {
                 let mut state = UPDATER_STATE.lock().await;
                 let staging_must_go = state.release_apply(&claimed_version, claimed_under);
@@ -511,6 +518,24 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
     });
 }
 
+/// What starting the updater child came to.
+#[derive(PartialEq, Eq)]
+enum Spawn {
+    Started,
+    /// No staged manifest names the claimed version.
+    NotStaged,
+    Failed,
+}
+
+/// Whether the staging holds a manifest for `version` and this platform. Not a trust check: the
+/// updater child verifies the signature before it uses any of it.
+fn staged_names(app_dir: &Path, version: &str) -> bool {
+    fs::read(app_dir.join(STAGING_DIR).join(manifest_asset_name()))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok())
+        .is_some_and(|m| m.verify_release(version).is_ok() && m.verify_target().is_ok())
+}
+
 /// Handle `updater.dismiss`: user clicked "Skip this version".
 pub(crate) fn handle_updater_dismiss(msg: &crate::app_state::IpcMessage) {
     let version = msg.arg(0).to_string();
@@ -534,8 +559,8 @@ pub(crate) fn handle_updater_dismiss(msg: &crate::app_state::IpcMessage) {
             let mut state = UPDATER_STATE.lock().await;
             state.dismiss_offer(&version).then(retire_staging).flatten()
         };
-        // A staged download is a directory of a few hundred megabytes, and the apply path
-        // already pays for deleting one inline.
+        // A staged download is a directory of a few hundred megabytes. Deleting it stays off this
+        // task.
         if let Some(retirement) = retirement
             && let Err(e) =
                 tokio::task::spawn_blocking(move || retirement.finish("a dismissal")).await

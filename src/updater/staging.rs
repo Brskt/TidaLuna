@@ -286,7 +286,7 @@ fn finish_in(app_dir: &Path, retired: Retired, after: &str) {
         }
         // Deleted by name: a download that recreated the staging meanwhile can lose files to this.
         // The updater's `verify_delta_base` then refuses a lost file whose installed copy differs,
-        // and a lost manifest makes the apply download again.
+        // and a lost manifest is refused before the app quits (`staged_names`).
         Retired::ManifestRemoved => match fs::remove_dir_all(app_dir.join(STAGING_DIR)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 crate::verr!("[UPDATER] Staging after {after} not deleted: {e}");

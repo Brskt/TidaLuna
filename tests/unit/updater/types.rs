@@ -21,7 +21,7 @@ fn a_second_apply_is_refused_while_the_first_is_in_flight() {
     assert_eq!(
         phase.claim_apply("0.0.17-alpha", UpdateChannel::Stable),
         ClaimVerdict::InFlight,
-        "a second updater child would race the first over the live install"
+        "a second apply would start a second updater child on the same install"
     );
 }
 
@@ -117,9 +117,8 @@ fn a_check_retracts_only_the_offer_it_disproves() {
     }
 }
 
-/// Apply spawns the updater child on the version it is handed. It compared that version to
-/// the staged manifest only to decide whether to reuse the staged bytes, and never to refuse
-/// the apply; an arbitrary version reached the child, which downloads it.
+/// Apply spawns the updater child on the version it is handed; only a version the state staged
+/// may be applied.
 #[test]
 fn an_apply_is_refused_for_a_version_the_state_never_staged() {
     let mut phase = UpdaterPhase::Ready("2.0.0".to_string());
@@ -127,7 +126,7 @@ fn an_apply_is_refused_for_a_version_the_state_never_staged() {
     assert_eq!(
         phase.claim_apply("0.0.18-pre.dev.5", UpdateChannel::Dev),
         ClaimVerdict::NotStaged,
-        "the updater child would install a version nothing ever staged"
+        "a version nothing staged must not be claimed"
     );
     assert!(
         matches!(phase, UpdaterPhase::Ready(_)),
@@ -613,7 +612,7 @@ fn a_channel_switch_that_arrives_after_a_later_one_changes_nothing() {
 }
 
 /// An apply sent right after a switch to stable is claimed before the switch's own task takes
-/// the dev build back, and the updater child installs whatever version it is handed.
+/// the dev build back, and the updater child installs the staged build.
 #[test]
 fn an_apply_is_refused_for_a_channel_the_user_left() {
     let dev = "0.0.23-alpha.dev.3";
