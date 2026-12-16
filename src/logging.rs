@@ -117,21 +117,9 @@ pub(crate) fn take_lines() -> Vec<String> {
     TEST_LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
 
-/// Archive the previous session's `console.log`, for the process that owns the
-/// session and only for it.
-///
-/// The lock is the precondition, not decoration. Every process of this app
-/// shares one data dir, so a CEF subprocess or a duplicate launch rotating here
-/// would rename the file the surviving browser holds open, which succeeds
-/// silently on Linux and on Windows alike; the survivor would go on writing
-/// into the archive while `console.log` no longer existed. Neither of those two
-/// ever holds the lock. A subprocess returns from `execute_process` and a
-/// duplicate from the guard, both before it is taken.
-///
-/// Nothing may open the sink before this runs, an open sink being exactly what
-/// makes the rotation stand down. A filled slot is therefore a caller out of
-/// order and never a runtime condition, which is why startup keeps its verdicts
-/// until here, `AppLock::report_channels` among them.
+/// Archives the previous session's `console.log` for any launch past the guard, lock held or not.
+/// An `Unguarded` launch may rename a live instance's log, which keeps writing to the archive.
+/// Nothing may open the sink before this runs; startup holds its verdicts until after.
 pub(crate) fn adopt_session_log(_lock: &crate::platform::app_lock::AppLock) {
     let mut guard = FILE_SINK.lock().unwrap_or_else(|e| e.into_inner());
     debug_assert!(
@@ -142,9 +130,9 @@ pub(crate) fn adopt_session_log(_lock: &crate::platform::app_lock::AppLock) {
     release_pending_panics(sink_dir(), &mut guard);
 }
 
-/// The half that does not need the lock to be checked, an empty slot proving
-/// this process holds no handle on the file about to be renamed. Held across the
-/// rename so a `verr!` on another thread cannot open one midway.
+/// Rotates unless this process already holds a handle on the file: an empty slot proves it holds
+/// none. The slot stays held across the rename, and a `verr!` on another thread cannot open the
+/// file midway.
 fn adopt_leftover(dir: &Path, sink: &mut Option<File>) {
     if sink.is_some() {
         return;
@@ -691,10 +679,9 @@ fn local_offset() -> UtcOffset {
 /// last-modified time, then prune to the 20 most recent. `console.log` always
 /// means "this session"; `logs/` holds past sessions.
 ///
-/// Reached only through `adopt_session_log`, which owns both preconditions: who
-/// may rotate, and that nothing here holds the file yet. Unconditional for the
-/// owning launch, archiving a leftover even when this session keeps logging
-/// off.
+/// Reached only through `adopt_session_log`, which owns both preconditions: that the launch is
+/// past the guard (the lock held or not), and that nothing here holds the file yet. Unconditional
+/// from there, archiving a leftover even when this session keeps logging off.
 fn rotate_console_log(data_dir: &Path) {
     let current = data_dir.join("console.log");
     let Ok(meta) = std::fs::metadata(&current) else {

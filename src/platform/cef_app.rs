@@ -13,7 +13,7 @@
 //! process down. Closing the window did exactly that.
 //!
 //! Only the browser process installs this. Upstream ships its subprocesses as a
-//! separate executable whose entry point does not so much as include the header;
+//! separate executable whose entry point does not even include the header;
 //! one binary here answers for every role, which puts the call past the point
 //! where a subprocess has already exited.
 

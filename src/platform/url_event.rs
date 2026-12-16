@@ -47,7 +47,7 @@ define_class!(
 );
 
 /// Claim `'GURL'` for this process. Must run before the app can be activated by
-/// a link, and the event manager does not retain its handler, so the one built
+/// a link. The event manager does not retain its handler: the one built
 /// here is deliberately leaked (it answers for the life of the process).
 pub(crate) fn install() {
     let this = UrlEventHandler::alloc().set_ivars(());

@@ -228,7 +228,7 @@ pub(crate) enum Launch {
     LinkAndMore,
 }
 
-/// Split from the launch so the rule is exercised without a process to start.
+/// Split from the launch to exercise the rule without a process to start.
 ///
 /// Keyed on the link rather than on the `--type=` switch that tells a browser
 /// process from a child: that flag answers a question the same broken quote can
@@ -260,7 +260,7 @@ static PENDING: Mutex<Option<DeepLinkTarget>> = Mutex::new(None);
 /// has to know the rule.
 ///
 /// The window comes forward either way. Whether a link is acted on is decided
-/// here, and the sender that handed it over cannot know that answer, so it does
+/// here, and the sender that handed it over cannot know that answer and does
 /// not try. A refused link still answers the click with a window instead of
 /// nothing at all.
 pub(crate) fn deliver(raw: &str) {
@@ -418,7 +418,7 @@ pub(crate) fn apply_pending() {
 /// would rebuild the app around the link and throw away what it was showing.
 ///
 /// The fallback is in the script, not around it. `__TL_NAVIGATE__` comes from
-/// our own injected bundle, so a page without it is one that never received it,
+/// our own injected bundle: a page without it is one that never received it,
 /// and there `location.assign` does what a document load did before. The
 /// failure lands on the old behaviour instead of on nothing.
 fn navigate(target: &DeepLinkTarget) {

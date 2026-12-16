@@ -109,7 +109,7 @@ enum Focus {
     /// Nothing was sent, or the send was not confirmed taken.
     #[cfg(unix)]
     NotAsked,
-    /// No focus event answers to the name, with the error that said so.
+    /// No focus event answers to the name, with the error `OpenEventW` returned.
     #[cfg(windows)]
     Gone(u32),
     /// The event opened and signalling it failed, with the error.

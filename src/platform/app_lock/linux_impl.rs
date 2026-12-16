@@ -82,10 +82,10 @@ pub(super) fn recv_with_sender(
     }
 
     let mut peer = None;
-    // SAFETY: the receive succeeded, so `msg`'s control fields describe what
+    // SAFETY: the receive succeeded: `msg`'s control fields describe what
     // the kernel wrote into our own buffer, and the two macros only ever
     // yield a pointer inside it, aligned for a header by the union above.
-    // Each read is unaligned so that neither claims more than that.
+    // Each read is unaligned, which claims no more than that.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
@@ -111,8 +111,8 @@ pub(super) const MAX_SIGNAL: usize = super::MAX_LINK;
 /// runtime directory that must survive its periodic clean-up.
 pub(super) const CHANNEL_MODE: u32 = 0o1600;
 
-/// The name earlier builds bind. No longer the lock (any account can hold an
-/// abstract name), it stays bound for an earlier build launched now to find.
+/// The name earlier builds bind. It is not the lock (any account can hold an
+/// abstract name); it stays bound for an earlier build launched now to find.
 pub(super) fn legacy_addr(data_dir: &Path) -> std::io::Result<SocketAddr> {
     SocketAddr::from_abstract_name(format!("tidalunar-app-{:016x}", data_dir_hash(data_dir)))
 }
@@ -138,7 +138,7 @@ pub(super) struct Channel {
 }
 
 impl Channel {
-    /// Only the lock holder binds, so a socket file already there belongs to a
+    /// Only the lock holder binds: a socket file already there belongs to a
     /// holder that is gone, and unlinking it cannot take a live one. A channel
     /// exists only with `CHANNEL_MODE` set.
     fn bind(path: PathBuf) -> std::io::Result<Self> {
@@ -475,7 +475,7 @@ fn hold(
 }
 
 /// Hands over whatever this launch carried, falling back to the bare focus
-/// word so a click still brings the window forward.
+/// word, which still brings the window forward for a click.
 ///
 /// One socket carries both meanings here, unlike Windows where the focus
 /// signal keeps an event of its own. Failing to open or connect it loses the
@@ -535,7 +535,7 @@ fn send_or_fail(client: &UnixDatagram, word: &str) -> HandOff {
 }
 
 /// What a send gets once the receiver shut its reading end (`EPIPE`) or closed
-/// its socket after we connected (`ECONNREFUSED`). Only a send says so: a
+/// its socket after we connected (`ECONNREFUSED`). Only a send reports it: a
 /// connect to a socket nobody serves is a holder not bound yet, or never bound.
 fn closed_by_peer(error: &std::io::Error) -> bool {
     matches!(

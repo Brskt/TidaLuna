@@ -308,9 +308,9 @@ fn main() {
     #[cfg(target_os = "macos")]
     let launch_url = launch_url.or_else(|| app_lock.late_link().map(str::to_owned));
 
-    // Owning the lock is what makes rotating the shared log ours to do, and this
-    // is the first point where that is known. Before the level is applied below,
-    // since applying it opens the sink.
+    // Rotates the shared log for any launch past the guard, the lock held or not: an Unguarded
+    // launch boots too, and may rename the file of an instance still writing it. This runs first
+    // because applying the level below opens the sink.
     crate::logging::adopt_session_log(&app_lock);
 
     // After that rotation, never before, because this one speaks through `verr!`,
