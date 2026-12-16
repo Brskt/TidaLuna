@@ -6,7 +6,7 @@ use super::admission::Closed;
 use super::jsrt::{Entry, PassGuard, PassOutcome, announce_stopped};
 use super::{ipc_callback_err, ipc_callback_ok};
 use crate::app_state::{IpcCallback, IpcMessage, PassStood, emit_ipc_event_with_args, with_state};
-use crate::plugins::store::{EnabledPlugin, EnabledRows, StoreMove};
+use crate::plugins::store::{EnabledPlugin, EnabledRows, StoreMove, dependency_names};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -333,14 +333,6 @@ pub(super) fn blocked_behind(
             return blocked;
         }
     }
-}
-
-fn dependency_names(manifest: &str) -> Vec<String> {
-    crate::plugins::store::parse_luna_meta(manifest)
-        .ok()
-        .flatten()
-        .map(|meta| meta.dependencies.into_iter().map(|d| d.name).collect())
-        .unwrap_or_default()
 }
 
 /// The pass's plugins left waiting, loaded once the move they wait on is answered. Kept by the

@@ -129,7 +129,6 @@ export class LunaPlugin {
     url: string;
     store: LunaPluginStore;
     exports: ModuleExports | undefined;
-    dependants = new Set<LunaPlugin>();
 
     // Set by the first lifecycle action: from then on the state is what that action left (Rust's
     // answer, then the row it read back), and a row read before it must not overwrite that.
@@ -368,7 +367,6 @@ export class LunaPlugin {
                     this.loadError._ = `Dependency '${dep.name}' is not installed`;
                     return;
                 }
-                depPlugin.addDependant(this);
                 if (!depPlugin.running) {
                     await depPlugin.enable(visited);
                     if (!depPlugin.running) {
@@ -629,9 +627,6 @@ export class LunaPlugin {
             this.store.installed = false;
             delete LunaPlugin.plugins[this.url];
             syncUpstream(this.url, null);
-            for (const dep of this.dependants) {
-                await dep.uninstall();
-            }
         } finally {
             this.loading._ = false;
         }
@@ -645,10 +640,6 @@ export class LunaPlugin {
         this.store.url = url;
         LunaPlugin.plugins[url] = this;
         syncUpstream(url, this);
-    }
-
-    addDependant(plugin: LunaPlugin): void {
-        this.dependants.add(plugin);
     }
 
     // Read the Settings component the running plugin registered on window.__pluginExports. The

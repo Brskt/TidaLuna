@@ -7,8 +7,8 @@ mod salvage;
 mod storage;
 
 pub(crate) use dependencies::{
-    LunaMeta, Unmet, check_dependencies_satisfied, find_dependants, find_enabled_dependants,
-    parse_luna_meta,
+    LunaMeta, Unmet, check_dependencies_satisfied, dependency_cycle, dependency_names,
+    find_dependants, find_enabled_dependants, parse_luna_meta,
 };
 pub(crate) use salvage::{Discarded, Salvage, salvage_into};
 pub(crate) use storage::{storage_del, storage_get, storage_keys, storage_set};
@@ -313,7 +313,7 @@ pub(crate) fn list(conn: &mut Connection) -> rusqlite::Result<Vec<PluginInfo>> {
 /// Store a plugin in the DB as installed but NOT enabled.
 /// Activation happens separately via the `plugin.enable` IPC handler.
 /// Returns an error if another installed plugin already has this name, in any case, at a
-/// different URL.
+/// different URL, or if the plugin closes a dependency cycle.
 pub(crate) fn install(
     conn: &Connection,
     url: &str,
@@ -326,6 +326,11 @@ pub(crate) fn install(
         return Err(format!(
             "Plugin '{name}' already installed at a different URL. Uninstall it first."
         ));
+    }
+    if let Some(cycle) =
+        dependency_cycle(conn, name.as_str(), manifest).map_err(|e| format!("DB error: {e}"))?
+    {
+        return Err(format!("Dependency cycle: {cycle}"));
     }
     let write = || {
         conn.execute(
@@ -422,6 +427,8 @@ pub(crate) enum UpdateOutcome {
     Gone,
     /// An enabled plugin whose new version needs plugins that are not enabled.
     MissingDependencies(Vec<String>),
+    /// The new version is part of this dependency cycle.
+    DependencyCycle(String),
     /// The dependencies of the new version could not be read.
     Unverified(String),
 }
@@ -463,6 +470,10 @@ pub(crate) fn update(
     }
     if stored_manifest == manifest && stored_code == code {
         return Ok(UpdateOutcome::UpToDate);
+    }
+    // A plugin that is off is checked too: in a cycle, it could never be turned on again.
+    if let Some(cycle) = dependency_cycle(conn, name, manifest)? {
+        return Ok(UpdateOutcome::DependencyCycle(cycle));
     }
     if enabled && let Err(unmet) = check_dependencies_satisfied(conn, manifest) {
         return Ok(match unmet {

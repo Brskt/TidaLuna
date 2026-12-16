@@ -314,6 +314,10 @@ async fn pull(url: &str, lane: DbLane) -> Pulled {
         Ok(UpdateOutcome::MissingDependencies(missing)) => Pulled::Blocked {
             reason: format!("The new version needs: {}", missing.join(", ")),
         },
+        // Retried later, not refused for this hash: an update of another plugin can break the cycle.
+        Ok(UpdateOutcome::DependencyCycle(cycle)) => Pulled::Blocked {
+            reason: format!("The new version is part of a dependency cycle: {cycle}"),
+        },
         Ok(UpdateOutcome::Unverified(why)) | Err(why) => unavailable(why),
     }
 }

@@ -7,7 +7,7 @@ export type OrderNode = {
 
 // Splits the plugins into groups tied by declared dependencies, each listed dependants first,
 // the order Rust's disable guard accepts; reversed, it is the order its enable guard accepts.
-// Members of a cycle come last in input order, and Rust refuses whatever it must.
+// Members of a cycle come last in input order: the disable guard ignores ties within a cycle.
 export function leafFirstGroups(nodes: readonly OrderNode[]): string[][] {
     const dependenciesOf = new Map<string, Set<string>>();
     for (const node of nodes) {

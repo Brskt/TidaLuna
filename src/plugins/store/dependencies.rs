@@ -1,4 +1,5 @@
 use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub(crate) struct LunaMeta {
@@ -36,6 +37,7 @@ pub(crate) fn parse_luna_meta(manifest: &str) -> Result<Option<LunaMeta>, String
 /// Fail-closed: if any other installed row cannot be read, or its manifest has an invalid `luna`
 /// field, returns Err (we cannot guarantee the plugin isn't a dependant -> block the operation).
 /// The plugin's own row is not scanned: damaged, it would block its own removal for good.
+/// A plugin in a dependency cycle with this one is left out: each would hold the other for good.
 pub(crate) fn find_dependants(
     conn: &mut Connection,
     plugin_name: &str,
@@ -87,7 +89,85 @@ fn find_dependants_inner(
             }
         }
     }
+    if dependants.is_empty() {
+        return Ok(dependants);
+    }
+    let graph =
+        DependencyGraph::installed(conn).map_err(|e| format!("Failed to read plugins: {e}"))?;
+    dependants.retain(|dependant| graph.path([plugin_name], dependant).is_none());
     Ok(dependants)
+}
+
+/// The names a manifest depends on; none when its `luna` field is missing or invalid.
+pub(crate) fn dependency_names(manifest: &str) -> Vec<String> {
+    parse_luna_meta(manifest)
+        .ok()
+        .flatten()
+        .map(|meta| meta.dependencies.into_iter().map(|d| d.name).collect())
+        .unwrap_or_default()
+}
+
+/// What each installed plugin depends on, by name, enabled or not.
+struct DependencyGraph(HashMap<String, Vec<String>>);
+
+impl DependencyGraph {
+    /// A row whose name or manifest does not decode adds no edge: its dependencies are unknown.
+    /// A read that fails (damage, a locked store) is an error: the rows past it stay unknown.
+    fn installed(conn: &Connection) -> rusqlite::Result<Self> {
+        let mut stmt = conn.prepare("SELECT name, manifest FROM plugins WHERE installed = 1")?;
+        let mut rows = stmt.query([])?;
+        let mut edges = HashMap::new();
+        while let Some(row) = rows.next()? {
+            if let (Ok(name), Ok(manifest)) = (row.get(0), row.get::<_, String>(1)) {
+                edges.insert(name, dependency_names(&manifest));
+            }
+        }
+        Ok(Self(edges))
+    }
+
+    /// The shortest chain of dependencies from one of `starts` to `to`, both ends included. One walk
+    /// for them all: a manifest can list more names than there are plugins.
+    fn path<'a>(
+        &'a self,
+        starts: impl IntoIterator<Item = &'a str>,
+        to: &str,
+    ) -> Option<Vec<&'a str>> {
+        let mut seen = HashSet::new();
+        let mut queue: VecDeque<Vec<&str>> = starts
+            .into_iter()
+            .filter(|start| seen.insert(*start))
+            .map(|start| vec![start])
+            .collect();
+        while let Some(chain) = queue.pop_front() {
+            let last = *chain.last()?;
+            if last == to {
+                return Some(chain);
+            }
+            for next in self.0.get(last).into_iter().flatten() {
+                if seen.insert(next) {
+                    queue.push_back([chain.as_slice(), &[next]].concat());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The cycle `name` closes when it depends on what `manifest` lists, as `A -> B -> A`. Plugins in a
+/// cycle never load at startup: each waits for the other.
+pub(crate) fn dependency_cycle(
+    conn: &Connection,
+    name: &str,
+    manifest: &str,
+) -> rusqlite::Result<Option<String>> {
+    let dependencies = dependency_names(manifest);
+    if dependencies.is_empty() {
+        return Ok(None);
+    }
+    let graph = DependencyGraph::installed(conn)?;
+    Ok(graph
+        .path(dependencies.iter().map(String::as_str), name)
+        .map(|chain| format!("{name} -> {}", chain.join(" -> "))))
 }
 
 /// Why a plugin's dependencies do not let it run.

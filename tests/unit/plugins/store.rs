@@ -153,6 +153,72 @@ fn an_unreadable_row_blocks_the_dependants_scan_but_not_its_own() {
     );
 }
 
+/// A manifest whose plugin depends on `names`.
+fn needs(names: &[&str]) -> String {
+    let dependencies: Vec<_> = names
+        .iter()
+        .map(|name| serde_json::json!({ "name": name, "storeUrl": "https://s" }))
+        .collect();
+    serde_json::json!({ "luna": { "dependencies": dependencies } }).to_string()
+}
+
+/// Stores `raw_name` at `https://s/<raw_name>`, depending on `needed`.
+fn stored_needing(conn: &mut Connection, raw_name: &str, needed: &[&str]) {
+    let url = format!("https://s/{raw_name}");
+    stored_row(conn, &url, raw_name, &needs(needed));
+}
+
+/// The author of a library decides what it depends on: naming one of its own dependants closes a
+/// cycle, and no plugin of a cycle loads at startup. A library that is off is refused the same.
+#[test]
+fn an_update_cannot_close_a_dependency_cycle() {
+    let url = "https://s/Lib";
+    for (needed, cycle) in [
+        ("A", "Lib -> A -> Lib"),
+        ("B", "Lib -> B -> A -> Lib"),
+        ("Lib", "Lib -> Lib"),
+    ] {
+        let mut conn = mem();
+        stored_needing(&mut conn, "Lib", &[]);
+        stored_needing(&mut conn, "A", &["Lib"]);
+        stored_needing(&mut conn, "B", &["A"]);
+        disable(&mut conn, url).unwrap();
+
+        let outcome = update(&mut conn, url, "Lib", &needs(&[needed]), "code", "h2");
+        assert_eq!(
+            outcome.unwrap(),
+            UpdateOutcome::DependencyCycle(cycle.into())
+        );
+        let kept = stored(&mut conn, url).unwrap().unwrap();
+        assert_eq!(kept.manifest, needs(&[]), "{cycle}");
+    }
+}
+
+/// A plugin can be installed after the one that names it: its own manifest then closes the cycle.
+#[test]
+fn an_install_cannot_close_a_dependency_cycle() {
+    let mut conn = mem();
+    stored_needing(&mut conn, "A", &["Lib"]);
+    let url = "https://s/Lib";
+    assert!(install(&conn, url, &name("Lib"), &needs(&["A"]), "c", "h").is_err());
+    assert!(stored(&mut conn, url).unwrap().is_none());
+    install(&conn, url, &name("Lib"), "{}", "c", "h").expect("no cycle without the dependency");
+}
+
+/// A store can hold a cycle from before updates refused one. Its members must not hold each other,
+/// or none could ever be removed; a plugin outside it still holds the one it needs.
+#[test]
+fn plugins_of_a_stored_cycle_do_not_hold_each_other() {
+    let mut conn = mem();
+    stored_needing(&mut conn, "A", &["B"]);
+    stored_needing(&mut conn, "B", &["C"]);
+    stored_needing(&mut conn, "C", &["A"]);
+    stored_needing(&mut conn, "Outside", &["A"]);
+
+    assert_eq!(find_dependants(&mut conn, "A").unwrap(), ["Outside"]);
+    assert!(find_dependants(&mut conn, "B").unwrap().is_empty());
+}
+
 /// A plugin disabled for its name or manifest still says why on its card after the restart: the
 /// reason is read off the row, not kept from the startup pass.
 #[test]
