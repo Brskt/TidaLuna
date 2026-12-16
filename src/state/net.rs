@@ -482,9 +482,13 @@ pub(crate) fn media_class(url: &url::Url) -> bool {
 /// would hold its task and socket for good.
 const PLUGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The client every plugin request goes through: the plugin class at every hop, one shared jar.
+/// A client for plugin requests: the plugin class at every hop, over a cookie jar of its own.
 /// It takes only a [`PermittedUrl`]: a plugin's first URL is judged before anything is sent.
 pub(crate) struct PluginClient(reqwest::Client);
+
+/// The client of one plugin load, built at its first request. Its cookies reach no other plugin,
+/// nor a later load of the same one.
+pub(crate) type LoadClient = Arc<OnceCell<PluginClient>>;
 
 /// The client `cell` holds, built by its first caller. A failed build (no CA certificate, no file
 /// handle left) is returned and leaves the cell empty: the next request builds again.
@@ -611,6 +615,8 @@ pub(crate) static SERVICE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     .expect("failed to build service HTTP client")
 });
 
+/// For the requests that carry no plugin's identity: `tidal.fetch`, `proxy.head` and the store
+/// proxy. `plugin.fetch` goes through its load's own client ([`LoadClient`]).
 pub(crate) static PLUGIN_CLIENT: OnceCell<PluginClient> = OnceCell::const_new();
 
 pub(crate) static HTTP_CLIENT_SOURCE: LazyLock<reqwest::Client> =

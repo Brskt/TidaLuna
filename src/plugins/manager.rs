@@ -143,6 +143,8 @@ struct IssuedCapability {
     /// not outlive the session is the LIVE CREDENTIAL, so the only reader that compares this is
     /// the one that hands out that token.
     session_epoch: u64,
+    /// What this load's `plugin.fetch` goes through: its cookies end with the capability.
+    client: crate::state::LoadClient,
 }
 
 /// Manages plugin lifecycle: transpile, wrap, prepare for CEF injection.
@@ -214,6 +216,7 @@ impl PluginManager {
                 plugin_id: plugin_id.to_string(),
                 seq: load_id,
                 session_epoch,
+                client: crate::state::LoadClient::default(),
             },
         );
         self.bound_capabilities_for(plugin_id);
@@ -275,6 +278,17 @@ impl PluginManager {
         self.capabilities
             .get(capability)
             .map(|issued| issued.session_epoch)
+    }
+
+    /// The client of the load a capability was issued for, `None` exactly when
+    /// [`PluginManager::capability_epoch`] is.
+    pub(crate) fn load_client(&self, capability: &str) -> Option<crate::state::LoadClient> {
+        if capability.is_empty() {
+            return None;
+        }
+        self.capabilities
+            .get(capability)
+            .map(|issued| issued.client.clone())
     }
 
     /// The manifest name this url declared for itself, which is the only thing a caller's claim may

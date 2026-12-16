@@ -74,6 +74,25 @@ fn loads_of_names_only_one_owners_loads() {
     assert_eq!(mgr.loads_of(&named("A")), vec![(url_a.to_string(), id_a)]);
 }
 
+/// The client holds the cookies. Shared, it sends one plugin's request with another's session;
+/// rebuilt at each request, it silently loses the plugin's own.
+#[test]
+fn each_load_keeps_one_client_of_its_own() {
+    let mut mgr = PluginManager::new();
+    mgr.mark_loading("p", &named("p"), 1, "cap-old", 0);
+    mgr.mark_loading("p", &named("p"), 2, "cap-new", 0);
+    mgr.mark_loading("q", &named("q"), 3, "cap-q", 0);
+
+    let new = mgr.load_client("cap-new").unwrap();
+    assert!(Arc::ptr_eq(&new, &mgr.load_client("cap-new").unwrap()));
+    for other in ["cap-old", "cap-q"] {
+        assert!(
+            !Arc::ptr_eq(&new, &mgr.load_client(other).unwrap()),
+            "{other} shares the cookies of cap-new"
+        );
+    }
+}
+
 /// Readiness is read through the transition rather than through a field: `mark_ready` only
 /// matches a LOADING entry; a second one finding nothing to promote is the manager saying
 /// the first moved the state. That pins the machine, where a peek only pinned a value.

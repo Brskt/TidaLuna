@@ -17,6 +17,7 @@ const MAX_REPLY_JSON: u64 = 2 * MAX_REPLY_BODY as u64;
 /// `token` - OAuth token to inject for Tidal API calls (empty = no injection).
 /// Returns a JSON string with `{ok, status, statusText, url, headers, body}`.
 pub(crate) async fn plugin_fetch(
+    client: &crate::state::PluginClient,
     plugin_id: &str,
     request: OutboundRequest,
     token: &str,
@@ -43,9 +44,7 @@ pub(crate) async fn plugin_fetch(
         }
     );
 
-    let resp = crate::state::plugin_client(&crate::state::PLUGIN_CLIENT)
-        .await
-        .map_err(PluginFetchError::of_send)?
+    let resp = client
         .send(request, inject.then_some(token))
         .await
         .map_err(PluginFetchError::of_send)?;

@@ -1,7 +1,7 @@
 use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
 use crate::app_state::{IpcCallback, IpcMessage, PluginCredential, with_state};
 use crate::plugins::outbound::{OutboundRequest, PluginFetchError};
-use crate::state::{NotAdmitted, Pool};
+use crate::state::{LoadClient, NotAdmitted, PLUGIN_CLIENT, PluginClient, Pool, plugin_client};
 use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
 
@@ -94,6 +94,23 @@ enum TokenSource<'a> {
     Capability(&'a str),
 }
 
+/// The client a request leaves through, and with it the cookies it carries.
+enum Egress {
+    /// `tidal.fetch` names no plugin.
+    Shared,
+    Load(LoadClient),
+}
+
+impl Egress {
+    async fn client(&self) -> Result<&PluginClient, reqwest::Error> {
+        plugin_client(match self {
+            Self::Shared => &PLUGIN_CLIENT,
+            Self::Load(client) => client,
+        })
+        .await
+    }
+}
+
 fn dispatch_authenticated_fetch(
     channel: &'static str,
     plugin_id: String,
@@ -123,25 +140,29 @@ fn dispatch_authenticated_fetch(
         TokenSource::Session(_) => &TIDAL_FETCHES,
         TokenSource::Capability(_) => &PLUGIN_FETCHES,
     };
-    let credential = match source {
-        TokenSource::Session(token) => PluginCredential::Credential(token),
+    let (credential, egress) = match source {
+        TokenSource::Session(token) => (PluginCredential::Credential(token), Some(Egress::Shared)),
         // The comparison and the credential read share one lock deliberately: a session change
         // landing between them would hand out the very token the comparison exists to refuse.
         // Same shape as the guards at the token mint sites, and for the same reason.
         TokenSource::Capability(cap) => with_state(|state| {
-            PluginCredential::for_plugin(
+            let credential = PluginCredential::for_plugin(
                 state.plugin_manager.capability_epoch(cap),
                 state.session_epoch,
                 state.token_state.as_ref(),
+            );
+            (
+                credential,
+                state.plugin_manager.load_client(cap).map(Egress::Load),
             )
         })
-        .unwrap_or(PluginCredential::PastSession),
+        .unwrap_or((PluginCredential::PastSession, None)),
     };
-    let token = match credential {
-        PluginCredential::Credential(token) => token,
+    let (token, egress) = match (credential, egress) {
+        (PluginCredential::Credential(token), Some(egress)) => (token, egress),
         // Sent without a token, as a plugin's request always was outside a session.
-        PluginCredential::NoCredential => String::new(),
-        PluginCredential::PastSession => {
+        (PluginCredential::NoCredential, Some(egress)) => (String::new(), egress),
+        (PluginCredential::PastSession, _) | (_, None) => {
             // A capability minted under a session the user has left. The plugin holding it was
             // injected as that session ended, and nothing tracks it any more. This is the last
             // place that can refuse it the credential.
@@ -161,7 +182,7 @@ fn dispatch_authenticated_fetch(
     };
     crate::state::rt_handle().spawn(async move {
         fetch_and_answer(
-            channel, pool, &plugin_id, request, &token, query_id, &cancel,
+            channel, pool, &egress, &plugin_id, request, &token, query_id, &cancel,
         )
         .await;
     });
@@ -179,6 +200,7 @@ static TIDAL_FETCHES: LazyLock<Pool> = LazyLock::new(|| Pool::with_queue_cap(16,
 async fn fetch_and_answer(
     channel: &'static str,
     pool: &'static Pool,
+    egress: &Egress,
     plugin_id: &str,
     request: OutboundRequest,
     token: &str,
@@ -197,7 +219,10 @@ async fn fetch_and_answer(
             return;
         }
     };
-    let result = crate::plugins::fetch::plugin_fetch(plugin_id, request, token).await;
+    let result = match egress.client().await {
+        Ok(client) => crate::plugins::fetch::plugin_fetch(client, plugin_id, request, token).await,
+        Err(e) => Err(PluginFetchError::of_send(e)),
+    };
     let Some(cb) = take_ipc_callback(query_id) else {
         return;
     };
