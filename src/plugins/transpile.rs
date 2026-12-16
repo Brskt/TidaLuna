@@ -186,7 +186,7 @@ fn lower_import(decl: &ImportDeclaration) -> String {
                 if matches!(s.import_kind, ImportOrExportKind::Type) {
                     continue;
                 }
-                let imported = module_export_name(&s.imported);
+                let imported = module_export_key(&s.imported);
                 let local = s.local.name.as_str();
                 if imported == local {
                     named.push(local.to_string());
@@ -239,12 +239,22 @@ fn build_exports_object(specifiers: &[ExportSpecifier]) -> String {
         .iter()
         .filter(|s| !s.export_kind.is_type())
         .map(|s| {
-            let exported = module_export_name(&s.exported);
+            let exported = module_export_key(&s.exported);
             let local = module_export_name(&s.local);
             format!("{exported}: {local}")
         })
         .collect();
     format!("var __exports = {{ {} }};", entries.join(", "))
+}
+
+/// `name` as a key of an object literal or pattern: bare for an identifier, computed for a string
+/// name (`export { a as "c d" }`), which no bare key can spell.
+pub(crate) fn module_export_key(name: &ModuleExportName) -> String {
+    match name {
+        ModuleExportName::StringLiteral(lit) => format!("[{}]", js_string_literal(lit.value)),
+        ModuleExportName::IdentifierName(id) => id.name.to_string(),
+        ModuleExportName::IdentifierReference(id) => id.name.to_string(),
+    }
 }
 
 /// Panics on a lone surrogate, which the parser reports and every caller bails on first.

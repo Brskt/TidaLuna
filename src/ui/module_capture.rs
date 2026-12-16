@@ -17,7 +17,7 @@ use std::sync::Arc;
 use cef::*;
 use oxc::ast::ast::*;
 
-use crate::plugins::transpile::module_export_name;
+use crate::plugins::transpile::{module_export_key, module_export_name};
 use crate::ui::buffering_filter::{FilterOutcome, force_identity_encoding, new_buffering_filter};
 use crate::ui::nav::RequestUrl;
 use crate::ui::token_filter::userfree_to_string;
@@ -168,10 +168,7 @@ pub(crate) fn append_capture(js: &str, module_ids: &[&str]) -> String {
                     if s.export_kind.is_type() {
                         continue;
                     }
-                    entries.push((
-                        module_export_name(&s.exported),
-                        module_export_name(&s.local),
-                    ));
+                    entries.push((module_export_key(&s.exported), module_export_name(&s.local)));
                 }
             }
             Statement::ExportDefaultDeclaration(d) => {
