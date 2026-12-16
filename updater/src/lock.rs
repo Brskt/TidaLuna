@@ -81,6 +81,9 @@ impl CurrentUser {
     /// The SID inside, valid while `self` lives. Read unaligned: a `Vec<u8>`
     /// promises no more.
     fn sid(&self) -> PSID {
+        // SAFETY: `token_user` was filled by GetTokenInformation(TokenUser) and holds a whole
+        // TOKEN_USER at offset 0, read by value. The SID it points to sits in that same buffer,
+        // which `&self` keeps alive and nothing reallocates.
         unsafe {
             ptr::read_unaligned(self.token_user.as_ptr().cast::<TOKEN_USER>())
                 .User
@@ -97,6 +100,9 @@ impl CurrentUser {
 
 /// One token information class, in a buffer sized by the sizing call.
 fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> {
+    // SAFETY: the first call passes a null, zero-length buffer, the documented sizing form; the
+    // second a buffer of exactly `needed` bytes that outlives the call. A bad `token` fails the
+    // call, it is no memory error.
     unsafe {
         // The sizing call returns FALSE with ERROR_INSUFFICIENT_BUFFER; only
         // `needed` matters.
@@ -117,6 +123,9 @@ fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> 
 /// than fall back to a shared name that loses per-user scoping. The default
 /// owner only feeds the legacy check, which fails open.
 pub(crate) fn current_user() -> Result<CurrentUser> {
+    // SAFETY: the process pseudo-handle is always valid; `token` is closed once, before any `?`.
+    // Each buffer is read as the class it was filled for, by value, and lives until `sid_string`
+    // has copied the SID it points into.
     unsafe {
         let mut token: HANDLE = ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -145,6 +154,9 @@ pub(crate) fn current_user() -> Result<CurrentUser> {
 
 /// The SID string of `sid`, the form the descriptor and the owner check use.
 fn sid_string(sid: PSID) -> Result<String> {
+    // SAFETY: `sid` points at a valid SID its caller keeps alive. On success the string is
+    // NUL-terminated UTF-16 from LocalAlloc: the scan stays inside it, and it is copied before
+    // its one LocalFree. The only early return comes before the allocation.
     unsafe {
         let mut sid_str_ptr: *mut u16 = ptr::null_mut();
         if ConvertSidToStringSidW(sid, &mut sid_str_ptr) == 0 {
@@ -162,10 +174,9 @@ fn sid_string(sid: PSID) -> Result<String> {
     }
 }
 
-/// The namespace the install mutex lives in, open while this value lives. It
-/// outlives its creator while any process holds it, and ends with the last
-/// handle. One per process: a process that holds it cannot open it again
-/// (`ERROR_DUP_NAME`), so the lock is taken once per process.
+/// The namespace the install mutex lives in, open while this value lives. It outlives its
+/// creator while any process holds it and ends with the last handle. A process that holds it
+/// cannot open it again (`ERROR_DUP_NAME`), which makes it one per process.
 pub(crate) struct UserNamespace {
     handle: HANDLE,
     descriptor: PSECURITY_DESCRIPTOR,
@@ -177,6 +188,9 @@ impl UserNamespace {
         let sid = user.sid();
         let sddl = wide(&format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", user.sid_text));
         let name = wide(NAMESPACE);
+        // SAFETY: `sddl` and `name` are NUL-terminated and outlive the calls. `descriptor` is
+        // freed once on each failure or handed to `Self`; the boundary, updated through `&mut` by
+        // AddSID, is deleted on every path. `sid` lives in `user`, borrowed throughout.
         unsafe {
             let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -228,6 +242,8 @@ impl UserNamespace {
 impl Drop for UserNamespace {
     fn drop(&mut self) {
         // Closed, not destroyed: another holder's objects stay reachable.
+        // SAFETY: `open` builds `Self` only around a non-null handle and its descriptor, both
+        // owned by this value and released once, here.
         unsafe {
             ClosePrivateNamespace(self.handle, 0);
             LocalFree(self.descriptor.cast());
@@ -255,6 +271,8 @@ impl Drop for InstallLock {
     fn drop(&mut self) {
         // Released before closing: a peer holding a handle would otherwise see
         // both owned until this thread exits.
+        // SAFETY: each handle is null or a mutex this value owns, closed once. Raw handles make
+        // this type `!Send`: it drops on the thread that took the mutex, as ReleaseMutex requires.
         unsafe {
             for handle in [self.legacy, self.handle] {
                 if !handle.is_null() {
@@ -281,6 +299,9 @@ enum Legacy {
 /// limited earlier build cannot open, and that build would report a failure to
 /// lock instead of contention.
 fn legacy_lock(name: &[u16], attributes: &SECURITY_ATTRIBUTES, user: &CurrentUser) -> Legacy {
+    // SAFETY: `name` is NUL-terminated; `attributes` points at the namespace's live descriptor. A
+    // held mutex passes to `Held`; any other is closed once, its owner read only after a timed
+    // out wait.
     unsafe {
         // Null for an object we may not open or of another type.
         let mutex = CreateMutexW(attributes, FALSE, name.as_ptr());
@@ -309,6 +330,8 @@ fn legacy_lock(name: &[u16], attributes: &SECURITY_ATTRIBUTES, user: &CurrentUse
 fn owner_sid(handle: HANDLE) -> Option<String> {
     let mut owner: PSID = ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `handle` is live. On success `owner` points into `descriptor`, read before the one
+    // LocalFree; on failure nothing was allocated.
     unsafe {
         let rc = GetSecurityInfo(
             handle,
@@ -348,6 +371,8 @@ fn acquire(legacy_prefix: &str) -> Result<Option<InstallLock>> {
     let name = wide(&format!("{NAMESPACE}\\{MUTEX_LEAF}"));
     let legacy_name = wide(&format!("{legacy_prefix}{}", user.sid_text));
 
+    // SAFETY: `attributes` points at `namespace`'s descriptor, alive to the end; `h` is checked
+    // non-null. Released only when this thread owns it, closed once, or handed to `InstallLock`.
     unsafe {
         let h = CreateMutexW(&attributes, FALSE, name.as_ptr());
         if h.is_null() {

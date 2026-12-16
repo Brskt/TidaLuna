@@ -18,32 +18,33 @@ pub(crate) fn wait_for_pid(pid: u32) -> Result<()> {
     const WAIT_OBJECT_0: u32 = 0x00000000;
     const WAIT_TIMEOUT: u32 = 0x00000102;
 
-    unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            // Process already gone
-            return Ok(());
-        }
-        // Wait up to 30 seconds
-        let result = WaitForSingleObject(handle, 30_000);
-        CloseHandle(handle);
-        match result {
-            WAIT_OBJECT_0 => Ok(()),
-            WAIT_TIMEOUT => bail!("timeout waiting for PID {pid} to exit"),
-            _ => bail!("WaitForSingleObject failed for PID {pid} (code {result:#010x})"),
-        }
+    // SAFETY: no pointer argument; returns an owned handle or null.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        // Process already gone
+        return Ok(());
+    }
+    // SAFETY: `handle` is the live handle opened above, with SYNCHRONIZE.
+    let result = unsafe { WaitForSingleObject(handle, 30_000) };
+    // SAFETY: `handle` is ours and closed once, before any return.
+    unsafe { CloseHandle(handle) };
+    match result {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => bail!("timeout waiting for PID {pid} to exit"),
+        _ => bail!("WaitForSingleObject failed for PID {pid} (code {result:#010x})"),
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn wait_for_pid(pid: u32) -> Result<()> {
     use std::ffi::c_int;
+    // SAFETY: `kill(2)` from the C library, `pid_t` being `int` on every supported Unix.
     unsafe extern "C" {
         fn kill(pid: c_int, sig: c_int) -> c_int;
     }
 
     for _ in 0..60 {
-        // signal 0 = check if process exists
+        // SAFETY: signal 0 sends nothing, it only asks whether the process exists.
         if unsafe { kill(pid as c_int, 0) } != 0 {
             return Ok(());
         }
@@ -139,6 +140,8 @@ fn try_exclusive_access(path: &Path) -> io::Result<Access> {
     };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; null security attributes and
+    // template are the documented defaults. Returns an owned handle or INVALID_HANDLE_VALUE.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -213,6 +216,7 @@ pub(crate) fn show_error(msg: &str) {
         .chain(Some(0))
         .collect();
 
+    // SAFETY: both strings are NUL-terminated and outlive the blocking call; no owner window.
     unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
             std::ptr::null_mut(),
