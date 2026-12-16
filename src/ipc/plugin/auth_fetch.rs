@@ -226,9 +226,13 @@ async fn fetch_and_answer(
     let Some(cb) = take_ipc_callback(query_id) else {
         return;
     };
-    match result {
-        // Defence-in-depth: scrub any leaked real token before plugin JS sees it.
-        Ok(json) => ipc_callback_ok(&cb, &super::scrub::scrub_real_tokens(json)),
+    // Defence-in-depth: scrub any leaked real token before plugin JS sees it.
+    let json = result.and_then(|mut reply| {
+        super::scrub::scrub_reply(&mut reply);
+        reply.into_json()
+    });
+    match json {
+        Ok(json) => ipc_callback_ok(&cb, &json),
         Err(e @ PluginFetchError::Refused(_)) => {
             ipc_callback_err(&cb, 403, &format!("{channel} {e}"))
         }

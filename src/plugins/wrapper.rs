@@ -123,14 +123,21 @@ var fetch = function(input, init) {
             onSuccess: function(raw) {
                 try {
                     var r = JSON.parse(raw);
+                    // A body that is not UTF-8 comes as base64 (`ReplyBody` in fetch.rs).
+                    var bytes = function() {
+                        return r.bodyBase64 == null ? new TextEncoder().encode(r.body) : Uint8Array.fromBase64(r.bodyBase64);
+                    };
+                    var text = function() {
+                        return r.bodyBase64 == null ? r.body : new TextDecoder().decode(bytes());
+                    };
                     resolve({
                         ok: r.ok, status: r.status, statusText: r.statusText, url: r.url,
-                        headers: new Headers(r.headers || {}),
-                        text: function() { return Promise.resolve(r.body); },
-                        json: function() { return Promise.resolve(JSON.parse(r.body)); },
-                        arrayBuffer: function() { return Promise.resolve(new TextEncoder().encode(r.body).buffer); },
+                        headers: new Headers(r.headers),
+                        text: function() { return Promise.resolve(text()); },
+                        json: function() { return Promise.resolve(JSON.parse(text())); },
+                        arrayBuffer: function() { return Promise.resolve(bytes().buffer); },
                         clone: function() { return Object.assign({}, this); },
-                        blob: function() { return Promise.resolve(new Blob([r.body])); }
+                        blob: function() { return Promise.resolve(new Blob([bytes()])); }
                     });
                 } catch(e) { reject(e); }
             },

@@ -172,6 +172,53 @@ fn load_text(load_id: u64) -> String {
     wrap_plugin_code(URL, &body, load_id, 7, "cap")
 }
 
+/// The page's half of a reply: an image decoded as text, or a `Link` line lost, reaches the plugin
+/// as a success.
+#[test]
+fn a_plugin_reads_every_byte_and_every_header_line_of_a_reply() {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = (0..=255).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let replies = serde_json::json!({
+        "binary": { "headers": [["link", "<a>"], ["link", "<b>"]], "bodyBase64": encoded },
+        "text": { "headers": [], "body": "é" },
+    });
+    let plugin = wrap_plugin_code(
+        URL,
+        "const octets = async (body) => [...new Uint8Array(await body.arrayBuffer())];
+         const [binary, text] = [await fetch('binary'), await fetch('text')];
+         globalThis.__report({
+             binary: await octets(binary),
+             blob: await octets(await binary.blob()),
+             link: binary.headers.get('link'),
+             text: await octets(text),
+         });",
+        1,
+        7,
+        "cap",
+    );
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let (plugin_path, replies_path) = (dir.path().join("p.js"), dir.path().join("r.json"));
+    std::fs::write(&plugin_path, plugin).unwrap();
+    std::fs::write(&replies_path, replies.to_string()).unwrap();
+    let out = Command::new(bun_path(&root))
+        .arg(root.join("tests/unit/plugins/fetch_reply.cjs"))
+        .args([&plugin_path, &replies_path])
+        .arg(root.join("frontend/early-runtime/plugin_loads.js"))
+        .output()
+        .expect("cannot run Bun: build dist/ or put bun on PATH");
+    let seen: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(
+        seen,
+        serde_json::json!({
+            "binary": bytes, "blob": bytes, "link": "<a>, <b>", "text": "é".as_bytes(),
+        })
+    );
+}
+
 /// Restart: a disable unloads load 1, an enable mints 2, a restart reads 2 as live, unloads it and
 /// mints 3, and the enable's code can land after that unload. Mirror: a restart's post-check
 /// unloads its own load 3 after an enable minted 4. The manager ends on 3, then on 4.

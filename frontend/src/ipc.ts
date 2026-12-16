@@ -93,7 +93,7 @@ export interface TidalFetchResponse {
 	status: number;
 	statusText: string;
 	url: string;
-	headers: Record<string, string>;
+	headers: Headers;
 	json<T = any>(): Promise<T>;
 	text(): Promise<string>;
 }
@@ -103,15 +103,17 @@ export const tidalFetch = async (url: string, init?: { method?: string; headers?
 	if (init?.headers && Object.keys(init.headers).length > 0) opts.headers = init.headers;
 	if (init?.body != null) opts.body = init.body;
 	const optsJson = Object.keys(opts).length > 0 ? JSON.stringify(opts) : "{}";
-	const raw: { ok: boolean; status: number; statusText: string; url: string; headers: Record<string, string>; body: string } = await invokeIpc("tidal.fetch", url, optsJson);
+	const raw: { ok: boolean; status: number; statusText: string; url: string; headers: [string, string][]; body?: string; bodyBase64?: string } = await invokeIpc("tidal.fetch", url, optsJson);
+	// A body that is not UTF-8 comes as base64. TypeScript 5.9 has no type for `fromBase64`, hence the cast.
+	const text = raw.body ?? new TextDecoder().decode((Uint8Array as any).fromBase64(raw.bodyBase64));
 	return {
 		ok: raw.ok,
 		status: raw.status,
 		statusText: raw.statusText,
 		url: raw.url,
-		headers: raw.headers ?? {},
-		json: <T = any>() => Promise.resolve(JSON.parse(raw.body) as T),
-		text: () => Promise.resolve(raw.body),
+		headers: new Headers(raw.headers),
+		json: <T = any>() => Promise.resolve(JSON.parse(text) as T),
+		text: () => Promise.resolve(text),
 	};
 };
 
