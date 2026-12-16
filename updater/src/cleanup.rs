@@ -6,9 +6,7 @@ use std::io;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-
-use crate::Manifest;
-use crate::is_safe_relative_path;
+use updater_contract::{Manifest, is_safe_relative_path};
 
 /// Read and parse a manifest from disk. Returns `None` for missing or
 /// unparseable input: callers treat that as "no diff input" rather

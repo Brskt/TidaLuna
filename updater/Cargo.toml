@@ -6,17 +6,9 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
-base16ct = { workspace = true }
-base64 = { workspace = true }
-ed25519-dalek = { workspace = true }
-reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-flate2 = { workspace = true }
-tar = { workspace = true }
+updater-contract = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winres = "0.1.12"
@@ -33,4 +25,3 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
-zip = { workspace = true }

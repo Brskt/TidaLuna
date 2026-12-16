@@ -68,6 +68,7 @@ fn collect_files(
         if path.is_dir() {
             collect_files(&path, base, files)?;
         } else if name != MANIFEST_FILE && name != format!("{MANIFEST_FILE}.sig") {
+            // The manifest cannot list its own hash; the updater writes it from the signed copy.
             files.insert(name, file_entry(&path)?);
         }
     }

@@ -1,14 +1,18 @@
 // Every line goes through say!, which a dead stderr cannot turn into a panic.
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 #![deny(clippy::allow_attributes)]
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use updater_contract::journal::{
+    self, Aside, Found, Journal, JournalFile, JournalState, Landed, Resolution,
+};
+use updater_contract::{
+    MANIFEST_FILE, Manifest, STAGING_DIR, manifest_asset_name, same_path, sha256_file,
+};
 
 /// `eprintln!` without its panic. The app spawns the updater on its own stderr, and once that
 /// pipe or terminal is gone (EPIPE, ENOSPC) `eprintln!` would panic mid-install. A line that
@@ -21,95 +25,80 @@ macro_rules! say {
 
 mod cleanup;
 mod cli;
-mod download;
-mod extract;
 #[cfg(target_os = "windows")]
 mod lock;
 mod manifest;
 mod platform;
 mod process;
 
-#[path = "../../src/updater/repo.rs"]
-mod repo;
-
 #[cfg(target_os = "linux")]
 #[path = "../../src/updater/install_lock.rs"]
 mod install_lock;
 
 use cli::Request;
-use download::{download_and_verify_manifest, download_file, fetch_release};
-use extract::extract_archive;
-use manifest::{is_safe_relative_path, sha256_file, verify_delta_base, verify_manifest_signature};
+use manifest::{verify_delta_base, verify_manifest_signature};
 #[cfg(target_os = "linux")]
 use platform::enforce_sandbox_protocol_gate;
-use platform::{ARCHIVE_SUFFIX, TARGET, delta_archive_name};
 use process::{probe_exclusive_access, relaunch, show_error, wait_for_pid};
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Manifest {
-    pub(crate) version: String,
-    pub(crate) min_version: String,
-    pub(crate) target: String,
-    pub(crate) files: BTreeMap<String, FileEntry>,
-    /// Linux-only: minimum value of `/usr/lib/tidalunar/SANDBOX_PROTOCOL_VERSION`
-    /// the system bootstrap must have for this update to be safe to apply.
-    /// Defaults to `None` for backwards compatibility with manifests generated
-    /// before the field was added (2026-04). Mirrors the field in
-    /// `src/updater/types.rs::Manifest` (the in-app updater).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sandbox_protocol_required: Option<u32>,
-    /// Mirrors `src/updater/types.rs::Manifest::delta_from`: the previous
-    /// release this update's delta archive diffs against, or `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) delta_from: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct FileEntry {
-    sha256: String,
-    size: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Journal {
-    version: String,
-    state: JournalState,
-    files: Vec<JournalFile>,
-    #[serde(default)]
-    deleted_files: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum JournalState {
-    Pending,
-    Committed,
-}
-
-#[derive(Serialize, Deserialize)]
-struct JournalFile {
-    path: String,
-    backup: String,
-    #[serde(default)]
-    is_new: bool,
-}
-
-#[derive(Deserialize)]
-struct GhRelease {
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-}
 
 struct Args {
     pid: u32,
     version: String,
     app_dir: PathBuf,
+    /// The app staged the update and always passes the flag: the helper downloads nothing, and a
+    /// command line without it is refused.
     skip_download: bool,
+}
+
+/// The staged manifest once its signature checks out, with the exact bytes signed.
+struct Verified {
+    manifest: Manifest,
+    bytes: Vec<u8>,
+}
+
+/// Where a step's new bytes come from.
+enum Payload<'a> {
+    /// The file of the same path in the staging folder.
+    Staged,
+    /// Bytes held in memory: the installed manifest, written from the signed copy.
+    Signed(&'a [u8]),
+}
+
+struct Step<'a> {
+    path: String,
+    is_new: bool,
+    payload: Payload<'a>,
+}
+
+struct Plan<'a> {
+    steps: Vec<Step<'a>>,
+    /// Files the installed manifest lists and the new one drops, and what an earlier apply still
+    /// owes that this release does not ship: deleted once this apply commits.
+    removed: Vec<String>,
+    /// What an earlier apply still owes, unfiltered: owed again if this apply is undone.
+    carried: Vec<String>,
+}
+
+impl Plan<'_> {
+    /// Take on an earlier apply's debt, then drop from the deletions every path this release ships.
+    /// Such a path is live once the apply commits; an undo puts the old release back, where it is
+    /// not live, and `carried` keeps the full debt.
+    fn owing(mut self, owed: Vec<String>, manifest: &Manifest) -> Self {
+        for path in &owed {
+            if !self.removed.iter().any(|r| same_path(r, path)) {
+                self.removed.push(path.clone());
+            }
+        }
+        let mut removed = std::mem::take(&mut self.removed);
+        removed.retain(|path| !self.ships(path, manifest));
+        self.removed = removed;
+        self.carried = owed;
+        self
+    }
+
+    fn ships(&self, path: &str, manifest: &Manifest) -> bool {
+        manifest.ships(path) || self.steps.iter().any(|s| same_path(&s.path, path))
+    }
 }
 
 fn main() {
@@ -151,7 +140,7 @@ fn run(args: Args) -> Result<()> {
             bail!("install/update mutex held by another process");
         }
     };
-    // A filesystem that takes no lock leaves the apply unmarked, as it always was.
+    // A filesystem that takes no lock leaves the apply unmarked.
     #[cfg(target_os = "linux")]
     let install_lock = match install_lock::try_acquire_in(&args.app_dir) {
         Ok(Some(lock)) => Some(lock),
@@ -165,59 +154,62 @@ fn run(args: Args) -> Result<()> {
         }
     };
 
-    // 1. Wait for the app to exit
+    if !args.skip_download {
+        bail!("no staged update to apply: check for updates again in TidaLunar");
+    }
+
     say!("[updater] Waiting for PID {} to exit...", args.pid);
     wait_for_pid(args.pid)?;
     say!("[updater] PID {} exited", args.pid);
 
-    // 2. Probe exclusive access on critical files
     say!("[updater] Checking file locks...");
     probe_exclusive_access(&args.app_dir)?;
 
-    let staging_dir = args.app_dir.join(".update-staging");
+    let owed = settle_earlier_journal(&args.app_dir)?;
+    if !owed.is_empty() {
+        say!("[updater] Carrying over: {}", owed.join(", "));
+    }
 
-    let manifest = if args.skip_download {
-        verify_prestaged(&args, &staging_dir)?
-    } else {
-        download_and_stage(&args, &staging_dir)?
-    };
+    let staging_dir = args.app_dir.join(STAGING_DIR);
+    let verified = verify_prestaged(&args, &staging_dir)?;
+    let plan =
+        plan_updates(&args.app_dir, &verified, &staging_dir)?.owing(owed, &verified.manifest);
 
-    // 7. Determine which files need updating
-    let files_to_update = plan_updates(&args, &manifest, &staging_dir)?;
-
-    if files_to_update.is_empty() {
+    if plan.steps.is_empty() {
         say!("[updater] All files already up to date");
-        cleanup(&staging_dir, &args.app_dir, &[]);
+        remove_staging(&staging_dir);
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         drop(install_lock);
         relaunch(&args.app_dir)?;
         return Ok(());
     }
 
-    let file_names: Vec<&str> = files_to_update.iter().map(|(p, _)| p.as_str()).collect();
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.path.as_str()).collect();
     say!(
         "[updater] {} files to update: {}",
-        files_to_update.len(),
-        file_names.join(", ")
+        names.len(),
+        names.join(", ")
     );
-
-    // 7b. Determine files to delete (present in old manifest but absent in new)
-    let deleted_files: Vec<String> = cleanup::read_manifest(&args.app_dir.join("manifest.json"))
-        .map(|old_manifest| cleanup::diff_removed(&old_manifest, &manifest, &args.app_dir))
-        .unwrap_or_default();
-    if !deleted_files.is_empty() {
+    if !plan.removed.is_empty() {
         say!(
             "[updater] {} files to remove: {}",
-            deleted_files.len(),
-            deleted_files.join(", ")
+            plan.removed.len(),
+            plan.removed.join(", ")
         );
     }
 
-    let committed = commit_update(&args, &staging_dir, &files_to_update, deleted_files)?;
+    let (committed, landed) = match commit_update(&args, &staging_dir, &plan) {
+        Ok(done) => done,
+        Err(e) => {
+            // Under the lock still: an app started meanwhile must not resolve the same journal.
+            undo_failed_apply(&args.app_dir, &staging_dir);
+            return Err(e);
+        }
+    };
 
-    // 10. Cleanup and relaunch
     say!("[updater] Cleaning up...");
-    cleanup(&staging_dir, &args.app_dir, &committed.files);
+    finish_committed(&args.app_dir, &committed, landed);
+    remove_staging(&staging_dir);
 
     say!("[updater] Update complete, relaunching...");
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -227,169 +219,127 @@ fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn verify_prestaged(args: &Args, staging_dir: &Path) -> Result<Manifest> {
-    // Pre-downloaded by main process - re-verify signature and validate version
+/// Settle a journal an earlier apply left: kept for its leftovers, or written by the app after it
+/// put the previous version back. Returns what it still owes, for this apply's journal to carry: a
+/// new journal written over it would lose what it names.
+fn settle_earlier_journal(app_dir: &Path) -> Result<Vec<String>> {
+    match journal::read(app_dir) {
+        Found::Absent => Ok(Vec::new()),
+        Found::Torn => journal::discard(app_dir)
+            .context("discard a torn update journal")
+            .map(|()| Vec::new()),
+        Found::Unreadable(e) => Err(e).context("read the update journal"),
+        Found::Journal(earlier) => match earlier.resolve(app_dir) {
+            Resolution::Done => Ok(close_resolved(app_dir, &earlier, &[])),
+            Resolution::PutBack(asides) => Ok(close_resolved(app_dir, &earlier, &asides)),
+            // The install is whole: what it still owes is only files to delete.
+            Resolution::Leftovers(left) => Ok(left.into_iter().map(|u| u.path).collect()),
+            Resolution::Inconsistent(left) => {
+                bail!("an earlier update is not finished: {}", describe(&left))
+            }
+            Resolution::Unknown => bail!("an update journal from a newer TidaLunar is in the way"),
+        },
+    }
+}
+
+/// Close a journal `resolve` has just emptied or undone: delete it, or replace it with the debt it
+/// leaves and finish that at once. Returns the paths still owed.
+fn close_resolved(app_dir: &Path, resolved: &Journal, asides: &[Aside]) -> Vec<String> {
+    let Some(debt) = resolved.debt_after_undo(asides) else {
+        if let Err(e) = journal::discard(app_dir) {
+            say!("[updater] Update journal not deleted: {e}");
+        }
+        return Vec::new();
+    };
+    match journal::write(app_dir, &debt) {
+        Ok(landed) => finish_committed(app_dir, &debt, landed),
+        Err(e) => {
+            say!("[updater] What the undone update owes was not recorded: {e}");
+            debt.deleted_files
+        }
+    }
+}
+
+/// Finish a committed journal just written, and return the paths still owed. When its name was not
+/// flushed it is left for the app: a power cut may bring the pending journal back, and undoing
+/// that one needs the backups this one would delete.
+fn finish_committed(app_dir: &Path, committed: &Journal, landed: Landed) -> Vec<String> {
+    if let Landed::NameNotFlushed(e) = landed {
+        say!("[updater] Update journal not flushed ({e}): left for the app to finish");
+        return committed.deleted_files.clone();
+    }
+    match committed.resolve(app_dir) {
+        Resolution::Done => {
+            if let Err(e) = journal::discard(app_dir) {
+                say!("[updater] Update journal not deleted: {e}");
+            }
+            Vec::new()
+        }
+        // The leftovers can include, on Windows, the helper's own replaced image: a running image
+        // refuses deletion. The journal stays for the app to finish on its next start.
+        Resolution::Leftovers(left) => {
+            say!("[updater] Left for the app to finish: {}", describe(&left));
+            left.into_iter().map(|u| u.path).collect()
+        }
+        // A committed journal only finishes.
+        Resolution::PutBack(_) | Resolution::Inconsistent(_) | Resolution::Unknown => {
+            committed.deleted_files.clone()
+        }
+    }
+}
+
+fn verify_prestaged(args: &Args, staging_dir: &Path) -> Result<Verified> {
     say!("[updater] Using pre-downloaded staging...");
-    let manifest_name = format!("manifest-{TARGET}.json");
+    let manifest_name = manifest_asset_name();
     let sig_name = format!("{manifest_name}.sig");
 
-    let manifest_bytes =
-        fs::read(staging_dir.join(&manifest_name)).context("read staged manifest")?;
+    let bytes = fs::read(staging_dir.join(&manifest_name)).context("read staged manifest")?;
     let sig_b64 =
         fs::read_to_string(staging_dir.join(&sig_name)).context("read staged signature")?;
 
-    verify_manifest_signature(&manifest_bytes, &sig_b64)?;
+    verify_manifest_signature(&bytes, &sig_b64)?;
 
-    let manifest: Manifest =
-        serde_json::from_slice(&manifest_bytes).context("parse staged manifest")?;
-
-    if manifest.version != args.version {
-        bail!(
-            "staged manifest version mismatch: expected {}, got {}",
-            args.version,
-            manifest.version
-        );
-    }
-    if manifest.target != TARGET {
-        bail!(
-            "manifest target mismatch: expected {TARGET}, got {}",
-            manifest.target
-        );
-    }
+    let manifest: Manifest = serde_json::from_slice(&bytes).context("parse staged manifest")?;
+    manifest.verify_release(&args.version)?;
+    manifest.verify_target()?;
 
     #[cfg(target_os = "linux")]
     enforce_sandbox_protocol_gate(&manifest)?;
 
-    // This gate turns "unchanged" from an inference about versions into a verified claim. Only
-    // the `--skip-download` path needs it, the archive having been staged by the app with no
-    // loop of ours to check it. download_and_stage already ran the same call inside its loop,
-    // against the same manifest and directories with nothing touched in between; a
-    // second call there re-hashes the whole install for an answer that cannot have changed.
+    // Turns "unchanged" from an inference about versions into a verified claim: a delta omits
+    // files, and this checks them on disk.
     if let Err(what) = verify_delta_base(&manifest, &args.app_dir, staging_dir) {
         bail!("{what}");
     }
 
-    Ok(manifest)
+    Ok(Verified { manifest, bytes })
 }
 
-fn download_and_stage(args: &Args, staging_dir: &Path) -> Result<Manifest> {
-    // Full download path (original behavior)
-    say!("[updater] Fetching release v{}...", args.version);
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(format!("TidaLunar-Updater/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("failed to create HTTP client")?;
-
-    let release = fetch_release(&client, &args.version)?;
-
-    say!("[updater] Downloading manifest...");
-    let manifest = download_and_verify_manifest(&client, &release)?;
-
-    if manifest.target != TARGET {
-        bail!(
-            "manifest target mismatch: expected {TARGET}, got {}",
-            manifest.target
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    enforce_sandbox_protocol_gate(&manifest)?;
-
-    // The currently-installed app version comes from its bundled manifest,
-    // NOT env!("CARGO_PKG_VERSION") (which is the updater binary's own
-    // version, unrelated to the app). delta_from is an app version.
-    let installed_version =
-        cleanup::read_manifest(&args.app_dir.join("manifest.json")).map(|m| m.version);
-    let mut use_delta = matches!(
-        (&manifest.delta_from, &installed_version),
-        (Some(d), Some(i)) if d == i
-    );
-    // A delta assumes every file it left out is already correct on disk, a claim about the
-    // two releases and not about this install. Checked after extraction, with the full
-    // archive retried when it fails; bailing would let one damaged file block every future
-    // update through this entry point, as the in-app downloader also reasons.
-    loop {
-        if staging_dir.exists() {
-            fs::remove_dir_all(staging_dir).context("failed to clean old staging dir")?;
-        }
-        fs::create_dir_all(staging_dir).context("failed to create staging dir")?;
-
-        say!("[updater] Downloading update package...");
-        let delta_name = delta_archive_name(&args.version);
-        let (archive_name, archive_url) = {
-            let delta = if use_delta {
-                release.assets.iter().find(|a| a.name == delta_name)
-            } else {
-                None
-            };
-            match delta {
-                Some(a) => {
-                    say!(
-                        "[updater] Using delta from v{}",
-                        installed_version.as_deref().unwrap_or("?")
-                    );
-                    (delta_name.clone(), a.browser_download_url.clone())
-                }
-                None => {
-                    use_delta = false;
-                    let full = format!("tidalunar_{}_{ARCHIVE_SUFFIX}", args.version);
-                    let a = release
-                        .assets
-                        .iter()
-                        .find(|x| x.name == full)
-                        .context(format!("release missing asset: {full}"))?;
-                    (full, a.browser_download_url.clone())
-                }
-            }
-        };
-
-        let archive_path = staging_dir.join(&archive_name);
-        download_file(&client, &archive_url, &archive_path)?;
-
-        say!("[updater] Extracting...");
-        extract_archive(&archive_path, staging_dir)?;
-        fs::remove_file(&archive_path).ok();
-
-        match verify_delta_base(&manifest, &args.app_dir, staging_dir) {
-            Ok(()) => break,
-            // Only reachable while `use_delta` holds, and the retry clears it; the
-            // fallback fires exactly once.
-            Err(what) if use_delta => {
-                say!(
-                    "[updater] Local base does not match the delta's assumption ({what}); \
-                     re-downloading the full archive"
-                );
-                use_delta = false;
-            }
-            Err(what) => bail!("{what}"),
-        }
-    }
-
-    Ok(manifest)
-}
-
-fn plan_updates(
-    args: &Args,
-    manifest: &Manifest,
+fn plan_updates<'a>(
+    app_dir: &Path,
+    verified: &'a Verified,
     staging_dir: &Path,
-) -> Result<Vec<(String, bool)>> {
+) -> Result<Plan<'a>> {
     say!("[updater] Comparing files...");
-    let mut files_to_update: Vec<(String, bool)> = Vec::new(); // (path, is_new)
+    let manifest = &verified.manifest;
+    let mut steps = Vec::new();
 
     for (rel_path, entry) in &manifest.files {
-        let local_path = args.app_dir.join(rel_path);
+        // Written from the signed bytes below, never from a staged copy.
+        if rel_path == MANIFEST_FILE {
+            continue;
+        }
+        let local_path = app_dir.join(rel_path);
         let staged_path = staging_dir.join(rel_path);
 
         if !staged_path.exists() {
             // Absent from the archive is the release calling this file unchanged, a claim
-            // `verify_delta_base` has already checked against this disk on either path (in
-            // download_and_stage's loop, or at the end of verify_prestaged). The existing
-            // copy stands.
+            // `verify_delta_base` has already checked against this disk. The existing copy stands.
             continue;
         }
 
-        // Verify staged file matches manifest
-        let staged_hash = sha256_file(&staged_path)?;
+        let staged_hash =
+            sha256_file(&staged_path).with_context(|| format!("hash staged {rel_path}"))?;
         if staged_hash != entry.sha256 {
             bail!(
                 "staged file {rel_path} hash mismatch: expected {}, got {staged_hash}",
@@ -397,120 +347,196 @@ fn plan_updates(
             );
         }
 
-        // Check if local file differs
         let local_exists = local_path.exists();
-        let needs_update = if local_exists {
-            let local_hash = sha256_file(&local_path)?;
-            local_hash != entry.sha256
-        } else {
-            true
-        };
+        let needs_update = !local_exists
+            || sha256_file(&local_path).with_context(|| format!("hash installed {rel_path}"))?
+                != entry.sha256;
 
         if needs_update {
-            files_to_update.push((rel_path.clone(), !local_exists));
+            steps.push(Step {
+                path: rel_path.clone(),
+                is_new: !local_exists,
+                payload: Payload::Staged,
+            });
         }
     }
 
-    Ok(files_to_update)
+    // The installed manifest is read once, before the apply replaces it. The files the new one
+    // drops come from it; its replacement lets the next update diff against the build really there.
+    let installed_path = app_dir.join(MANIFEST_FILE);
+    let installed = cleanup::read_manifest(&installed_path);
+    let removed = installed
+        .as_ref()
+        .map(|old| cleanup::diff_removed(old, manifest, app_dir))
+        .unwrap_or_default();
+    if !installed
+        .as_ref()
+        .is_some_and(|old| old.same_release(manifest))
+    {
+        // Last: until it is in place, the manifest on disk still describes the files a rollback
+        // would put back.
+        steps.push(Step {
+            path: MANIFEST_FILE.to_owned(),
+            is_new: !installed_path.exists(),
+            payload: Payload::Signed(&verified.bytes),
+        });
+    }
+
+    Ok(Plan {
+        steps,
+        removed,
+        carried: Vec::new(),
+    })
 }
 
-fn commit_update(
-    args: &Args,
-    staging_dir: &Path,
-    files_to_update: &[(String, bool)],
-    deleted_files: Vec<String>,
-) -> Result<Journal> {
-    // 8. Write transaction journal
-    let journal_path = args.app_dir.join(".update-journal.json");
-    let journal = Journal {
+/// Returns the committed journal and whether its name is durable (`Landed`).
+fn commit_update(args: &Args, staging_dir: &Path, plan: &Plan) -> Result<(Journal, Landed)> {
+    let app_dir = &args.app_dir;
+    let pending = Journal {
         version: args.version.clone(),
         state: JournalState::Pending,
-        files: files_to_update
+        files: plan
+            .steps
             .iter()
-            .map(|(p, is_new)| JournalFile {
-                path: p.clone(),
-                backup: format!("{p}.bak"),
-                is_new: *is_new,
+            .map(|step| JournalFile {
+                path: step.path.clone(),
+                backup: format!("{}.bak", step.path),
+                is_new: step.is_new,
             })
             .collect(),
-        deleted_files,
+        deleted_files: plan.removed.clone(),
+        carried: plan.carried.clone(),
     };
-    write_journal(&journal_path, &journal)?;
 
-    // 9. Commit phase - rename originals to .bak, move staged to final
+    // A backup already under one of these names is no copy of this apply's: a rollback would
+    // rename it over the current file and put an older build in place.
+    for jf in &pending.files {
+        match fs::remove_file(app_dir.join(&jf.backup)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("remove stale backup {}", jf.backup));
+            }
+            _ => {}
+        }
+    }
+
+    let landed = journal::write(app_dir, &pending).context("write the update journal")?;
+    // Every rename below relies on the journal's name being flushed: a power cut that lost it
+    // would leave those renames with no journal naming them.
+    if let Some(e) = landed.flush_failed() {
+        bail!("flush the update journal: {e}");
+    }
+    if let Landed::NameNotFlushed(e) = &landed {
+        say!("[updater] Update journal written, its folder not flushed: {e}");
+    }
+
+    // Retire the staged manifest first: the moves below empty the staging, and the app takes a
+    // staging holding that manifest for a whole update.
+    match fs::remove_file(staging_dir.join(manifest_asset_name())) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("retire the staged manifest");
+        }
+        _ => {}
+    }
+
     say!("[updater] Applying update...");
-    for jf in &journal.files {
-        let original = args.app_dir.join(&jf.path);
-        let backup = args.app_dir.join(&jf.backup);
-        let staged = staging_dir.join(&jf.path);
+    for (step, jf) in plan.steps.iter().zip(&pending.files) {
+        let original = app_dir.join(&jf.path);
+        let backup = app_dir.join(&jf.backup);
 
-        // Ensure parent dir exists for new files
         if let Some(parent) = original.parent() {
-            fs::create_dir_all(parent).ok();
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create the folder of {}", jf.path))?;
         }
 
-        // Rename original → .bak (if exists)
         if original.exists() {
-            if backup.exists() {
-                fs::remove_file(&backup).ok();
-            }
             fs::rename(&original, &backup)
                 .with_context(|| format!("failed to backup {}", jf.path))?;
         }
 
-        // Move staged → final position
-        if let Err(e) = fs::rename(&staged, &original) {
-            // rename failed - try copy as fallback (cross-device)
-            fs::copy(&staged, &original)
-                .with_context(|| format!("failed to install {} (rename: {e})", jf.path))?;
-            fs::remove_file(&staged).ok();
+        match step.payload {
+            Payload::Staged => {
+                let staged = staging_dir.join(&jf.path);
+                if let Err(e) = fs::rename(&staged, &original) {
+                    // The rename failed: copy instead, which works across devices.
+                    fs::copy(&staged, &original)
+                        .with_context(|| format!("failed to install {} (rename: {e})", jf.path))?;
+                    fs::remove_file(&staged).ok();
+                }
+            }
+            Payload::Signed(bytes) => write_synced(&original, bytes)
+                .with_context(|| format!("failed to install {}", jf.path))?,
         }
     }
 
-    // Delete obsolete files (from old layout)
-    for del_path in &journal.deleted_files {
-        let to_delete = args.app_dir.join(del_path);
-        if fs::remove_file(&to_delete).is_ok() {
-            say!("[updater] Removed obsolete: {del_path}");
-        }
-    }
+    // Before any obsolete file goes: a rollback cannot bring one back, a committed journal
+    // finishes deleting them.
+    let committed = pending.commit();
+    let landed =
+        journal::write(app_dir, &committed).context("mark the update journal committed")?;
+    Ok((committed, landed))
+}
 
-    // Mark journal as committed
-    let committed = Journal {
-        version: journal.version,
-        state: JournalState::Committed,
-        files: journal.files,
-        deleted_files: journal.deleted_files,
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Roll back a failed apply, then drop its staging when the staged manifest is gone: the app adopts
+/// a staging only by that manifest.
+fn undo_failed_apply(app_dir: &Path, staging_dir: &Path) {
+    roll_back(app_dir);
+    if matches!(
+        staging_dir.join(manifest_asset_name()).try_exists(),
+        Ok(false)
+    ) {
+        remove_staging(staging_dir);
+    }
+}
+
+/// Undo a failed apply from its pending journal; one never written left nothing to undo.
+fn roll_back(app_dir: &Path) {
+    let Found::Journal(pending) = journal::read(app_dir) else {
+        return;
     };
-    write_journal(&journal_path, &committed)?;
-
-    Ok(committed)
+    if pending.state != JournalState::Pending {
+        return;
+    }
+    say!("[updater] Rolling back...");
+    match pending.resolve(app_dir) {
+        Resolution::Done => {
+            close_resolved(app_dir, &pending, &[]);
+        }
+        Resolution::PutBack(asides) => {
+            let moved: Vec<String> = asides
+                .iter()
+                .map(|a| format!("{} -> {}", a.path, a.name))
+                .collect();
+            say!("[updater] Held files set aside: {}", moved.join(", "));
+            close_resolved(app_dir, &pending, &asides);
+        }
+        Resolution::Inconsistent(left) | Resolution::Leftovers(left) => say!(
+            "[updater] Rollback incomplete, left for the app: {}",
+            describe(&left)
+        ),
+        Resolution::Unknown => {}
+    }
 }
 
-fn write_journal(path: &Path, journal: &Journal) -> Result<()> {
-    let json = serde_json::to_string_pretty(journal).context("serialize journal")?;
-    let mut file =
-        fs::File::create(path).with_context(|| format!("create journal {}", path.display()))?;
-    file.write_all(json.as_bytes())?;
-    file.sync_all()?; // fsync
-    Ok(())
+fn remove_staging(staging_dir: &Path) {
+    match fs::remove_dir_all(staging_dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            say!("[updater] Staging folder not deleted: {e}");
+        }
+        _ => {}
+    }
 }
 
-fn cleanup(staging_dir: &Path, app_dir: &Path, files: &[JournalFile]) {
-    // Remove .bak files
-    for jf in files {
-        let backup = app_dir.join(&jf.backup);
-        fs::remove_file(&backup).ok();
-    }
-
-    // Remove staging dir
-    if staging_dir.exists() {
-        fs::remove_dir_all(staging_dir).ok();
-    }
-
-    // Remove journal
-    let journal_path = app_dir.join(".update-journal.json");
-    fs::remove_file(&journal_path).ok();
+fn describe(left: &[journal::Unresolved]) -> String {
+    left.iter()
+        .map(|u| format!("{} ({})", u.path, u.error))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]

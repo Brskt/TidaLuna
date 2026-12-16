@@ -86,6 +86,11 @@ impl Manifest {
         self.files.keys().any(|listed| same_path(listed, path))
     }
 
+    /// The same release: CI's stamps on the published copy (`delta_from`) do not count.
+    pub fn same_release(&self, other: &Self) -> bool {
+        self.version == other.version && self.target == other.target && self.files == other.files
+    }
+
     /// The signature covers the manifest, not the release tag it came under: an older signed
     /// manifest put up under a newer tag would install the older build.
     pub fn verify_release(&self, release: &str) -> Result<(), ReleaseMismatch> {

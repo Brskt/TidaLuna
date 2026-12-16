@@ -5118,19 +5118,12 @@ name = "updater"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "base16ct",
- "base64 0.23.1",
- "ed25519-dalek",
- "flate2",
- "reqwest",
  "serde",
  "serde_json",
- "sha2 0.11.3",
- "tar",
  "tempfile",
+ "updater-contract",
  "windows-sys 0.61.2",
  "winres",
- "zip",
 ]
 
 [[package]]

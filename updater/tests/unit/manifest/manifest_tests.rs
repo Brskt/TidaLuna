@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 
+use updater_contract::{FileEntry, Manifest};
+
 use super::verify_delta_base;
-use crate::{FileEntry, Manifest};
 
 #[test]
 fn verify_delta_base_rejects_an_omitted_file_whose_local_copy_differs() {
