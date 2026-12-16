@@ -49,10 +49,10 @@ enum HandOff {
     Landed,
     /// Longer than the channel carries, refused before anything was sent.
     TooLong,
-    /// Nothing answered, and nothing appeared within the budget.
+    /// Nothing answered, and nothing appeared within the grace given a holder still binding.
     NoListener,
-    /// Something answered and stayed busy for the whole budget. Windows only: a
-    /// datagram socket has no busy state to observe.
+    /// Something answered and stayed busy for the whole budget. Windows only: a Unix channel has
+    /// no busy state to observe.
     #[cfg(windows)]
     Busy,
     /// The name answered, but another account holds it. Nothing was granted or
@@ -71,6 +71,10 @@ enum HandOff {
     /// The attempt itself broke: a write that failed, or a channel we could not
     /// even open.
     Failed,
+    /// The message may have gone out, and no answer we know came back: the running instance may
+    /// or may not have it.
+    #[cfg(all(unix, any(target_os = "macos", test)))]
+    Unanswered,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -90,6 +94,8 @@ impl HandOff {
             #[cfg(target_os = "linux")]
             Self::Closing => "the running instance is closing",
             Self::Failed => "the channel failed",
+            #[cfg(all(unix, any(target_os = "macos", test)))]
+            Self::Unanswered => "the channel did not answer",
         }
     }
 }
@@ -148,6 +154,15 @@ impl Attempt {
     /// Ungated: this process exits before reading the persisted log level, and a
     /// click whose link never opens leaves no other trace.
     fn report_lost(&self) {
+        #[cfg(all(unix, any(target_os = "macos", test)))]
+        if self.link == HandOff::Unanswered {
+            crate::verr!(
+                "[LOCK]   deep link may not have been delivered ({}); {}",
+                self.link.reason(),
+                self.focus
+            );
+            return;
+        }
         crate::verr!(
             "[LOCK]   deep link not delivered ({}); {}",
             self.link.reason(),
@@ -477,3 +492,6 @@ mod unix_common;
 
 #[cfg(target_os = "linux")]
 mod linux_impl;
+
+#[cfg(all(target_os = "linux", test))]
+mod stream_channel;
