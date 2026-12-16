@@ -174,7 +174,7 @@ fn a_finished_download_nobody_wants_any_more_is_not_announced() {
     let mut state = state_holding(UpdaterPhase::Idle, None);
 
     assert!(
-        !state.finish_download("9.9.9"),
+        !state.finish_download(&tokio_util::sync::CancellationToken::new()),
         "a download the state had already voided announced itself ready"
     );
     assert!(matches!(state.phase, UpdaterPhase::Idle));
@@ -563,6 +563,35 @@ fn a_cancel_stops_a_download_and_nothing_else() {
         };
         assert_eq!(state.phase, after, "{phase:?}");
     }
+}
+
+/// A download cancelled while its failure is already on its way, then started again for the same
+/// version: the old task's end must not take the phase of the new one, which a version alone
+/// cannot tell apart.
+#[tokio::test]
+async fn a_superseded_download_cannot_end_the_one_that_replaced_it() {
+    let mut state = state_holding(UpdaterPhase::Idle, offer("9.9.9"));
+    let mut first = None;
+    state.begin_download("9.9.9".to_string(), |token| {
+        first = Some(token);
+        tokio::spawn(std::future::pending())
+    });
+    let first = first.unwrap();
+    assert!(state.cancel_download());
+    state.begin_download(
+        "9.9.9".to_string(),
+        |_| tokio::spawn(std::future::pending()),
+    );
+
+    assert!(
+        !state.fail_download(&first),
+        "the old task ended the new download"
+    );
+    assert!(
+        !state.finish_download(&first),
+        "the old task announced the new download"
+    );
+    assert_eq!(state.phase, UpdaterPhase::Downloading("9.9.9".to_string()));
 }
 
 /// An apply sent right after a switch to stable is claimed before the switch's own task takes

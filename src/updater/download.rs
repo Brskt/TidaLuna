@@ -37,14 +37,14 @@ pub(super) async fn download_update(
         Ok(attempt) => attempt,
         Err(e) => {
             let mut state = UPDATER_STATE.lock().await;
-            state.reset_to_idle();
-            if cancel.is_cancelled() {
-                crate::vprintln!("[UPDATER] Download cancelled for v{version}");
-            } else {
+            if state.fail_download(&cancel) {
                 crate::vprintln!("[UPDATER] Download failed for v{version}: {e}");
                 // Handed over unescaped: `emit_ipc_event_with_args` encodes every argument, and
                 // a caller that escapes first is escaping what the encoder then escapes again.
                 crate::app_state::emit_ipc_event_with_args("updater.error", &[&e.to_string()]);
+            } else {
+                // Cancelled, dismissed, or replaced by a later download that keeps the phase.
+                crate::vprintln!("[UPDATER] Download of v{version} superseded: {e}");
             }
             return;
         }
@@ -58,7 +58,7 @@ pub(super) async fn download_update(
     let promoted = loop {
         tries += 1;
         let mut state = UPDATER_STATE.lock().await;
-        if !state.still_downloading(&version) {
+        if !state.owns(&cancel) {
             // An end the abort missed: it only lands at an await. Announcing now would offer a
             // version the state has already dropped.
             crate::vprintln!("[UPDATER] v{version} is no longer wanted; dropping its staging");
@@ -66,7 +66,7 @@ pub(super) async fn download_update(
         }
         match promotion.try_once(&attempt) {
             Ok(()) => {
-                state.finish_download(&version);
+                state.finish_download(&cancel);
                 crate::vprintln!("[UPDATER] Pre-download complete for v{version}");
                 crate::app_state::emit_ipc_event_with_args("updater.ready", &[&version]);
                 break true;
@@ -80,7 +80,7 @@ pub(super) async fn download_update(
             }
             Err(e) => {
                 crate::verr!("[UPDATER] v{version} was downloaded but could not be staged: {e}");
-                state.reset_to_idle();
+                state.fail_download(&cancel);
                 crate::app_state::emit_ipc_event_with_args(
                     "updater.error",
                     &[&format!("The update could not be staged: {e}")],

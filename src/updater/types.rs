@@ -2,6 +2,7 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as TokioMutex;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::UpdateChannel;
@@ -247,9 +248,12 @@ impl CheckSettlement {
 }
 
 pub(crate) struct UpdaterState {
-    pub phase: UpdaterPhase,
-    pub task: Option<tokio::task::JoinHandle<()>>,
-    pub cancel: Option<CancellationToken>,
+    /// `Downloading` is entered only by [`UpdaterState::begin_download`], with `task` and `cancel`.
+    phase: UpdaterPhase,
+    task: Option<JoinHandle<()>>,
+    /// The running download's identity: each one gets its own token, compared by pointer, where
+    /// two downloads of one version carry the same phase.
+    cancel: Option<CancellationToken>,
     pub last_info: Option<UpdateInfo>,
     /// The channel this state's offer speaks for, or `None` before any check has settled.
     ///
@@ -263,12 +267,53 @@ pub(crate) struct UpdaterState {
 }
 
 impl UpdaterState {
-    pub(super) fn reset_task(&mut self) {
+    pub(super) fn phase(&self) -> &UpdaterPhase {
+        &self.phase
+    }
+
+    pub(super) fn claim_apply(
+        &mut self,
+        version: &str,
+        claimed_under: UpdateChannel,
+    ) -> ClaimVerdict {
+        self.phase.claim_apply(version, claimed_under)
+    }
+
+    /// Start a download of `version`: the phase, the task and its token are set as one. Called
+    /// under the lock, the task cannot reach the state before all three are in place.
+    pub(super) fn begin_download(
+        &mut self,
+        version: String,
+        spawn: impl FnOnce(CancellationToken) -> JoinHandle<()>,
+    ) {
+        let token = CancellationToken::new();
+        self.task = Some(spawn(token.clone()));
+        self.cancel = Some(token);
+        self.phase = UpdaterPhase::Downloading(version);
+    }
+
+    /// Whether the download holding `token` still holds the phase. An abort lands only at the
+    /// task's next await: a superseded task may still reach the lock, and finds this false.
+    pub(super) fn owns(&self, token: &CancellationToken) -> bool {
+        matches!(self.phase, UpdaterPhase::Downloading(_)) && self.cancel.as_ref() == Some(token)
+    }
+
+    /// End the download holding `token` as failed. `false` when it no longer holds the phase
+    /// (cancelled, dismissed or replaced): the phase is left as it is.
+    pub(super) fn fail_download(&mut self, token: &CancellationToken) -> bool {
+        if !self.owns(token) {
+            return false;
+        }
+        self.reset_to_idle();
+        true
+    }
+
+    fn reset_task(&mut self) {
         self.task = None;
         self.cancel = None;
     }
 
-    pub(super) fn reset_to_idle(&mut self) {
+    fn reset_to_idle(&mut self) {
         self.phase = UpdaterPhase::Idle;
         self.reset_task();
     }
@@ -462,19 +507,15 @@ impl UpdaterState {
     ///
     /// The announcement was unconditional, and an operation already ended came back to offer
     /// itself anyway.
-    pub(super) fn finish_download(&mut self, version: &str) -> bool {
-        if !self.still_downloading(version) {
+    pub(super) fn finish_download(&mut self, token: &CancellationToken) -> bool {
+        if !self.owns(token) {
             return false;
         }
-        self.phase = UpdaterPhase::Ready(version.to_string());
+        if let UpdaterPhase::Downloading(version) = &self.phase {
+            self.phase = UpdaterPhase::Ready(version.clone());
+        }
         self.reset_task();
         true
-    }
-
-    /// Compares the version only. A superseded download of that same version is kept out by the
-    /// abort each cancel, dismissal and channel change applies to its task, not by this check.
-    pub(super) fn still_downloading(&self, version: &str) -> bool {
-        matches!(&self.phase, UpdaterPhase::Downloading(v) if v == version)
     }
 
     /// Returns whether a download was in flight. The download's folder is deleted by its last

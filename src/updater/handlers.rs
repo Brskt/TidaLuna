@@ -1,8 +1,6 @@
 use std::fs;
 use std::sync::atomic::AtomicBool;
 
-use tokio_util::sync::CancellationToken;
-
 use crate::util::one_at_a_time::OneAtATime;
 
 use super::UPDATER_EXE;
@@ -235,16 +233,13 @@ pub(crate) fn handle_updater_download(
 
         // The staging `Ready` stood for leaves the scan's path with the phase. Otherwise a
         // cancelled new download would leave `Idle` beside a whole staging the next scan adopts.
-        let replaced = matches!(state.phase, UpdaterPhase::Ready(_))
+        let replaced = matches!(state.phase(), UpdaterPhase::Ready(_))
             .then(retire_staging)
             .flatten();
 
-        let token = CancellationToken::new();
-        state.phase = UpdaterPhase::Downloading(version.clone());
-        state.cancel = Some(token.clone());
-
-        let handle = tokio::spawn(download_update(version, assets, token));
-        state.task = Some(handle);
+        state.begin_download(version.clone(), |token| {
+            tokio::spawn(download_update(version, assets, token))
+        });
         drop(state);
 
         crate::ipc::plugin::ipc_callback_ok(&callback, "\"started\"");
@@ -274,7 +269,7 @@ pub(crate) fn handle_updater_status(callback: crate::app_state::IpcCallback) {
     crate::state::rt_handle().spawn(async move {
         let state = UPDATER_STATE.lock().await;
         let resp = StatusResponse {
-            phase: &state.phase,
+            phase: state.phase(),
             last_info: &state.last_info,
         };
         let json = serde_json::to_string(&resp).unwrap_or_else(|_| "null".into());
@@ -368,7 +363,7 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
         // `handle_updater_download` already refuses to start on top of.
         {
             let mut state = UPDATER_STATE.lock().await;
-            match state.phase.claim_apply(&version, claimed_under) {
+            match state.claim_apply(&version, claimed_under) {
                 ClaimVerdict::Claimed => {}
                 ClaimVerdict::InFlight => {
                     crate::vprintln!("[UPDATER] Apply already in flight, ignoring this one");
