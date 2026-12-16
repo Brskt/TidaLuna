@@ -86,8 +86,8 @@ pub(crate) fn delta(flags: &[String]) -> Result<(), String> {
 
     match target.as_str() {
         "linux" => {
-            // Wrapped top-level dir, matching the full tarball. The updater's
-            // strip-1 extraction works unchanged.
+            // Wrapped top-level dir, matching the full tarball; the app's extraction strips one
+            // level, as for the full one.
             let wrap = format!("tidalunar_{version}_update_{token}");
             let stage_root = out_dir.join(format!("delta-build-{token}"));
             if stage_root.exists() {

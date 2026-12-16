@@ -87,8 +87,8 @@ base16ct = { workspace = true }
 base64 = { workspace = true }
 cbc = "0.2.1"
 cef = { version = "158.1.0", features = ["build-util"] }
-# Already in the graph through `cef`, at this exact version; direct only so that build.rs
-# receives `DEP_CEF_DLL_WRAPPER_CEF_DIR`. Cargo passes a `links` crate's metadata to DIRECT
+# Already in the graph through `cef`, at this exact version; direct because build.rs must
+# receive `DEP_CEF_DLL_WRAPPER_CEF_DIR`. Cargo passes a `links` crate's metadata to DIRECT
 # dependents alone, and that variable is the only supported way to learn where the macOS
 # framework was unpacked: a path that carries a build-script hash and changes on rebuild.
 cef-dll-sys = "158.1.0"

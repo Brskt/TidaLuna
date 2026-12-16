@@ -242,7 +242,7 @@ async fn download_update_inner(
 
     let manifest_name = manifest_asset_name();
     let sig_name = format!("{manifest_name}.sig");
-    // Written last - acts as the completion marker for --skip-download
+    // Written last: it acts as the completion marker for --skip-download.
     let staging = attempt.path();
     fs::write(staging.join(&manifest_name), &manifest_bytes).context("write staged manifest")?;
     fs::write(staging.join(&sig_name), &sig_bytes).context("write staged signature")?;
@@ -285,9 +285,8 @@ async fn download_manifest_and_sig(
     )
 }
 
-/// Hard ceiling on the archive download. Far above any real release; bounds disk
-/// and memory if an oversized body is streamed before the staged-file hash check
-/// can reject it.
+/// Hard ceiling on the archive download. Far above any real release; bounds disk if an
+/// oversized body is streamed before the staged-file hash check can reject it.
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// How long the archive's server may send nothing. Timed around each wait on the network only:
@@ -397,9 +396,8 @@ fn verify_staged_files(
                 )));
             }
             // The signature makes the expected hash trustworthy, but what it attests is the
-            // hash table, never the state of this disk. Nothing else in the update reads the
-            // local copy of a file the delta skipped. Bit rot, an incomplete rollback or
-            // local tampering rode through and the update still reported success.
+            // hash table, never the state of this disk. A local file that differs (bit rot, an
+            // incomplete rollback, tampering) fails the delta here, and the full archive is tried.
             let local_path = app_dir.join(rel_path);
             let local_hash = match sha256_file(&local_path) {
                 Ok(h) => h,

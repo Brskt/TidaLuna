@@ -660,7 +660,7 @@ jobs:
 
             # Consecutive delta: diff this build against the previous release's
             # manifest, ship only changed files, and stamp delta_from BEFORE
-            # signing (so the signature covers it). macOS is not an updater
+            # signing: the signature then covers it. macOS is not an updater
             # target and is skipped.
             case "$target" in
               windows-amd64) dtarget=win32; darch=amd64; dasset="tidalunar_${VERSION}_update_win32_x64.zip" ;;

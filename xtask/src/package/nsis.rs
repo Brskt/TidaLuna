@@ -74,7 +74,7 @@ pub(super) fn package_windows_nsis(arch: &str) -> Result<(), String> {
     }
 
     let version = read_workspace_version()?;
-    // NSIS VIProductVersion requires X.X.X.X with all numeric components, so
+    // NSIS VIProductVersion requires X.X.X.X with all numeric components:
     // strip any semver prerelease/build suffix and pad to 4 parts. The
     // human-readable version still ships in DisplayVersion + filename.
     let version_numeric = numeric_version(&version, 4);

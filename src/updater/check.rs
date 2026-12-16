@@ -133,7 +133,7 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
         };
     }
 
-    // Advisory only - the authoritative gates run post-signature in download.rs;
+    // Advisory only: the authoritative gates run in download.rs, after the signature check;
     // these just avoid offering an update that would be rejected.
     if !super::util::meets_min_version(current_version, &manifest.min_version) {
         crate::vprintln!(
@@ -159,8 +159,8 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
     // Linux-only: advisory check that the system bootstrap supports the
     // manifest's required sandbox-helper protocol. Catches the "user has not
     // run apt upgrade yet" case early, sparing bandwidth on a download we'd
-    // refuse to apply. The authoritative gate (after signature
-    // verification) lives in updater/src/main.rs::run.
+    // refuse to apply. The authoritative gate (after signature verification) runs in
+    // `download_update_inner` and again in the updater's `verify_prestaged`.
     // The reason travels as the outcome, not on a channel of its own: whoever asked reads it
     // in the reply, and the automatic check announces it. A second channel carrying the same
     // string is one that nothing is obliged to listen to.

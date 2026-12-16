@@ -363,9 +363,8 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
 
         // One apply at a time, and nothing else enforces it: the settings button stays live
         // after the first click, and a plugin can send this message itself. Two race the
-        // staging directory and spawn two updater children for the same pid, and on Linux,
-        // with no install mutex, both rename over the live install. `Applying` is the phase
-        // `handle_updater_download` already refuses to start on top of.
+        // staging directory and spawn two updater children for the same pid. `Applying` is the
+        // phase `handle_updater_download` already refuses to start on top of.
         {
             let mut state = UPDATER_STATE.lock().await;
             match state.claim_apply(&version, claimed_under) {

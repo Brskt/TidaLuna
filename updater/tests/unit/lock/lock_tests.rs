@@ -1,4 +1,4 @@
-//! Tests for `src/lock.rs`, attached by `#[path]`. They take the real install
+//! Tests for `updater/src/lock.rs`, attached by `#[path]`. They take the real install
 //! lock, and fail rather than pass untested while an install holds it.
 
 use std::io::{BufRead, BufReader, Write};

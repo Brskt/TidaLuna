@@ -28,7 +28,7 @@ Unicode true
 ; multithreaded 7-Zip (solid LZMA2), then unpacked at install time by the
 ; embedded official 7zr.exe. 7-Zip's LZMA2 is smaller (newer codec + executable
 ; filter) and ~2x faster to build than makensis' single-threaded builtin LZMA on
-; the CEF payload. So makensis only needs cheap zlib for the small stub files;
+; the CEF payload. makensis then only needs cheap zlib for the small stub files;
 ; the already-compressed .7z is stored verbatim (SetCompress off around it).
 SetCompressor zlib
 
@@ -573,8 +573,8 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TidaLunar"
 
-  ; The app claims tidal:// at runtime, so the key outlives the files it points at
-  ; unless removal is explicit -- but another TIDAL client writes this same HKCU
+  ; The app claims tidal:// at runtime and the key outlives the files it points at
+  ; unless removal is explicit. But another TIDAL client writes this same HKCU
   ; key, and a command that is not the one we write means the scheme changed hands
   ; since our last launch. The comparison fails toward leaving it: a stale key of
   ; ours costs one click, another app's registration costs it the feature.
