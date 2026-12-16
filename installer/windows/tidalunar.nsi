@@ -135,21 +135,24 @@ FunctionEnd
 !insertmacro DefineGetCurrentUserSid ""
 !insertmacro DefineGetCurrentUserSid "un."
 
-; ProbeExclusive opens a path for write with no sharing, which fails while
-; another process holds it open. A missing path counts as success (nothing to
-; lock), which covers fresh installs and upgrades that drop legacy files.
-; In:  $R0 = path. Out: $0 = 1 if writable-or-missing, 0 if locked.
+; ProbeExclusive opens a path for write with no sharing: error 32 is another process
+; holding it, error 5 a refusal (read-only, ACL on the file) that the extraction and
+; RMDir /r get past, and a missing path is free. Any other error stops with its code.
+; In:  $R0 = path. Out: $0 = 1 if free or refused, 0 if locked.
 !macro DefineProbeExclusive un
 Function ${un}ProbeExclusive
-  IfFileExists "$R0" probe_open probe_missing
-  probe_missing:
-    StrCpy $0 1
-    Return
-  probe_open:
-    System::Call 'kernel32::CreateFileW(w R0, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r1'
-    IntCmp $1 -1 probe_locked probe_ok probe_ok
-  probe_ok:
+  System::Call 'kernel32::CreateFileW(w R0, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r1 ?e'
+  Pop $0
+  IntCmp $1 -1 0 probe_opened probe_opened
+  IntCmp $0 32 probe_locked                      ; ERROR_SHARING_VIOLATION
+  IntCmp $0 5 probe_free                         ; ERROR_ACCESS_DENIED
+  IntCmp $0 2 probe_free                         ; ERROR_FILE_NOT_FOUND
+  IntCmp $0 3 probe_free                         ; ERROR_PATH_NOT_FOUND
+  MessageBox MB_OK|MB_ICONSTOP "Cannot open $R0 for writing (Windows error $0)."
+  Abort
+  probe_opened:
     System::Call 'kernel32::CloseHandle(p r1)'
+  probe_free:
     StrCpy $0 1
     Return
   probe_locked:

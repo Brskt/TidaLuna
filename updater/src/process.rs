@@ -1,6 +1,4 @@
-#[cfg(not(target_os = "windows"))]
-use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -54,6 +52,16 @@ pub(crate) fn wait_for_pid(pid: u32) -> Result<()> {
     bail!("timeout waiting for PID {pid} to exit");
 }
 
+/// What opening a file for writing says about whether the update can replace it.
+enum Access {
+    Free,
+    /// A running program has it: the one sign worth waiting out.
+    InUse,
+    /// Writing is refused (read-only attribute or mode, folder rights). That says nothing about a
+    /// lock, and the apply renames instead of writing: the rename decides.
+    Refused,
+}
+
 pub(crate) fn probe_exclusive_access(app_dir: &Path) -> Result<()> {
     // Check the exe at root
     let mut paths_to_check: Vec<std::path::PathBuf> = vec![app_dir.join(EXE_NAME)];
@@ -85,33 +93,47 @@ pub(crate) fn probe_exclusive_access(app_dir: &Path) -> Result<()> {
     paths_to_check.push(app_dir.join("bin").join(bun_name));
 
     for path in &paths_to_check {
-        if !path.exists() {
+        let present = path
+            .try_exists()
+            .with_context(|| format!("cannot check {}", path.display()))?;
+        if !present {
             continue;
         }
+        let display = path.file_name().unwrap_or_default().to_string_lossy();
 
         let mut locked = true;
         for attempt in 1..=3 {
-            if try_exclusive_access(path)? {
-                locked = false;
-                break;
+            let access = try_exclusive_access(path)
+                .with_context(|| format!("cannot open {} for writing", path.display()))?;
+            match access {
+                Access::Free => {}
+                Access::Refused => {
+                    say!("[updater] {display} is not writable; the apply renames it")
+                }
+                Access::InUse => {
+                    say!("[updater] {display} is locked, retry {attempt}/3...");
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
             }
-            let display = path.file_name().unwrap_or_default().to_string_lossy();
-            say!("[updater] {display} is locked, retry {attempt}/3...");
-            thread::sleep(Duration::from_secs(2));
+            locked = false;
+            break;
         }
 
         if locked {
-            let display = path.file_name().unwrap_or_default().to_string_lossy();
-            bail!("{display} is still locked by another process - cannot update");
+            bail!("{display} is still locked by another process; cannot update");
         }
     }
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn try_exclusive_access(path: &Path) -> Result<bool> {
+fn try_exclusive_access(path: &Path) -> io::Result<Access> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_WRITE,
+        INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
     };
@@ -130,38 +152,35 @@ fn try_exclusive_access(path: &Path) -> Result<bool> {
     };
 
     if handle == INVALID_HANDLE_VALUE {
-        Ok(false) // locked
-    } else {
-        unsafe { CloseHandle(handle) };
-        Ok(true) // accessible
+        // Read right after the failed call, nothing in between.
+        let error = io::Error::last_os_error();
+        // A running exe or a loaded DLL answers 32; 5 is a refusal (read-only, ACL).
+        return match error.raw_os_error() {
+            Some(code) if code == ERROR_SHARING_VIOLATION as i32 => Ok(Access::InUse),
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 => Ok(Access::Refused),
+            _ => Err(error),
+        };
     }
+    // SAFETY: `handle` is the valid handle opened above, closed once.
+    unsafe { CloseHandle(handle) };
+    Ok(Access::Free)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn try_exclusive_access(path: &Path) -> Result<bool> {
-    use std::os::unix::io::AsRawFd;
-
-    let file = match fs::OpenOptions::new().write(true).open(path) {
-        Ok(f) => f,
-        Err(_) => return Ok(false),
-    };
-
-    unsafe extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    const LOCK_UN: i32 = 8;
-
-    let fd = file.as_raw_fd();
-    let result = unsafe { flock(fd, LOCK_EX | LOCK_NB) };
-    if result == 0 {
-        // Got the lock - unlock and report accessible
-        unsafe { flock(fd, LOCK_UN) };
-        Ok(true)
-    } else {
-        Ok(false)
+fn try_exclusive_access(path: &Path) -> io::Result<Access> {
+    // Only a running executable refuses writing (ETXTBSY); a mapped library does not.
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => Ok(Access::Free),
+        Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => Ok(Access::InUse),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Ok(Access::Refused)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -209,3 +228,7 @@ pub(crate) fn show_error(msg: &str) {
 pub(crate) fn show_error(msg: &str) {
     say!("ERROR: {msg}");
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/process/process_tests.rs"]
+mod process_tests;
