@@ -190,6 +190,26 @@ fn a_net_fetch_body_is_capped_and_decoded_before_it_is_admitted() {
     ));
 }
 
+/// Past what a `HeaderMap` holds, building the request panics and the plugin's promise never
+/// settles. `net.fetch` may repeat a name: its lines count, not its names.
+#[test]
+fn a_request_past_the_header_limit_is_refused_on_both_routes() {
+    let named = |count: usize| {
+        let headers: serde_json::Map<String, Value> = (0..count)
+            .map(|i| (format!("x-h{i}"), Value::String(String::new())))
+            .collect();
+        object(json!({ "headers": headers })).map(|r| r.method())
+    };
+    let repeated = |count: usize| {
+        pairs(json!({ "url": URL, "headers": vec![["cookie", "a=b"]; count] })).map(|r| r.method())
+    };
+    let refused = Err(Refusal::Shape(ShapeError::Options("too many headers")));
+    assert_eq!(named(MAX_HEADER_LINES), Ok(FetchMethod::Get));
+    assert_eq!(named(MAX_HEADER_LINES + 1), refused);
+    assert_eq!(repeated(MAX_HEADER_LINES), Ok(FetchMethod::Get));
+    assert_eq!(repeated(MAX_HEADER_LINES + 1), refused);
+}
+
 #[test]
 fn headers_past_the_cap_are_refused() {
     let flood: serde_json::Map<String, Value> = (0..40_000)

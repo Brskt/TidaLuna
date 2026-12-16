@@ -146,6 +146,11 @@ const MAX_BODY_B64: usize = MAX_BODY_BYTES.div_ceil(3) * 4;
 /// page fetch whose body is only long once escaped; its JSON tree would cost many times its text.
 pub(crate) const MAX_MESSAGE_BYTES: usize = MAX_BODY_B64 + (1 << 20);
 
+/// The most header lines a request may carry, a repeated name counted once per line: the default of
+/// hyper (`DEFAULT_MAX_HEADERS`) and Apache (`LimitRequestFields`). Past 24,576 names, reqwest's
+/// `HeaderMap` panics, and the plugin's promise never settles.
+const MAX_HEADER_LINES: usize = 100;
+
 /// A string field as the plugin sent it.
 #[derive(Debug, Clone, Copy)]
 enum Text<'a> {
@@ -305,6 +310,9 @@ fn admit<'t>(
         .any(|(name, _)| name.eq_ignore_ascii_case("host"))
     {
         return Err(Refusal::Url(EgressRefusal::ForgedHostHeader));
+    }
+    if headers.len() > MAX_HEADER_LINES {
+        return Err(Refusal::Shape(ShapeError::Options("too many headers")));
     }
 
     let (method, body) = rest().map_err(Refusal::Shape)?;
