@@ -349,12 +349,13 @@ Function .onInit
   ; ACL block) leaves the file on disk; we abort if the file persists.
   IfFileExists "$INSTDIR\${JOURNAL_FILE}" 0 journal_clear
     MessageBox MB_YESNO|MB_ICONEXCLAMATION \
-      "TidaLunar has a pending update transaction.$\nContinue and discard it?$\n$\n(Recommended: cancel, launch TidaLunar once to complete recovery, then re-run installer.)" \
+      "TidaLunar has a pending update transaction.$\nContinue and discard it?$\n$\n(Recommended: cancel and start TidaLunar once, which finishes or undoes it, then re-run the installer. If TidaLunar refuses to start, continue here.)" \
       /SD IDNO IDYES journal_discard
     Abort
   journal_discard:
     ClearErrors
     Delete "$INSTDIR\${JOURNAL_FILE}"
+    Delete "$INSTDIR\${JOURNAL_TMP}"
     RMDir /r "$INSTDIR\${STAGING_DIR}"
     IfFileExists "$INSTDIR\${JOURNAL_FILE}" journal_discard_failed journal_clear
   journal_discard_failed:
@@ -418,6 +419,7 @@ Section "TidaLunar" SecMain
   IfFileExists "$INSTDIR\${JOURNAL_FILE}" 0 journal_recheck_clear
     DetailPrint "Discarding journal written after .onInit (legacy updater transition guard)."
     Delete "$INSTDIR\${JOURNAL_FILE}"
+    Delete "$INSTDIR\${JOURNAL_TMP}"
     RMDir /r "$INSTDIR\${STAGING_DIR}"
     IfFileExists "$INSTDIR\${JOURNAL_FILE}" journal_recheck_failed journal_recheck_clear
   journal_recheck_failed:

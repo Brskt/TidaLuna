@@ -5,9 +5,11 @@
 //! user's answer. Never add a state: an older reader treats an unknown one as a reason to refuse.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +91,40 @@ pub enum Resolution {
     Unknown,
 }
 
+/// What a power cut keeps of a journal [`write`] put in place.
+#[must_use]
+pub enum Landed {
+    /// The filesystem took the flush of the folder entry, or has none to offer (Windows).
+    Durable,
+    /// Readers see the new journal; after a power cut the old one may be back.
+    NameNotFlushed(io::Error),
+}
+
+impl Landed {
+    /// The flush failed for a reason other than the filesystem not offering one: after a power cut,
+    /// the renames that follow may survive while the new journal does not.
+    pub fn flush_failed(&self) -> Option<&io::Error> {
+        match self {
+            Landed::NameNotFlushed(e) if !flush_unsupported(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// EINVAL is the kernel's answer for a filesystem without a folder flush (`fs/sync.c`, vboxsf);
+/// ENOSYS and ENOTSUP map to `Unsupported`.
+fn flush_unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    )
+}
+
+/// A rename onto the journal is tried this many times: an antivirus holding the old journal open
+/// refuses the replacement until it lets go.
+const WRITE_TRIES: u32 = 5;
+const WRITE_PAUSE: Duration = Duration::from_millis(200);
+
 pub fn read(app_dir: &Path) -> Found {
     match fs::read(app_dir.join(JOURNAL_FILE)) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
@@ -97,6 +133,71 @@ pub fn read(app_dir: &Path) -> Found {
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => Found::Absent,
         Err(e) => Found::Unreadable(e),
+    }
+}
+
+/// Replace the journal whole: a reader sees the old one or the new one, never a mix. `Err` leaves
+/// the old one in place; past the rename, a failure only costs durability.
+pub fn write(app_dir: &Path, journal: &Journal) -> io::Result<Landed> {
+    write_with(app_dir, journal, flush_dir)
+}
+
+fn write_with(
+    app_dir: &Path,
+    journal: &Journal,
+    flush: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Landed> {
+    let tmp = app_dir.join(JOURNAL_TMP);
+    let bytes = serde_json::to_vec_pretty(journal)?;
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    let target = app_dir.join(JOURNAL_FILE);
+    let mut tries = 1;
+    loop {
+        match fs::rename(&tmp, &target) {
+            Ok(()) => break,
+            Err(_) if tries < WRITE_TRIES => {
+                tries += 1;
+                thread::sleep(WRITE_PAUSE);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(match flush(app_dir) {
+        Ok(()) => Landed::Durable,
+        Err(e) => Landed::NameNotFlushed(e),
+    })
+}
+
+/// The rename is durable only once the folder entry is.
+#[cfg(unix)]
+fn flush_dir(dir: &Path) -> io::Result<()> {
+    flush_dir_with(|| fs::File::open(dir), |d| d.sync_all())
+}
+
+/// Windows documents no way to flush a folder.
+#[cfg(not(unix))]
+fn flush_dir(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// A folder this process may write but not open (`-wx`) is tolerated like a filesystem without a
+/// flush, as PostgreSQL's `fsync_fname_ext` does; a refused flush itself stays an error.
+#[cfg(any(unix, test))]
+fn flush_dir_with<H>(
+    open: impl FnOnce() -> io::Result<H>,
+    sync: impl FnOnce(H) -> io::Result<()>,
+) -> io::Result<()> {
+    match open() {
+        Ok(dir) => sync(dir),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("install folder not opened to flush it: {e}"),
+        )),
+        Err(e) => Err(e),
     }
 }
 

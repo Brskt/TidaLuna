@@ -9,23 +9,6 @@ use super::UpdateChannel;
 
 pub(super) use updater_contract::Manifest;
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct Journal {
-    pub(super) version: String,
-    pub(super) state: String,
-    pub(super) files: Vec<JournalFile>,
-    #[serde(default)]
-    pub(super) deleted_files: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct JournalFile {
-    pub(super) path: String,
-    pub(super) backup: String,
-    #[serde(default)]
-    pub(super) is_new: bool,
-}
-
 #[derive(Deserialize)]
 pub(super) struct GhRelease {
     pub(super) tag_name: String,

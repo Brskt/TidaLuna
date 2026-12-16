@@ -351,7 +351,8 @@ fn main() {
     // After the log level, for its lines to reach the log; `Recovered` says what waits on it.
     let recovered = match updater::recover_interrupted_update() {
         Ok(recovered) => recovered,
-        // Booted on files the updater or the installer is replacing.
+        // Booted on files the updater or the installer is replacing, or that an interrupted update
+        // left mixed.
         Err(holder) => {
             // Closed first: a link the channel handed over meanwhile waits in the pending slot,
             // and is newer than the command line's.
@@ -373,7 +374,7 @@ fn main() {
                 Some(Ok(())) => ", its link kept for the next launch".to_owned(),
                 Some(Err(why)) => format!(", and the link it carried is dropped: {why}"),
             };
-            crate::verr!("[UPDATER] The install lock is held; this launch exits{fate}");
+            crate::verr!("[UPDATER] {}; this launch exits{fate}", holder.why());
             if let Some(notice) = holder.notice(matches!(deferred, Some(Ok(())))) {
                 // Let go before the notice, which stays up as long as its reader does: a launch
                 // meanwhile then shows its own instead of waiting on this one.

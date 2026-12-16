@@ -1,9 +1,13 @@
 //! Tests for `updater-contract/src/journal.rs`, attached to it by `#[path]`.
 
 use std::fs;
+use std::io;
 use std::path::Path;
 
-use super::{Aside, Found, Journal, JournalFile, JournalState, Resolution, read, sweep_asides};
+use super::{
+    Aside, Found, Journal, JournalFile, JournalState, Landed, Resolution, flush_dir_with, read,
+    sweep_asides, write_with,
+};
 use crate::names::{ASIDE_PREFIX, JOURNAL_FILE, MANIFEST_FILE};
 
 fn journal(state: JournalState, files: Vec<JournalFile>, deleted: &[&str]) -> Journal {
@@ -294,6 +298,45 @@ fn the_aside_sweep_deletes_only_top_level_aside_files() {
     for path in &kept {
         assert!(app_dir.join(path).exists(), "{path} was swept");
     }
+}
+
+/// Past the rename the new journal is what readers see: a failed flush is reported as durability
+/// lost, never as the write failing. Only a flush the filesystem offers and refuses counts.
+#[test]
+fn a_failed_folder_flush_still_leaves_the_new_journal_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let committed = journal(JournalState::Committed, Vec::new(), &["gone"]);
+    for (error, failed) in [
+        (io::ErrorKind::InvalidInput, false),
+        (io::ErrorKind::Unsupported, false),
+        (io::ErrorKind::Other, true),
+    ] {
+        let pending = journal(JournalState::Pending, Vec::new(), &[]);
+        fs::write(
+            root.path().join(JOURNAL_FILE),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+        let landed = write_with(root.path(), &committed, |_| Err(error.into())).unwrap();
+        assert!(matches!(landed, Landed::NameNotFlushed(_)), "{error:?}");
+        assert_eq!(landed.flush_failed().is_some(), failed, "{error:?}");
+        assert!(matches!(
+            read(root.path()),
+            Found::Journal(j) if j.state == JournalState::Committed
+        ));
+    }
+}
+
+/// A folder this process cannot open is tolerated; a flush that is refused is not.
+#[test]
+fn only_a_folder_that_cannot_be_opened_counts_as_no_flush() {
+    let denied = || -> io::Result<()> { Err(io::ErrorKind::PermissionDenied.into()) };
+    let unopened = flush_dir_with(denied, |()| Ok(())).unwrap_err();
+    assert_eq!(unopened.kind(), io::ErrorKind::Unsupported);
+    assert!(Landed::NameNotFlushed(unopened).flush_failed().is_none());
+
+    let refused = flush_dir_with(|| Ok(()), |()| denied()).unwrap_err();
+    assert!(Landed::NameNotFlushed(refused).flush_failed().is_some());
 }
 
 /// A torn journal names nothing and may go; one that cannot be read may name files to restore.

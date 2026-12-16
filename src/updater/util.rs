@@ -193,23 +193,6 @@ pub(super) fn detect_staged_update() -> Option<String> {
     }
 }
 
-/// Reject absolute paths and directory-escape components.
-pub(super) fn is_safe_relative_path(rel: &str, base: &Path) -> bool {
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        return false;
-    }
-    for c in p.components() {
-        if matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::Prefix(_)
-        ) {
-            return false;
-        }
-    }
-    base.join(rel).starts_with(base)
-}
-
 pub(super) fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
