@@ -2,6 +2,7 @@
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 #![deny(clippy::allow_attributes)]
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ mod repo;
 #[path = "../../src/updater/install_lock.rs"]
 mod install_lock;
 
-use cli::{parse_args, run_cleanup_stale};
+use cli::Request;
 use download::{download_and_verify_manifest, download_file, fetch_release};
 use extract::extract_archive;
 use manifest::{is_safe_relative_path, sha256_file, verify_delta_base, verify_manifest_signature};
@@ -112,36 +113,30 @@ struct Args {
 }
 
 fn main() {
-    // Cleanup-stale bypasses run()'s mutex/relaunch/MessageBox path - the
-    // installer that invokes this already holds the mutex.
-    if std::env::args().nth(1).as_deref() == Some("--cleanup-stale") {
-        std::process::exit(run_cleanup_stale());
-    }
-
-    if std::env::args().len() <= 1 {
-        return;
-    }
-
-    if let Err(e) = run() {
-        say!("Update failed: {e:#}");
-        show_error(&format!("TidaLunar update failed:\n{e:#}"));
-        // Always try to relaunch the app even on failure
-        let app_dir = std::env::args()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .windows(2)
-            .find(|w| w[0] == "--app-dir")
-            .map(|w| PathBuf::from(&w[1]));
-        if let Some(dir) = app_dir {
-            let _ = relaunch(&dir);
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match cli::parse(&argv) {
+        Request::Nothing => {}
+        // The installer runs this and already holds the install lock: no lock, dialog or relaunch.
+        Request::CleanupStale(Ok(args)) => std::process::exit(cli::run_cleanup_stale(&args)),
+        Request::CleanupStale(Err(e)) => {
+            say!("[cleanup-stale] {e:#}");
+            std::process::exit(2);
         }
-        std::process::exit(1);
+        Request::Apply(parsed) => {
+            if let Err(e) = parsed.and_then(run) {
+                say!("Update failed: {e:#}");
+                show_error(&format!("TidaLunar update failed:\n{e:#}"));
+                // Relaunched even when the other arguments did not parse.
+                if let Some(dir) = cli::app_dir_of(&argv) {
+                    let _ = relaunch(&dir);
+                }
+                std::process::exit(1);
+            }
+        }
     }
 }
 
-fn run() -> Result<()> {
-    let args = parse_args()?;
-
+fn run(args: Args) -> Result<()> {
     // Cross-process install/update mutex, in a namespace bounded by our SID; serialises
     // against an installer holding the same lock. RAII via Drop: released on
     // function return / process exit. Cleanup-mode bypasses this path entirely
