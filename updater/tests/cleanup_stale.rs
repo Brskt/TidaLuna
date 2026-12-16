@@ -61,6 +61,29 @@ fn cleanup_removes_only_old_only_files() {
     assert!(app.join("kept.dat").exists(), "kept.dat should survive");
 }
 
+/// An old manifest that cannot be read is not a first install: the exit code tells the installer
+/// to keep it for its retry, where exit 0 has it deleted with the only diff input.
+#[test]
+fn an_unreadable_old_manifest_fails_instead_of_reading_as_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path();
+    fs::create_dir(app.join("old.json")).unwrap();
+    write_manifest(&app.join("new.json"), "0.0.2", &[]);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_updater"))
+        .arg("--cleanup-stale")
+        .arg("--app-dir")
+        .arg(app)
+        .arg("--old-manifest")
+        .arg(app.join("old.json"))
+        .arg("--new-manifest")
+        .arg(app.join("new.json"))
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(1));
+}
+
 #[test]
 fn cleanup_rejects_path_traversal() {
     let dir = tempfile::tempdir().unwrap();

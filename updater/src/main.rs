@@ -364,7 +364,7 @@ fn plan_updates<'a>(
     // The installed manifest is read once, before the apply replaces it. The files the new one
     // drops come from it; its replacement lets the next update diff against the build really there.
     let installed_path = app_dir.join(MANIFEST_FILE);
-    let installed = cleanup::read_manifest(&installed_path);
+    let installed = cleanup::read_installed(&installed_path);
     let removed = installed
         .as_ref()
         .map(|old| cleanup::diff_removed(old, manifest, app_dir))

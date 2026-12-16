@@ -2,19 +2,24 @@
 //! but absent from the new one, gated by the existing path-safety guard.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use updater_contract::{Manifest, is_safe_relative_path};
 
-/// Read and parse a manifest from disk. Returns `None` for missing or
-/// unparseable input: callers treat that as "no diff input" rather
-/// than a hard error, matching the apply-path's existing behavior on a
-/// missing or corrupt installed manifest.
-pub(crate) fn read_manifest(path: &Path) -> Option<Manifest> {
-    let data = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&data).ok()
+/// [`Manifest::load`], its error naming the file.
+pub(crate) fn load_manifest(path: &Path) -> Result<Option<Manifest>> {
+    Manifest::load(path).with_context(|| format!("load {}", path.display()))
+}
+
+/// The installed manifest, for an apply that can do without it: absent or unusable, the apply
+/// deletes no obsolete file and writes a new one.
+pub(crate) fn read_installed(path: &Path) -> Option<Manifest> {
+    load_manifest(path).unwrap_or_else(|e| {
+        say!("[updater] Installed manifest unusable, no obsolete file removed: {e:#}");
+        None
+    })
 }
 
 /// Paths present in `old` but absent from `new`, filtered through
@@ -52,10 +57,8 @@ fn delete_paths(to_remove: &[String], app_dir: &Path) -> Result<usize> {
 }
 
 /// One-shot cleanup driver used by `--cleanup-stale`. Reads both manifests,
-/// computes the diff, deletes. Hard errors on `app_dir` not being a
-/// directory, `new_manifest` being unparseable, or any per-file delete
-/// failure other than `NotFound`. Treats a missing or unreadable old
-/// manifest as "no work" (returns Ok(0)), letting first installs no-op cleanly.
+/// computes the diff, deletes. A missing old manifest is a first install (`Ok(0)`); an
+/// unreadable one is an error, which makes the installer keep it for its retry.
 pub(crate) fn cleanup_stale(
     app_dir: &Path,
     old_manifest: &Path,
@@ -64,13 +67,11 @@ pub(crate) fn cleanup_stale(
     if !app_dir.is_dir() {
         bail!("--app-dir not a directory: {}", app_dir.display());
     }
-    let Some(old) = read_manifest(old_manifest) else {
+    let Some(old) = load_manifest(old_manifest)? else {
         return Ok(0);
     };
-    let new = read_manifest(new_manifest).context(format!(
-        "could not parse --new-manifest: {}",
-        new_manifest.display()
-    ))?;
+    let new = load_manifest(new_manifest)?
+        .with_context(|| format!("--new-manifest not found: {}", new_manifest.display()))?;
     let removed = diff_removed(&old, &new, app_dir);
     delete_paths(&removed, app_dir)
 }
