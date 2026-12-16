@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -181,6 +182,7 @@ async fn download_update_inner(
             client,
             &archive_asset.browser_download_url,
             &archive_path,
+            &attempt,
             cancel,
         )
         .await?;
@@ -293,10 +295,33 @@ const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// a client `read_timeout` would also count a slow disk write between two reads as silence.
 const ARCHIVE_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Archive bytes gathered before one write: each write runs on a blocking thread, where a slow disk
+/// or an antivirus scan holds no worker the playback fetches share.
+const ARCHIVE_FLUSH_BYTES: usize = 1024 * 1024;
+
+/// The archive file and the attempt folder it sits in, moved onto a blocking thread for each write.
+struct ArchiveFile {
+    // Declared first, dropped first: closed before the attempt's last owner deletes its folder.
+    file: fs::File,
+    _attempt: Attempt,
+}
+
+impl ArchiveFile {
+    /// Write `batch` off the async workers. An abort leaves the write running, its file and folder
+    /// kept alive by the value it moved.
+    async fn write(mut self, batch: Vec<u8>) -> anyhow::Result<Self> {
+        tokio::task::spawn_blocking(move || self.file.write_all(&batch).map(|()| self))
+            .await
+            .context("archive write task panicked")?
+            .context("write archive chunk")
+    }
+}
+
 async fn stream_to_file(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
+    attempt: &Attempt,
     cancel: &CancellationToken,
 ) -> Result<(), anyhow::Error> {
     let name = dest
@@ -315,7 +340,11 @@ async fn stream_to_file(
         bail!("archive download returned {}", resp.status());
     }
 
-    let mut file = fs::File::create(dest).context("create archive file")?;
+    let mut out = ArchiveFile {
+        file: fs::File::create(dest).context("create archive file")?,
+        _attempt: attempt.clone(),
+    };
+    let mut pending = Vec::with_capacity(ARCHIVE_FLUSH_BYTES);
     let mut stream = resp.bytes_stream();
     let mut total = 0u64;
     loop {
@@ -326,8 +355,17 @@ async fn stream_to_file(
         check_cancel!(cancel);
         let chunk = chunk.context("read archive chunk")?;
         total = bump_capped(total, chunk.len(), MAX_ARCHIVE_BYTES)?;
-        std::io::Write::write_all(&mut file, &chunk).context("write archive chunk")?;
+        pending.extend_from_slice(&chunk);
+        if pending.len() >= ARCHIVE_FLUSH_BYTES {
+            let batch = std::mem::replace(&mut pending, Vec::with_capacity(ARCHIVE_FLUSH_BYTES));
+            out = out.write(batch).await?;
+        }
     }
+    // The last batch, and the close, off the workers too.
+    let last = out.write(pending).await?;
+    tokio::task::spawn_blocking(move || drop(last))
+        .await
+        .context("archive close task panicked")?;
 
     Ok(())
 }
