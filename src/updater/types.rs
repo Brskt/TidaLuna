@@ -197,6 +197,9 @@ pub(super) enum ChannelMove {
     /// The state already spoke for that channel: nothing was taken back, and nothing is to be
     /// announced, or every surface would drop an offer the backend still holds.
     Unchanged,
+    /// A later switch got here first. Its own task settled the state, and announced it when
+    /// that moved anything.
+    Superseded,
     /// Everything derived from the old channel was taken back. The staging goes too when
     /// `staging_must_go` is set.
     Moved { staging_must_go: bool },
@@ -264,6 +267,8 @@ pub(crate) struct UpdaterState {
     /// The version the user last dismissed in this process. The setting holds the same answer,
     /// but a check reads it before its round trip: a dismissal made meanwhile is only here.
     pub skipped: Option<String>,
+    /// The last channel switch applied, numbered in the order the switches were made.
+    channel_seq: u64,
 }
 
 impl UpdaterState {
@@ -418,7 +423,19 @@ impl UpdaterState {
     /// late answer.
     ///
     /// A switch to the channel already recorded moves nothing, a finished download included.
-    pub(super) fn abandon_for_channel_change(&mut self, now: UpdateChannel) -> ChannelMove {
+    ///
+    /// `seq` numbers the switch where it was made. Each one is applied by its own task, and the
+    /// tasks reach this lock in any order: an earlier switch arriving last would leave the state
+    /// on a channel the setting no longer names.
+    pub(super) fn abandon_for_channel_change(
+        &mut self,
+        seq: u64,
+        now: UpdateChannel,
+    ) -> ChannelMove {
+        if seq < self.channel_seq {
+            return ChannelMove::Superseded;
+        }
+        self.channel_seq = seq;
         if self.channel == Some(now) {
             return ChannelMove::Unchanged;
         }
@@ -635,6 +652,7 @@ pub(crate) static UPDATER_STATE: LazyLock<TokioMutex<UpdaterState>> = LazyLock::
         last_info: None,
         channel: None,
         skipped: None,
+        channel_seq: 0,
     })
 });
 

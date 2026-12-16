@@ -1,5 +1,5 @@
 use std::fs;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::util::one_at_a_time::OneAtATime;
 
@@ -12,6 +12,9 @@ use super::types::{
     StatusResponse, UPDATER_STATE, UpdaterPhase,
 };
 use super::util::exe_dir;
+
+/// Numbers each channel switch in the order the UI thread receives them.
+static CHANNEL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One manual check at a time: a plugin that never awaits the answer would otherwise park a thread
 /// per call on the database's blocking-call permits and send a GitHub request each. The check at
@@ -122,13 +125,15 @@ fn reply_stale_check(callback: &crate::app_state::IpcCallback) {
 /// the old channel may still be awaiting the network, and the state needs the new premise on
 /// record to refuse that answer when it lands.
 pub(crate) fn channel_changed(now: super::UpdateChannel) {
+    // Taken here, on the UI thread, just after the setting's write was queued: in its order.
+    let seq = CHANNEL_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     crate::state::rt_handle().spawn(async move {
         // Retired under the lock that frees the phase. Deleting it in place after the lock would
         // leave the staging adoptable for as long as the deletion runs.
         let retirement = {
             let mut state = UPDATER_STATE.lock().await;
-            match state.abandon_for_channel_change(now) {
-                ChannelMove::Unchanged => return,
+            match state.abandon_for_channel_change(seq, now) {
+                ChannelMove::Unchanged | ChannelMove::Superseded => return,
                 ChannelMove::Moved { staging_must_go } => {
                     staging_must_go.then(retire_staging).flatten()
                 }

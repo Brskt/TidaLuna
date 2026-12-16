@@ -33,6 +33,7 @@ fn state_holding(phase: UpdaterPhase, last_info: Option<UpdateInfo>) -> UpdaterS
         last_info,
         channel: None,
         skipped: None,
+        channel_seq: 0,
     }
 }
 
@@ -143,11 +144,8 @@ fn a_dismissal_stops_only_a_download_of_the_version_it_names() {
         let token = tokio_util::sync::CancellationToken::new();
         let mut state = UpdaterState {
             phase: UpdaterPhase::Downloading("9.9.9".to_string()),
-            task: None,
             cancel: Some(token.clone()),
-            last_info: offer("9.9.9"),
-            channel: None,
-            skipped: None,
+            ..state_holding(UpdaterPhase::Idle, offer("9.9.9"))
         };
 
         let staging_must_go = state.dismiss_offer(dismissed);
@@ -203,7 +201,7 @@ fn a_channel_change_retracts_the_offer_it_no_longer_speaks_for() {
     let mut state = state_holding(UpdaterPhase::Idle, offer("0.0.18-pre.dev.5"));
 
     assert_eq!(
-        state.abandon_for_channel_change(UpdateChannel::Stable),
+        state.abandon_for_channel_change(1, UpdateChannel::Stable),
         ChannelMove::Moved {
             staging_must_go: false
         }
@@ -219,7 +217,7 @@ fn a_channel_change_retracts_the_offer_it_no_longer_speaks_for() {
 fn a_channel_change_abandons_a_staged_build() {
     let mut state = state_holding(UpdaterPhase::Ready("0.0.18-pre.dev.5".to_string()), None);
 
-    let moved = state.abandon_for_channel_change(UpdateChannel::Stable);
+    let moved = state.abandon_for_channel_change(1, UpdateChannel::Stable);
 
     assert_eq!(
         moved,
@@ -237,14 +235,15 @@ fn a_channel_change_stops_a_download_it_no_longer_wants() {
     let token = tokio_util::sync::CancellationToken::new();
     let mut state = UpdaterState {
         phase: UpdaterPhase::Downloading("0.0.18-pre.dev.5".to_string()),
-        task: None,
         cancel: Some(token.clone()),
-        last_info: offer("0.0.18-pre.dev.5"),
-        channel: Some(UpdateChannel::Dev),
-        skipped: None,
+        ..state_on(
+            UpdateChannel::Dev,
+            UpdaterPhase::Idle,
+            offer("0.0.18-pre.dev.5"),
+        )
     };
 
-    let moved = state.abandon_for_channel_change(UpdateChannel::Stable);
+    let moved = state.abandon_for_channel_change(1, UpdateChannel::Stable);
 
     assert!(token.is_cancelled(), "the download would have completed");
     assert_eq!(
@@ -265,7 +264,7 @@ fn a_channel_change_spares_an_apply_already_spawning() {
     let mut state = state_holding(UpdaterPhase::Applying("0.0.18-pre.dev.5".to_string()), None);
 
     assert_eq!(
-        state.abandon_for_channel_change(UpdateChannel::Stable),
+        state.abandon_for_channel_change(1, UpdateChannel::Stable),
         ChannelMove::Moved {
             staging_must_go: false
         },
@@ -293,7 +292,7 @@ fn a_claim_the_channel_left_behind_is_not_handed_back() {
         "the staged version is on offer"
     );
 
-    state.abandon_for_channel_change(UpdateChannel::Stable);
+    state.abandon_for_channel_change(1, UpdateChannel::Stable);
     let staging_must_go = state.release_apply("0.0.18-pre.dev.5", UpdateChannel::Dev);
 
     assert!(
@@ -363,7 +362,7 @@ fn a_claim_on_a_staged_build_still_answers_for_its_channel() {
         "a boot-adopted staging records no channel, which is what makes this case reachable"
     );
 
-    state.abandon_for_channel_change(UpdateChannel::Stable);
+    state.abandon_for_channel_change(1, UpdateChannel::Stable);
     let staging_must_go = state.release_apply("0.0.18-pre.dev.5", UpdateChannel::Dev);
 
     assert!(
@@ -433,8 +432,8 @@ fn the_first_check_of_a_session_establishes_the_channel_it_answers_for() {
 fn a_check_survives_a_channel_change_that_came_back_to_its_own() {
     let mut state = state_on(UpdateChannel::Dev, UpdaterPhase::Idle, None);
 
-    state.abandon_for_channel_change(UpdateChannel::Stable);
-    state.abandon_for_channel_change(UpdateChannel::Dev);
+    state.abandon_for_channel_change(1, UpdateChannel::Stable);
+    state.abandon_for_channel_change(1, UpdateChannel::Dev);
     let settlement = state.settle_check(
         &CheckOutcome::Available {
             info: UpdateInfo {
@@ -592,6 +591,25 @@ async fn a_superseded_download_cannot_end_the_one_that_replaced_it() {
         "the old task announced the new download"
     );
     assert_eq!(state.phase, UpdaterPhase::Downloading("9.9.9".to_string()));
+}
+
+/// Two switches made in a row reach the lock in any order. The earlier one, arriving last, must
+/// not put the state back on a channel the setting no longer names.
+#[test]
+fn a_channel_switch_that_arrives_after_a_later_one_changes_nothing() {
+    let mut state = state_holding(UpdaterPhase::Idle, offer("0.0.18-pre.dev.5"));
+
+    assert_eq!(
+        state.abandon_for_channel_change(2, UpdateChannel::Stable),
+        ChannelMove::Moved {
+            staging_must_go: false
+        }
+    );
+    assert_eq!(
+        state.abandon_for_channel_change(1, UpdateChannel::Dev),
+        ChannelMove::Superseded
+    );
+    assert_eq!(state.channel, Some(UpdateChannel::Stable));
 }
 
 /// An apply sent right after a switch to stable is claimed before the switch's own task takes
