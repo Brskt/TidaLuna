@@ -6,16 +6,17 @@
 //! that finds the instance closing waits for it to leave and takes over. Windows
 //! uses a named mutex + auto-reset event in a private namespace bounded by the
 //! user's SID; Linux an flock on a file in the data directory, with an AF_UNIX
-//! datagram socket in a private directory as the signal.
+//! datagram socket in a private directory as the signal; macOS the same flock,
+//! with an AF_UNIX stream socket that answers each message.
 
 // Reaches only the focus-signal path, which exists on the platforms that have a
 // guard to signal from.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 use cef::*;
 
 /// Raise the main window from any thread (posts to the CEF UI thread). No-op
 /// until CEF is up.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 fn post_focus() {
     if !crate::app_state::context_ready() {
         return;
@@ -24,7 +25,7 @@ fn post_focus() {
     post_task(ThreadId::UI, Some(&mut task));
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 wrap_task! {
     struct FocusWindowTask {
         _p: u8,
@@ -38,11 +39,9 @@ wrap_task! {
 
 /// What became of a deep link a second launch tried to hand over.
 ///
-/// One named value rather than a bare bool, because the site that reports has to
-/// tell "no link was carried" from "a link was carried and did not land", and to
-/// say which of the causes it was. Collapsing them is what left a lost click with
-/// no trace at all and one message standing for two different worlds.
-#[cfg(any(windows, target_os = "linux"))]
+/// One named value rather than a bare bool, because the site that reports has to tell "no link was
+/// carried" from "a link was carried and did not land", and to say which of the causes it was.
+#[cfg(any(windows, unix))]
 #[derive(Debug, PartialEq)]
 enum HandOff {
     /// The running instance has the bytes.
@@ -64,9 +63,9 @@ enum HandOff {
     #[cfg(windows)]
     UnattributedServer,
     /// The running instance turned the channel away on purpose: it is on its way
-    /// out and still holds the lock until it is gone. Linux only: a pipe has no
-    /// way to say so, and its absence is all a client on Windows finds.
-    #[cfg(target_os = "linux")]
+    /// out and still holds the lock until it is gone. Unix only: a pipe has no
+    /// way to announce it, and its absence is all a client on Windows finds.
+    #[cfg(unix)]
     Closing,
     /// The attempt itself broke: a write that failed, or a channel we could not
     /// even open.
@@ -77,7 +76,7 @@ enum HandOff {
     Unanswered,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 impl HandOff {
     /// For the one message that names why a click went nowhere.
     fn reason(&self) -> &'static str {
@@ -91,7 +90,7 @@ impl HandOff {
             Self::ForeignServer => "another account holds the channel",
             #[cfg(windows)]
             Self::UnattributedServer => "the channel's owner could not be read",
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Self::Closing => "the running instance is closing",
             Self::Failed => "the channel failed",
             #[cfg(all(unix, any(target_os = "macos", test)))]
@@ -103,12 +102,12 @@ impl HandOff {
 /// What a launch asked of the running window besides its link. `Asked` says the
 /// signal went, not that anything raised the window. The listener at the far end
 /// may not exist.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Focus {
     Asked,
-    /// Nothing was sent, or the send failed.
-    #[cfg(target_os = "linux")]
+    /// Nothing was sent, or the send was not confirmed taken.
+    #[cfg(unix)]
     NotAsked,
     /// No focus event answers to the name, with the error that said so.
     #[cfg(windows)]
@@ -118,12 +117,12 @@ enum Focus {
     Unset(u32),
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 impl std::fmt::Display for Focus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Asked => f.write_str("focus asked"),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Self::NotAsked => f.write_str("the window was not asked to come forward"),
             #[cfg(windows)]
             Self::Gone(gle) => write!(f, "the focus event is gone, nothing was asked (gle={gle})"),
@@ -134,16 +133,16 @@ impl std::fmt::Display for Focus {
 }
 
 /// How a launch's link fared, and the focus request tried when it did not land.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 #[derive(Debug)]
 struct Attempt {
     link: HandOff,
     focus: Focus,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 impl Attempt {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn unasked(link: HandOff) -> Self {
         Self {
             link,
@@ -182,18 +181,18 @@ pub(crate) const MAX_LINK: usize = 4096;
 /// ceiling on a protocol handler is `xdg-open`'s 5 s portal timeout; Firefox
 /// retries its profile lock for 5 s and Chromium on Windows its lockfile for 5 s,
 /// for the same instance still closing down.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 const HANDOFF_BUDGET_MS: u64 = 5000;
 
 /// How long a launch looks for a channel that is not there, from a holder that is
 /// not leaving, before reporting it. A Linux holder binds right after taking the
 /// lock (45 ms at worst over 3000 trials with twice as many busy threads as cores);
 /// an absence past that is no race.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 const NO_LISTENER_GRACE_MS: u64 = 250;
 
 /// How long closing waits for a listener to stop.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 const CLOSE_WAIT_MS: u64 = 500;
 
 /// Waits for a listener thread, but no longer than `budget`: a listener held by a
@@ -214,12 +213,14 @@ fn join_within(listener: std::thread::JoinHandle<()>, budget: std::time::Duratio
 /// Turns the channel away for the rest of the process: a link or focus request sent after
 /// this fails visibly, and its sender waits for the lock. Called where the message loop is
 /// told to quit and where a launch ends after taking the lock (it outlives the service by
-/// the whole teardown). Idempotent; a no-op before the lock is taken and on macOS.
+/// the whole teardown). Idempotent; a no-op before the lock is taken.
 pub(crate) fn close_channel() {
     #[cfg(windows)]
     windows_impl::close_channel();
     #[cfg(target_os = "linux")]
     linux_impl::close_channel();
+    #[cfg(target_os = "macos")]
+    macos_impl::close_channel();
 }
 
 /// [`close_channel`] without waiting for the listeners, for the moment an exit is decided: the
@@ -230,6 +231,8 @@ pub(crate) fn shut_channel() {
     windows_impl::shut_channel();
     #[cfg(target_os = "linux")]
     linux_impl::shut_channel();
+    #[cfg(target_os = "macos")]
+    macos_impl::shut_channel();
 }
 
 /// Whose kernel object this is, the link pipe or the legacy lock, by the owner the
@@ -267,8 +270,8 @@ fn classify_owner(owner: Option<&str>, own: &OwnIdentity) -> ObjectOwner {
 /// What became of the pipe a clicked link travels on, for the instance that owns
 /// the lock.
 ///
-/// Windows only. Linux has one socket for focus and links, whose absence is an
-/// `Unserved` cause, and macOS never launches a second process at all.
+/// Windows only. The Unix guards have one socket for focus and links, whose
+/// absence is an `Unserved` cause.
 #[cfg(windows)]
 enum LinkChannel {
     /// A listener holds the address; a link arriving now reaches the window.
@@ -283,16 +286,16 @@ enum LinkChannel {
 
 /// What the first instance went without, held until `report_channels` can say it.
 /// A data channel no thread reads is closed; a marker another process reads stays.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 #[derive(Debug)]
 enum Unserved {
     /// With no lock taken there is no channel either, and no second launch is held off.
     Unguarded(Unguarded),
     /// The lock holds, but no private directory could name a channel.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     NoChannelDir,
     /// The lock holds, but the channel's socket could not be bound.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Bind(std::io::Error),
     #[cfg(windows)]
     Focus(std::io::Error),
@@ -305,7 +308,7 @@ enum Unserved {
     #[cfg(windows)]
     Stop(std::io::Error),
     /// One socket carries both focus and links here.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Channel(std::io::Error),
     /// The name earlier builds lock on stays bound; they still exit on it.
     #[cfg(target_os = "linux")]
@@ -324,16 +327,16 @@ enum Unserved {
     LinksUnread(usize),
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 #[derive(Debug)]
 enum Unguarded {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     DataDir(std::io::Error),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     DataDirRefused(unix_common::DirRefusal),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     LockFile(std::io::Error),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Lock(std::io::Error),
     #[cfg(windows)]
     Identity,
@@ -343,19 +346,19 @@ enum Unguarded {
     Mutex(u32),
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 impl std::fmt::Display for Unguarded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Self::DataDir(e) => write!(f, "the data directory cannot be created ({e})"),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Self::DataDirRefused(refusal) => {
                 write!(f, "the data directory is refused ({refusal:?})")
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Self::LockFile(e) => write!(f, "the lock file cannot be opened ({e})"),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Self::Lock(e) => write!(f, "the lock file cannot be locked ({e})"),
             #[cfg(windows)]
             Self::Identity => f.write_str("SID lookup failed"),
@@ -386,10 +389,14 @@ pub(crate) struct AppLock {
     closer: Option<std::sync::Arc<windows_impl::Closer>>,
     #[cfg(target_os = "linux")]
     _guard: Option<linux_impl::Guard>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    _guard: Option<stream_channel::Guard>,
+    /// The link this launch read from the system's launch events after its command line
+    /// carried none.
+    #[cfg(target_os = "macos")]
+    late_link: Option<String>,
+    #[cfg(any(windows, unix))]
     unserved: Vec<Unserved>,
-    #[cfg(not(any(windows, target_os = "linux")))]
-    _unsupported: (),
 }
 
 impl AppLock {
@@ -403,7 +410,7 @@ impl AppLock {
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, unix))]
     fn is_held(&self) -> bool {
         !self
             .unserved
@@ -411,11 +418,11 @@ impl AppLock {
             .any(|unserved| matches!(unserved, Unserved::Unguarded(_)))
     }
 
-    /// macOS takes no lock: LaunchServices keeps a URL from starting a second process, but
-    /// nothing stops a second launch made by hand.
-    #[cfg(not(any(windows, target_os = "linux")))]
-    fn is_held(&self) -> bool {
-        false
+    /// The link read from the launch events when the command line had none: older than any link
+    /// clicked later, to be shown like a link of the command line.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn late_link(&self) -> Option<&str> {
+        self.late_link.as_deref()
     }
 
     /// Say what the first instance went without, once the session log is ours to write.
@@ -428,11 +435,11 @@ impl AppLock {
         if matches!(self.link, LinkChannel::Unavailable) {
             crate::verr!("[LOCK]   no link pipe; deep links cannot reach this window");
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(guard) = &self._guard {
             guard.report_deaths();
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, unix))]
         for unserved in &self.unserved {
             match unserved {
                 #[cfg(windows)]
@@ -454,15 +461,15 @@ impl AppLock {
                 Unserved::Stop(e) => crate::verr!(
                     "[LOCK]   no stop event ({e}); the focus listeners cannot be closed"
                 ),
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 Unserved::NoChannelDir => crate::verr!(
                     "[LOCK]   no private directory for the channel; focus and links cannot arrive"
                 ),
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 Unserved::Bind(e) => crate::verr!(
                     "[LOCK]   the channel cannot be bound ({e}); focus and links cannot arrive"
                 ),
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 Unserved::Channel(e) => crate::verr!(
                     "[LOCK]   no channel listener ({e}); focus and links cannot arrive"
                 ),
@@ -499,23 +506,33 @@ pub(crate) fn acquire_or_signal(url: Option<&str>) -> Option<AppLock> {
     {
         linux_impl::acquire_or_signal(url)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
-        // macOS never launches a second process for a URL. LaunchServices
-        // activates the running app and sends it an Apple Event instead.
-        let _ = url;
-        Some(AppLock { _unsupported: () })
+        macos_impl::acquire_or_signal(url)
     }
+}
+
+/// Where a macOS holder's channel can be reached, for a test that connects to one it did not
+/// start itself.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn channel_paths(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    macos_impl::channel_paths(data_dir)
 }
 
 #[cfg(windows)]
 mod windows_impl;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod unix_common;
 
 #[cfg(target_os = "linux")]
 mod linux_impl;
 
-#[cfg(all(target_os = "linux", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 mod stream_channel;
+
+#[cfg(target_os = "macos")]
+mod launch_link;
+
+#[cfg(target_os = "macos")]
+mod macos_impl;

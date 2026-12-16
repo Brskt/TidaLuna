@@ -23,12 +23,16 @@ fn child_case() {
     };
     let case = case.to_str().expect("the case is text");
     match case {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         "channel_engaged" => {
             let _lock = crate::platform::app_lock::acquire_or_signal(None)
                 .expect("the child takes the lock in its own data directory");
             begin_winding_with(Duration::from_secs(30));
-            let _ = writeln!(std::io::stdout(), "{CHANNEL_READY}");
+            let _ = writeln!(
+                std::io::stdout(),
+                "{CHANNEL_READY} {}",
+                crate::state::cache_data_dir().display()
+            );
             // The lock lives until the parent ends the child.
             std::thread::sleep(Duration::from_secs(30));
             return;
@@ -185,7 +189,7 @@ fn a_forced_end_with_a_wedged_stderr_still_ends_and_leaves_its_line() {
 // A link sent once the exit is decided must find the channel shut while the process still runs;
 // its sender then waits for the lock and starts with it.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CHANNEL_READY: &str = "CHANNEL READY";
 
 /// Runs `case` with a private runtime directory, waits for its marker, then sends one datagram
@@ -239,4 +243,77 @@ fn a_decided_exit_shuts_the_channel_before_the_process_ends() {
     let refused = send_to_channel_of("channel_engaged")
         .expect_err("the channel took a datagram after the exit was decided");
     assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe, "{refused}");
+}
+
+/// The killed child never unlinks its channel, and a socket bound in the user's temp directory
+/// would outlive the test root, which the next run sweeps. Every path a holder could bind is
+/// removed once the child is gone, even if an assert fails.
+#[cfg(target_os = "macos")]
+struct ChannelFiles(Vec<std::path::PathBuf>);
+
+#[cfg(target_os = "macos")]
+impl Drop for ChannelFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Runs `case`, waits for its marker, then sends one focus request to its channel while it still
+/// runs, and returns the byte it answers with.
+#[cfg(target_os = "macos")]
+fn ask_channel_of(case: &str) -> std::io::Result<u8> {
+    use std::io::{BufRead, Read};
+    let mut child = Command::new(std::env::current_exe().expect("the test binary has a path"))
+        .args(["--exact", CHILD_TEST, "--nocapture"])
+        .env(CASE_ENV, case)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the test binary starts");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let data_dir = std::io::BufReader::new(stdout)
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| {
+            let (_, dir) = line.split_once(CHANNEL_READY)?;
+            Some(std::path::PathBuf::from(dir.trim()))
+        });
+    let _leftovers = data_dir
+        .as_deref()
+        .map(|dir| ChannelFiles(crate::platform::app_lock::channel_paths(dir)));
+    let still_running = matches!(child.try_wait(), Ok(None));
+    let answer = data_dir
+        .as_deref()
+        .ok_or_else(|| std::io::Error::other("the child never named its data directory"))
+        .and_then(|data_dir| {
+            let mut stream = crate::platform::app_lock::channel_paths(data_dir)
+                .iter()
+                .find_map(|path| std::os::unix::net::UnixStream::connect(path).ok())
+                .ok_or_else(|| std::io::Error::other("no channel answers in the data directory"))?;
+            stream.set_read_timeout(Some(crate::state::HANG_GUARD))?;
+            stream.write_all(b"F")?;
+            let mut answer = [0u8; 1];
+            stream.read_exact(&mut answer)?;
+            Ok(answer[0])
+        });
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        data_dir.is_some() && still_running,
+        "{case}: the child never held the channel"
+    );
+    answer
+}
+
+/// Once the exit is decided, the channel answers `2` (the holder is closing) to a request, and the
+/// sender waits for the lock instead of handing a link to a process that will not show it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_decided_exit_shuts_the_stream_channel_before_the_process_ends() {
+    let answer = ask_channel_of("channel_engaged").expect("the channel gave an answer");
+    assert_eq!(
+        answer, 2,
+        "the channel took a request after the exit was decided"
+    );
 }

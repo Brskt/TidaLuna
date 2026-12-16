@@ -188,10 +188,9 @@ fn route_of(target: &Url) -> Route {
     Route::Content(format!("/{segment}{}", &after_root[first.len()..]))
 }
 
-/// The URL an OS launch put on our command line. Windows and Linux both deliver
-/// one this way; macOS never does, sending an Apple Event to the running app
-/// instead. Switches and the program name cannot match the scheme, needing no
-/// separate skipping.
+/// The URL an OS launch put on our command line. Windows and Linux deliver one this way; macOS
+/// sends an Apple Event to the running app, or to the new process an `open -n` starts.
+/// Switches and the program name cannot match the scheme, needing no separate skipping.
 ///
 /// Takes `OsString` because `env::args()` panics on an argument that is not
 /// valid Unicode, and one arriving beside our link is not an error to report.

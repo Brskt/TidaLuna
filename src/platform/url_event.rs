@@ -1,9 +1,8 @@
 //! macOS: receive a `tidal://` link from Launch Services.
 //!
-//! The other two platforms are handed the URL on a command line. macOS never is.
-//! Launch Services activates the app that already runs and sends it a `'GURL'`
-//! Apple Event, producing no second process and no argument to read. CEF exposes
-//! no hook for it, leaving the registration to the embedder.
+//! The other platforms are handed the URL on a command line. Launch Services sends the running
+//! app a `'GURL'` Apple Event and starts no second process. `open -n` and the binary run by hand
+//! start one. CEF has no hook for that event, leaving the registration to the embedder.
 //!
 //! The two methods that carry a Carbon keyword have typed bindings behind
 //! `objc2-core-services`; a whole crate for two integers is not worth it, and

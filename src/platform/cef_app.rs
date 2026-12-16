@@ -113,7 +113,9 @@ impl LunaApplication {
 /// Must run before `initialize()`: CEF creates the UI message pump inside it,
 /// and the pump asks once, at creation, whether the singleton conforms. Answer
 /// late and Chromium has already built a stock `NSApplication` of its own.
-pub(crate) fn install() {
+///
+/// Hands back the marker it proved, for a caller that needs the main thread next.
+pub(crate) fn install() -> MainThreadMarker {
     let Some(mtm) = MainThreadMarker::new() else {
         refuse_to_start("The application singleton has to be built on the main thread.");
     };
@@ -132,6 +134,7 @@ pub(crate) fn install() {
     }
 
     crate::vprintln!("[CEF]    Application singleton installed");
+    mtm
 }
 
 #[cfg(test)]

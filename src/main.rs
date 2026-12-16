@@ -303,6 +303,11 @@ fn main() {
         None => return,
     };
 
+    // The link the launch events carried when the command line had none: older than any link
+    // clicked later, and shown like a command-line link.
+    #[cfg(target_os = "macos")]
+    let launch_url = launch_url.or_else(|| app_lock.late_link().map(str::to_owned));
+
     // Owning the lock is what makes rotating the shared log ours to do, and this
     // is the first point where that is known. Before the level is applied below,
     // since applying it opens the sink.
@@ -561,12 +566,9 @@ fn main() {
         ..Default::default()
     };
 
-    // Claim the application singleton before the call below, and only here: CEF
-    // builds the UI message pump inside initialize(), and the pump asks once, at
-    // creation, whether the singleton answers Chromium's protocol. Arrive after
-    // it and a stock NSApplication already holds the slot, which is how closing
-    // the window used to abort the process. Everything past the subprocess exit
-    // above runs in the browser alone and needs no role check.
+    // Claim the application singleton before initialize(): CEF builds its UI pump there and asks
+    // once whether it answers Chromium's protocol, and a stock NSApplication in the slot aborts
+    // when the window closes. A launch that read events at the lock claimed it earlier.
     #[cfg(target_os = "macos")]
     platform::cef_app::install();
 
