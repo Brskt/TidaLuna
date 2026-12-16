@@ -6,14 +6,11 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use updater_contract::{manifest_asset_name, sha256_file};
 
+use super::extract::{ExpectedFiles, extract_archive};
 use super::staging::{Attempt, Promotion};
 use super::types::{GhAsset, Manifest, UPDATER_STATE};
 use super::util::{MAX_MANIFEST_BYTES, exe_dir, fetch_capped};
 use crate::util::byte_cap::bump_capped;
-// Extraction is zip on Windows and tar.gz on Linux; anywhere else bails before
-// it needs to vet an entry's path.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-use super::util::is_safe_relative_path;
 
 macro_rules! check_cancel {
     ($cancel:expr) => {
@@ -192,12 +189,15 @@ async fn download_update_inner(
         crate::vprintln!("[UPDATER] Extracting...");
         {
             let archive = archive_path.clone();
+            let expected = ExpectedFiles::of(&manifest);
             // The extraction holds its own handle: an abort cannot stop it, and the folder must
             // outlive it.
             let attempt = attempt.clone();
-            tokio::task::spawn_blocking(move || extract_archive(&archive, attempt.path()))
-                .await
-                .context("extract task panicked")??;
+            tokio::task::spawn_blocking(move || {
+                extract_archive(&archive, attempt.path(), expected)
+            })
+            .await
+            .context("extract task panicked")??;
         }
         fs::remove_file(&archive_path).ok();
         check_cancel!(cancel);
@@ -385,97 +385,6 @@ fn verify_staged_files(
                 "staged file {rel_path} hash mismatch: expected {expected_hash}, got {hash}"
             )));
         }
-    }
-    Ok(())
-}
-
-fn extract_archive(archive_path: &Path, dest: &Path) -> Result<(), anyhow::Error> {
-    #[cfg(target_os = "windows")]
-    return extract_zip(archive_path, dest);
-    #[cfg(target_os = "linux")]
-    return extract_tar_gz(archive_path, dest);
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {
-        let _ = (archive_path, dest);
-        bail!("update extraction unsupported on this platform");
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), anyhow::Error> {
-    let file = fs::File::open(zip_path).context("open zip")?;
-    let mut archive = zip::ZipArchive::new(file).context("parse zip")?;
-
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).context("zip entry")?;
-        let name = entry.name().context("zip entry name")?.into_owned();
-
-        if !is_safe_relative_path(&name, dest) {
-            bail!("zip entry has unsafe path: {name}");
-        }
-
-        if entry.is_dir() {
-            fs::create_dir_all(dest.join(&name)).ok();
-            continue;
-        }
-
-        let out_path = dest.join(&name);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).ok();
-        }
-
-        let mut out_file = fs::File::create(&out_path)
-            .with_context(|| format!("create {}", out_path.display()))?;
-        std::io::copy(&mut entry, &mut out_file).with_context(|| format!("extract {name}"))?;
-    }
-    Ok(())
-}
-
-/// Extract a `.tar.gz` whose entries are wrapped in a single top-level
-/// directory (the portable tarball layout), stripping it and leaving files
-/// land at `dest` root to match the manifest's relative paths. Unix modes from
-/// the tar header are preserved (keeps chrome-sandbox executable).
-#[cfg(target_os = "linux")]
-fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), anyhow::Error> {
-    let file = fs::File::open(archive_path).context("open tar.gz")?;
-    let decoder = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-
-    for entry in archive.entries().context("read tar entries")? {
-        let mut entry = entry.context("tar entry")?;
-        let path = entry.path().context("tar entry path")?.into_owned();
-
-        // Drop the single leading component (tidalunar_{version}_linux_{arch}/).
-        let mut comps = path.components();
-        comps.next();
-        let rel = comps.as_path();
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-
-        let rel_str = rel.to_string_lossy();
-        if !is_safe_relative_path(&rel_str, dest) {
-            bail!("tar entry has unsafe path: {}", path.display());
-        }
-
-        let out_path = dest.join(rel);
-        let etype = entry.header().entry_type();
-        if etype.is_dir() {
-            fs::create_dir_all(&out_path).ok();
-            continue;
-        }
-        if !etype.is_file() {
-            // The payload is plain files only. Reject symlinks/hardlinks/devices:
-            // in an archive that isn't hash-bound before extraction, they are a
-            // traversal vector (a symlink target escapes is_safe_relative_path).
-            bail!("tar entry {rel_str} has disallowed type {etype:?}");
-        }
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).ok();
-        }
-        entry
-            .unpack(&out_path)
-            .with_context(|| format!("extract {rel_str}"))?;
     }
     Ok(())
 }

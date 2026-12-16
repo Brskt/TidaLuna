@@ -1,5 +1,6 @@
 mod check;
 mod download;
+mod extract;
 mod handlers;
 mod highwater;
 #[cfg(target_os = "linux")]
