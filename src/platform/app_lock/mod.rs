@@ -303,7 +303,7 @@ enum Unguarded {
     #[cfg(target_os = "linux")]
     DataDir(std::io::Error),
     #[cfg(target_os = "linux")]
-    DataDirRefused(linux_impl::DirRefusal),
+    DataDirRefused(unix_common::DirRefusal),
     #[cfg(target_os = "linux")]
     LockFile(std::io::Error),
     #[cfg(target_os = "linux")]
@@ -471,6 +471,9 @@ pub(crate) fn acquire_or_signal(url: Option<&str>) -> Option<AppLock> {
 
 #[cfg(windows)]
 mod windows_impl;
+
+#[cfg(target_os = "linux")]
+mod unix_common;
 
 #[cfg(target_os = "linux")]
 mod linux_impl;

@@ -1,10 +1,9 @@
-use std::fs::{File, OpenOptions, TryLockError};
-use std::hash::Hasher;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,43 +11,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{
-    AppLock, Attempt, CLOSE_WAIT_MS, Focus, HANDOFF_BUDGET_MS, HandOff, NO_LISTENER_GRACE_MS,
-    Unguarded, Unserved, join_within, post_focus,
+use super::unix_common::{
+    CHANNEL_DIR_FORBIDDEN, Cause, Exit, FOCUS_SIGNAL, Fate, LOCK_POLL_MS, Sender, Taken,
+    channel_name, check_dir, classify, data_dir_hash, dispatch, own_uid, patience, refuse,
+    report_hand_off, run_dir_in, take,
 };
-
-/// Who sent a datagram, as the kernel reports it rather than as the payload
-/// claims.
-///
-/// The channel's own socket sits in a directory no other account can enter,
-/// but the legacy abstract name is still bound, and `unix(7)` is explicit that
-/// an abstract socket has no permission model: every process in the same
-/// network namespace can reach it, whoever owns it.
-#[derive(Debug, PartialEq)]
-pub(super) enum Sender {
-    /// Credentials the kernel vouched for, naming this process's own user.
-    Ours,
-    /// Another local user. Nothing here is theirs to drive.
-    Foreign(u32),
-    /// No credential arrived, leaving nobody to attribute it to.
-    Unattributed,
-}
-
-/// Kept off the receive path so that a foreign sender can be exercised
-/// without one. A child forked in a test carries the test's own uid, and one
-/// account cannot produce another's.
-pub(super) fn classify(peer: Option<u32>, own: u32) -> Sender {
-    match peer {
-        Some(uid) if uid == own => Sender::Ours,
-        Some(uid) => Sender::Foreign(uid),
-        None => Sender::Unattributed,
-    }
-}
-
-pub(super) fn own_uid() -> u32 {
-    // SAFETY: reads the calling process's real uid and cannot fail.
-    unsafe { libc::getuid() }
-}
+use super::{
+    AppLock, Attempt, CLOSE_WAIT_MS, Focus, HANDOFF_BUDGET_MS, HandOff, Unguarded, Unserved,
+    join_within,
+};
 
 /// Asks the kernel to attach the sender's credentials to every datagram that
 /// arrives afterwards. Without it `recvmsg` carries no control message and
@@ -131,100 +102,19 @@ pub(super) fn recv_with_sender(
     Ok((received as usize, peer))
 }
 
-/// What a second launch sends when it carries no URL. One socket carries both
-/// meanings here, unlike Windows where the deep link has a channel of its own
-/// and the focus signal keeps its data-less event.
-pub(super) const FOCUS_SIGNAL: &str = "focus";
-
 /// Sized for a deep link rather than the 5-byte focus word. A datagram longer
 /// than this is truncated by the kernel, and the truncated remainder fails the
 /// URL rule rather than navigating somewhere unintended.
 pub(super) const MAX_SIGNAL: usize = super::MAX_LINK;
 
-/// How often a launch waiting for the lock tries it again: `std` has no lock
-/// wait with a deadline, and a try is one syscall.
-const LOCK_POLL_MS: u64 = 10;
-
-/// The lock is a file in the data directory it guards, so every launch that
-/// would share the database takes the same lock, whatever its environment.
-const LOCK_FILE: &str = "instance.lock";
-
-/// Group and other bits a channel directory must not carry: its socket is
-/// reachable by whoever can enter it.
-pub(super) const CHANNEL_DIR_FORBIDDEN: u32 = 0o077;
-
-/// The channel's directory inside the data directory, when the runtime one
-/// is not private.
-pub(super) const FALLBACK_DIR: &str = "run";
-
 /// Owner read-write, plus the sticky bit the XDG spec names for a file of the
 /// runtime directory that must survive its periodic clean-up.
 pub(super) const CHANNEL_MODE: u32 = 0o1600;
-
-fn data_dir_hash(data_dir: &Path) -> u64 {
-    let mut hasher = fnv::FnvHasher::default();
-    hasher.write(data_dir.to_string_lossy().as_bytes());
-    hasher.finish()
-}
-
-/// Keyed on the data directory, like the lock: two data directories of one
-/// account never share a channel.
-pub(super) fn channel_name(data_dir: &Path) -> String {
-    format!("tidalunar-{:016x}.sock", data_dir_hash(data_dir))
-}
 
 /// The name earlier builds bind. No longer the lock (any account can hold an
 /// abstract name), it stays bound for an earlier build launched now to find.
 pub(super) fn legacy_addr(data_dir: &Path) -> std::io::Result<SocketAddr> {
     SocketAddr::from_abstract_name(format!("tidalunar-app-{:016x}", data_dir_hash(data_dir)))
-}
-
-/// Why a directory cannot carry the lock or the channel.
-#[derive(Debug, PartialEq)]
-pub(super) enum DirRefusal {
-    Missing,
-    /// A file, or a symlink: what gets checked must be what gets used.
-    NotADirectory,
-    /// Owned by another uid, kept for the log line.
-    NotOurs(u32),
-    /// The mode, carrying a bit `forbidden` names.
-    OpenToOthers(u32),
-}
-
-/// A real directory, owned by `own`, with none of the `forbidden` bits.
-///
-/// Checked on the path, not a descriptor: replacing the directory between
-/// this check and the bind needs write access to its parent, which is ours
-/// for `FALLBACK_DIR` and root's for `/run/user`.
-pub(super) fn check_dir(path: &Path, own: u32, forbidden: u32) -> Result<(), DirRefusal> {
-    check_meta(std::fs::symlink_metadata(path), own, forbidden)
-}
-
-/// The data directory, owned by `own`, its mode unchecked: the database lives
-/// there too, and a lock is no more private than it. It may be a symlink, as
-/// when its owner moved it to another disk; what must be ours is where it
-/// leads, and the link sits in a parent only its owner can change.
-pub(super) fn check_data_dir(path: &Path, own: u32) -> Result<(), DirRefusal> {
-    check_meta(std::fs::metadata(path), own, 0)
-}
-
-fn check_meta(
-    meta: std::io::Result<std::fs::Metadata>,
-    own: u32,
-    forbidden: u32,
-) -> Result<(), DirRefusal> {
-    let meta = meta.map_err(|_| DirRefusal::Missing)?;
-    if !meta.file_type().is_dir() {
-        return Err(DirRefusal::NotADirectory);
-    }
-    if meta.uid() != own {
-        return Err(DirRefusal::NotOurs(meta.uid()));
-    }
-    let mode = meta.mode() & 0o7777;
-    if mode & forbidden != 0 {
-        return Err(DirRefusal::OpenToOthers(mode));
-    }
-    Ok(())
 }
 
 /// Where the channel's socket lives: the session's runtime directory when it
@@ -236,15 +126,7 @@ pub(super) fn channel_dir(data_dir: &Path, runtime: Option<PathBuf>, own: u32) -
     {
         return Some(dir);
     }
-    let run = data_dir.join(FALLBACK_DIR);
-    match std::fs::DirBuilder::new().mode(0o700).create(&run) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
-    }
-    check_dir(&run, own, CHANNEL_DIR_FORBIDDEN)
-        .is_ok()
-        .then_some(run)
+    run_dir_in(data_dir, own)
 }
 
 /// The bound end of the channel. Its file is never unlinked on exit: only
@@ -297,36 +179,20 @@ pub(super) enum Claim {
 
 /// Takes the data directory's lock, or names the channel of whoever holds it.
 pub(super) fn claim(data_dir: &Path, runtime: Option<PathBuf>, own: u32) -> Claim {
-    if let Err(e) = std::fs::create_dir_all(data_dir) {
-        return Claim::Unguarded(Unguarded::DataDir(e));
-    }
-    if let Err(refusal) = check_data_dir(data_dir, own) {
-        return Claim::Unguarded(Unguarded::DataDirRefused(refusal));
-    }
-    let lock = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(data_dir.join(LOCK_FILE))
-    {
-        Ok(lock) => lock,
-        Err(e) => return Claim::Unguarded(Unguarded::LockFile(e)),
+    let taken = match take(data_dir, own) {
+        Ok(taken) => taken,
+        Err(cause) => return Claim::Unguarded(cause),
     };
     let path = channel_dir(data_dir, runtime, own).map(|dir| dir.join(channel_name(data_dir)));
-    match lock.try_lock() {
-        Ok(()) => Claim::Holder {
+    match taken {
+        Taken::Held(lock) => Claim::Holder {
             lock,
             channel: match path {
                 Some(path) => Channel::bind(path).map_err(Unserved::Bind),
                 None => Err(Unserved::NoChannelDir),
             },
         },
-        Err(TryLockError::WouldBlock) => {
-            Claim::Held(path.and_then(|path| SocketAddr::from_pathname(path).ok()))
-        }
-        Err(TryLockError::Error(e)) => Claim::Unguarded(Unguarded::Lock(e)),
+        Taken::Busy => Claim::Held(path.and_then(|path| SocketAddr::from_pathname(path).ok())),
     }
 }
 
@@ -356,6 +222,7 @@ pub(super) fn hostname() -> Option<Vec<u8>> {
 /// Such a build takes no file lock; the symlink is its one attributable trace,
 /// present once CEF is up. The path is its layout, whatever later builds use.
 fn earlier_build_running(data_dir: &Path, own: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let Ok(target) = std::fs::read_link(data_dir.join("cef").join("SingletonLock")) else {
         return false;
     };
@@ -388,71 +255,6 @@ fn listen(
     let for_closing = socket.try_clone()?;
     let listener = spawn_focus_listener(for_listener, Arc::clone(closing), Arc::clone(fate))?;
     Ok((for_closing, listener))
-}
-
-/// Why a reader left without being closed.
-enum Cause {
-    Failed(std::io::Error),
-    Panicked,
-}
-
-enum Standing {
-    /// The session log is not ours yet, and the reader still runs or has died unheard.
-    Waiting(Option<Cause>),
-    /// `report_channels` has run: a later death is said where it happens.
-    Reported,
-}
-
-/// What became of one socket's reader. The mutex makes recording and saying
-/// atomic: a death is said once, by `report_channels` if it came first and by
-/// the reader if it came after.
-pub(super) struct Fate {
-    socket: &'static str,
-    standing: Mutex<Standing>,
-}
-
-impl Fate {
-    pub(super) fn new(socket: &'static str) -> Self {
-        Self {
-            socket,
-            standing: Mutex::new(Standing::Waiting(None)),
-        }
-    }
-
-    fn died(&self, cause: Cause) {
-        let mut standing = self.standing.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *standing {
-            Standing::Waiting(slot) => *slot = Some(cause),
-            Standing::Reported => {
-                drop(standing);
-                self.say(&cause);
-            }
-        }
-    }
-
-    pub(super) fn report(&self) {
-        let before = std::mem::replace(
-            &mut *self.standing.lock().unwrap_or_else(|e| e.into_inner()),
-            Standing::Reported,
-        );
-        if let Standing::Waiting(Some(cause)) = before {
-            self.say(&cause);
-        }
-    }
-
-    /// Ungated: a reader that stopped leaves a bound socket nobody reads.
-    fn say(&self, cause: &Cause) {
-        match cause {
-            Cause::Failed(e) => crate::verr!(
-                "[LOCK]   the {} reader stopped ({e}); what reaches it is lost",
-                self.socket
-            ),
-            Cause::Panicked => crate::verr!(
-                "[LOCK]   the {} reader panicked; what reaches it is lost",
-                self.socket
-            ),
-        }
-    }
 }
 
 /// What turns the channel away: the flag the listeners read, a handle on each
@@ -586,18 +388,8 @@ pub(super) fn acquire_in(
                     Some(addr) => hand_over(addr, url),
                     None => Attempt::unasked(HandOff::NoListener),
                 };
-                // A leaving holder is waited for to the deadline. No socket is
-                // not told apart from a holder that has not bound yet: it only
-                // gets the grace that race needs.
-                let patience = match (&outcome.link, &addr) {
-                    (HandOff::Closing, _) => Some(deadline),
-                    (HandOff::NoListener, Some(_)) => {
-                        let since = *unbound_since.get_or_insert_with(Instant::now);
-                        let grace = Duration::from_millis(NO_LISTENER_GRACE_MS);
-                        Some((since + grace).min(deadline))
-                    }
-                    _ => None,
-                };
+                let patience =
+                    patience(&outcome.link, addr.is_some(), &mut unbound_since, deadline);
                 if patience.is_some_and(|until| Instant::now() < until) {
                     waited = true;
                     std::thread::sleep(Duration::from_millis(LOCK_POLL_MS));
@@ -680,30 +472,6 @@ fn hold(
         }),
         unserved,
     })
-}
-
-fn report_hand_off(url: Option<&str>, outcome: &Attempt) {
-    match (url, &outcome.link) {
-        (Some(_), HandOff::Landed) => {
-            crate::vprintln!("[LOCK]   Handed a deep link to the running instance");
-        }
-        // Ungated like the rest: the wait ended with the old instance still
-        // there, and the link it was waiting to carry goes nowhere.
-        (Some(_), HandOff::Closing) => crate::verr!(
-            "[LOCK]   deep link lost: the running instance was still closing after the wait"
-        ),
-        (None, HandOff::Closing) => crate::verr!(
-            "[LOCK]   not started: the running instance was still closing after the wait"
-        ),
-        (Some(_), _) => outcome.report_lost(),
-        (None, HandOff::Landed) => {
-            crate::vprintln!("[LOCK]   Another instance is running; {}", outcome.focus);
-        }
-        (None, lost) => crate::verr!(
-            "[LOCK]   could not reach the running instance ({})",
-            lost.reason()
-        ),
-    }
 }
 
 /// Hands over whatever this launch carried, falling back to the bare focus
@@ -789,21 +557,6 @@ fn spawn_focus_listener(
 /// One datagram and its sender's uid; a test passes one that a signal cuts short.
 pub(super) type Recv = fn(&UnixDatagram, &mut [u8]) -> std::io::Result<(usize, Option<u32>)>;
 
-/// Armed for the whole read loop, disarmed only by a close. Any other way out (a
-/// failed receive, an unwind) is recorded; the socket stays bound and open.
-struct Exit<'a> {
-    fate: &'a Fate,
-    cause: Option<Cause>,
-}
-
-impl Drop for Exit<'_> {
-    fn drop(&mut self) {
-        if let Some(cause) = self.cause.take() {
-            self.fate.died(cause);
-        }
-    }
-}
-
 pub(super) fn read_until_closed(
     socket: &UnixDatagram,
     closing: &AtomicBool,
@@ -835,27 +588,10 @@ pub(super) fn read_until_closed(
             return;
         }
         match classify(peer, own) {
-            Sender::Ours => match std::str::from_utf8(&buf[..n]) {
-                Ok(FOCUS_SIGNAL) => post_focus(),
-                Ok(url) => crate::ui::deep_link::deliver(url),
-                Err(_) => post_focus(),
-            },
+            Sender::Ours => dispatch(&buf[..n]),
             Sender::Foreign(uid) => refuse(Some(uid)),
             Sender::Unattributed => refuse(None),
         }
-    }
-}
-
-/// Said once per run. A local process can repeat a refused datagram as fast
-/// as it likes, and a log it can fill is a second defect.
-fn refuse(uid: Option<u32>) {
-    static ANNOUNCED: AtomicBool = AtomicBool::new(false);
-    if ANNOUNCED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    match uid {
-        Some(uid) => crate::vprintln!("[LOCK]   refused a signal from uid {uid}"),
-        None => crate::vprintln!("[LOCK]   refused a signal nobody is named for"),
     }
 }
 
