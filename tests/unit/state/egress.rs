@@ -1,7 +1,7 @@
 //! Tests for `src/state/egress.rs`, attached to it by `#[path]`.
 
 use super::{NotAdmitted, Pool, PoolFull, ReadFault};
-use crate::state::PLUGIN_CLIENT;
+use crate::state::{PLUGIN_CLIENT, plugin_client};
 use crate::ui::hosts::PermittedUrl;
 use futures_util::FutureExt as _;
 use std::io::Write as _;
@@ -37,7 +37,8 @@ async fn a_plugin_reply_past_the_cap_is_refused_after_decompression() {
     const CAP: usize = 64 * 1024;
     let url = gzip_server(vec![0u8; 16 * CAP]).await;
     let permitted = PermittedUrl::new(url::Url::parse(&url).unwrap()).unwrap();
-    let resp = PLUGIN_CLIENT.get(permitted).await.unwrap();
+    let client = plugin_client(&PLUGIN_CLIENT).await.unwrap();
+    let resp = client.get(permitted).await.unwrap();
     assert!(matches!(resp.body(CAP).await, Err(ReadFault::Over(_))));
 }
 

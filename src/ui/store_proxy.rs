@@ -76,7 +76,10 @@ async fn fetch_store(url: &str) -> Option<Vec<u8>> {
     // Before the timeout: a store waiting behind others still gets its whole budget.
     let _permit = STORE_FETCHES.admit().await.ok()?;
     let body = tokio::time::timeout(Duration::from_secs(STORE_FETCH_TIMEOUT_SECS), async {
-        let resp = crate::state::PLUGIN_CLIENT.get(permitted).await.ok()?;
+        let client = crate::state::plugin_client(&crate::state::PLUGIN_CLIENT)
+            .await
+            .ok()?;
+        let resp = client.get(permitted).await.ok()?;
         resp.body(MAX_STORE_BYTES).await.ok()
     })
     .await

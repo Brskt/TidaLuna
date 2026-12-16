@@ -43,7 +43,9 @@ pub(crate) async fn plugin_fetch(
         }
     );
 
-    let resp = crate::state::PLUGIN_CLIENT
+    let resp = crate::state::plugin_client(&crate::state::PLUGIN_CLIENT)
+        .await
+        .map_err(PluginFetchError::of_send)?
         .send(request, inject.then_some(token))
         .await
         .map_err(PluginFetchError::of_send)?;

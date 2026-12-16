@@ -13,7 +13,7 @@ use track::CurrentSource;
 pub(crate) use net::{
     AUTH_CLIENT, HTTP_CLIENT_SOURCE, Hops, PLUGIN_CLIENT, PRODUCT_TOKEN, SERVICE_CLIENT,
     USER_AGENT, build_host_checked_client, build_native_client, chromium_version, is_media_host,
-    is_service_host, media_class,
+    is_service_host, media_class, plugin_client,
 };
 pub use net::{
     AudioFetchError, CORE_CLIENT, HTTP_CLIENT_PLAYBACK, HTTP_CLIENT_PRELOAD, MediaClient,

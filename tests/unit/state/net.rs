@@ -107,7 +107,7 @@ async fn a_plugin_request_never_follows_a_redirect_to_a_sign_in_host() {
         r#"{"method":"POST","body":"refresh_token=secret"}"#,
     )
     .unwrap();
-    let Err(err) = PluginClient::build().send(request, None).await else {
+    let Err(err) = PluginClient::build().unwrap().send(request, None).await else {
         panic!("the hop is refused");
     };
     assert!(in_chain::<crate::util::Refused>(&err), "{err:?}");
@@ -121,6 +121,7 @@ async fn a_redirect_chain_past_the_cap_fails_as_too_many_redirects() {
     let (base, seen) =
         scripted_server(|n| redirect_to("302 Found", &format!("/hop{}", n + 1))).await;
     let Err(err) = PluginClient::build()
+        .unwrap()
         .get(permitted(&format!("{base}/hop0")))
         .await
     else {
@@ -137,6 +138,7 @@ async fn a_redirect_chain_past_the_cap_fails_as_too_many_redirects() {
 async fn a_plugin_server_that_never_finishes_ends_at_the_timeout() {
     let url = media_server(Some(SENT)).await;
     let resp = PluginClient::build()
+        .unwrap()
         .get(permitted(&url))
         .await
         .expect("the fixture answers");
@@ -159,7 +161,7 @@ async fn the_plugin_client_keeps_cookies_across_requests() {
             .to_string()
     }
     let (base, seen) = scripted_server(answer).await;
-    let plugin = PluginClient::build();
+    let plugin = PluginClient::build().unwrap();
     for _ in 0..2 {
         assert!(plugin.get(permitted(&format!("{base}/a"))).await.is_ok());
     }
@@ -175,6 +177,7 @@ async fn a_head_answer_hands_over_the_length_its_header_declares() {
     })
     .await;
     let resp = PluginClient::build()
+        .unwrap()
         .head(permitted(&format!("{base}/track.flac")))
         .await
         .expect("the fixture answers");

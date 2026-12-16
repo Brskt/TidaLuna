@@ -72,7 +72,10 @@ async fn handle_proxy_head(query_id: i64, url: PermittedUrl) {
             return;
         }
     };
-    let result = crate::state::PLUGIN_CLIENT.head(url).await;
+    let result = match crate::state::plugin_client(&crate::state::PLUGIN_CLIENT).await {
+        Ok(client) => client.head(url).await,
+        Err(e) => Err(e),
+    };
 
     let Some(callback) = take_ipc_callback(query_id) else {
         return;

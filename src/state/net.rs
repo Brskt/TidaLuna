@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::plugins::outbound::OutboundRequest;
 use crate::ui::hosts::{EgressRefusal, HostShape, HostVerdict, Name, PermittedUrl};
 use crate::util::byte_cap::{ByteBudget, OverCap};
+use tokio::sync::OnceCell;
 
 /// Chromium version CEF wraps, `MAJOR.MINOR.BUILD.PATCH`. This is not the `cef` crate
 /// version: the crate tracks CEF releases, which wrap their own Chromium. One owner keeps
@@ -485,19 +486,27 @@ const PLUGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// It takes only a [`PermittedUrl`]: a plugin's first URL is judged before anything is sent.
 pub(crate) struct PluginClient(reqwest::Client);
 
+/// The client `cell` holds, built by its first caller. A failed build (no CA certificate, no file
+/// handle left) is returned and leaves the cell empty: the next request builds again.
+pub(crate) async fn plugin_client(
+    cell: &OnceCell<PluginClient>,
+) -> Result<&PluginClient, reqwest::Error> {
+    cell.get_or_try_init(async || PluginClient::build())
+        .await
+        .inspect_err(|e| crate::verr!("[PLUGIN:FETCH] the HTTP client was not built: {e:?}"))
+}
+
 impl PluginClient {
-    fn build() -> Self {
+    fn build() -> Result<Self, reqwest::Error> {
         Self::with_timeout(PLUGIN_REQUEST_TIMEOUT)
     }
 
-    fn with_timeout(timeout: Duration) -> Self {
-        Self(
-            host_checked_builder(plugin_class, PLUGIN_REDIRECT_REFUSED, HopCap::Error)
-                .cookie_store(true)
-                .timeout(timeout)
-                .build()
-                .expect("failed to build plugin HTTP client"),
-        )
+    fn with_timeout(timeout: Duration) -> Result<Self, reqwest::Error> {
+        host_checked_builder(plugin_class, PLUGIN_REDIRECT_REFUSED, HopCap::Error)
+            .cookie_store(true)
+            .timeout(timeout)
+            .build()
+            .map(Self)
     }
 
     /// An admitted plugin request, every field as the plugin sent it, plus the session's token
@@ -602,7 +611,7 @@ pub(crate) static SERVICE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     .expect("failed to build service HTTP client")
 });
 
-pub(crate) static PLUGIN_CLIENT: LazyLock<PluginClient> = LazyLock::new(PluginClient::build);
+pub(crate) static PLUGIN_CLIENT: OnceCell<PluginClient> = OnceCell::const_new();
 
 pub(crate) static HTTP_CLIENT_SOURCE: LazyLock<reqwest::Client> =
     LazyLock::new(build_source_client);
