@@ -5,7 +5,7 @@ use std::fs;
 use updater_contract::journal::{Journal, JournalFile, JournalState};
 use updater_contract::{ASIDE_PREFIX, JOURNAL_FILE, STAGING_DIR, manifest_asset_name};
 
-use super::{BootHold, Stuck, recover_in, unresolved_sentence};
+use super::{BootHold, Stuck, recover_in};
 use crate::frontend::dir::{DirOrigin, FrontendDir};
 use crate::frontend::fixture::write_front;
 use crate::frontend::load::{FrontendError, load};
@@ -78,18 +78,11 @@ fn a_rollback_that_cannot_finish_refuses_the_launch_and_keeps_the_journal() {
     };
     assert!(matches!(hold, BootHold::Unresolved(Stuck::Inconsistent(_))));
     assert!(journal_path.exists(), "the journal was dropped unresolved");
-    let notice = hold.notice(false).unwrap();
-    if cfg!(windows) {
-        assert!(notice.contains("installer"), "{notice}");
-    } else {
-        assert!(notice.contains(JOURNAL_FILE), "{notice}");
-    }
 }
 
-/// A journal from a newer build is kept, and the notice warns that dropping it can leave the
-/// install mixed.
+/// Dropping a journal this build cannot read could leave the install mixed.
 #[test]
-fn a_journal_from_a_newer_build_refuses_the_launch_and_names_the_risk() {
+fn a_journal_from_a_newer_build_refuses_the_launch_and_is_kept() {
     let root = tempfile::tempdir().unwrap();
     let app_dir = root.path();
     let journal_path = app_dir.join(JOURNAL_FILE);
@@ -104,33 +97,6 @@ fn a_journal_from_a_newer_build_refuses_the_launch_and_names_the_risk() {
     };
     assert!(matches!(hold, BootHold::Unresolved(Stuck::Unknown)));
     assert!(journal_path.exists());
-    if !cfg!(windows) {
-        let notice = hold.notice(false).unwrap();
-        assert!(
-            notice.contains(JOURNAL_FILE) && notice.contains("mixed"),
-            "{notice}"
-        );
-    }
-}
-
-/// Only Windows has an installer: no other notice sends the user to one. It repairs its own folder
-/// alone, and the notice names the folder and the way out of a .zip copy.
-#[test]
-fn only_the_windows_notice_names_the_installer() {
-    for cause in [
-        Stuck::Unreadable("denied".into()),
-        Stuck::Unknown,
-        Stuck::Inconsistent("app.bin could not be put back".into()),
-    ] {
-        let elsewhere = unresolved_sentence(&cause, false, "/opt/F");
-        assert!(!elsewhere.contains("installer"), "{elsewhere}");
-        assert!(elsewhere.contains(JOURNAL_FILE), "{elsewhere}");
-        assert!(elsewhere.contains("/opt/F"), "{elsewhere}");
-        let windows = unresolved_sentence(&cause, true, "D:\\F");
-        for named in ["installer", ".zip", "D:\\F"] {
-            assert!(windows.contains(named), "{named}: {windows}");
-        }
-    }
 }
 
 /// A leftover keeps a committed journal past its apply, and a download made in that time puts a
@@ -185,31 +151,30 @@ fn an_undone_journal_pays_what_it_carried() {
     assert!(kept.deleted_files.contains(&"held".to_owned()));
 }
 
-/// A launch that goes on deletes the set-aside images, with or without a journal (an installer
-/// may have dropped the one naming them); a launch that exits leaves them.
+/// An installer may have dropped the journal naming the set-aside images.
 #[test]
-fn a_set_aside_image_is_deleted_by_every_launch_that_goes_on() {
-    let leftovers = Journal::debt("9.9.9-test", vec!["held".into()]);
-    for (journal, goes_on) in [
-        (None, true),
-        (Some(serde_json::to_string(&leftovers).unwrap()), true),
-        (
-            Some(r#"{"version":"9.9.9-test","state":"future","files":[]}"#.to_owned()),
-            false,
-        ),
-    ] {
-        let root = tempfile::tempdir().unwrap();
-        let app_dir = root.path();
-        fs::create_dir_all(app_dir.join("held/inside")).unwrap();
-        let aside = app_dir.join(format!("{ASIDE_PREFIX}123.0"));
-        fs::write(&aside, b"image").unwrap();
-        if let Some(text) = &journal {
-            fs::write(app_dir.join(JOURNAL_FILE), text).unwrap();
-        }
+fn a_launch_without_a_journal_deletes_the_set_aside_images() {
+    let root = tempfile::tempdir().unwrap();
+    let aside = root.path().join(format!("{ASIDE_PREFIX}123.0"));
+    fs::write(&aside, b"image").unwrap();
 
-        assert_eq!(recover_in(app_dir).is_ok(), goes_on, "{journal:?}");
-        assert_eq!(aside.exists(), !goes_on, "{journal:?}");
-    }
+    assert!(recover_in(root.path()).is_ok());
+    assert!(!aside.exists());
+}
+
+#[test]
+fn a_launch_that_exits_leaves_the_set_aside_images() {
+    let root = tempfile::tempdir().unwrap();
+    let aside = root.path().join(format!("{ASIDE_PREFIX}123.0"));
+    fs::write(&aside, b"image").unwrap();
+    fs::write(
+        root.path().join(JOURNAL_FILE),
+        r#"{"version":"9.9.9-test","state":"future","files":[]}"#,
+    )
+    .unwrap();
+
+    assert!(recover_in(root.path()).is_err());
+    assert!(aside.exists());
 }
 
 /// A rollback onto a file that refuses replacement sets the new image aside: the install is

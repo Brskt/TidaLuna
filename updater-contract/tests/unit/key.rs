@@ -14,35 +14,15 @@ fn sign(seed: [u8; 32], msg: &[u8]) -> ([u8; 32], String) {
 #[test]
 fn only_the_manifest_signed_by_the_key_verifies() {
     let (key, signature) = sign([7u8; 32], b"manifest");
-    let (_other, wrong) = sign([9u8; 32], b"manifest");
-    let cases = [
-        ("valid", b"manifest".as_slice(), signature.as_str(), Ok(())),
-        (
-            "tampered manifest",
-            b"manifest-TAMPERED".as_slice(),
-            signature.as_str(),
-            Err(SignatureError::Mismatch),
-        ),
-        (
-            "signed by another key",
-            b"manifest".as_slice(),
-            wrong.as_str(),
-            Err(SignatureError::Mismatch),
-        ),
-        (
-            "malformed base64",
-            b"manifest".as_slice(),
-            "!!notb64!!",
-            Err(SignatureError::Encoding),
-        ),
-    ];
-    for (what, manifest, sig_b64, expected) in cases {
-        assert_eq!(
-            verify_manifest_with(&key, manifest, sig_b64),
-            expected,
-            "{what}"
-        );
-    }
+    let (_, by_another_key) = sign([9u8; 32], b"manifest");
+    let verify = |manifest: &[u8], sig_b64: &str| verify_manifest_with(&key, manifest, sig_b64);
+
+    let mismatch = Err(SignatureError::Mismatch);
+    assert_eq!(verify(b"manifest", &signature), Ok(()));
+    assert_eq!(verify(b"manifest-TAMPERED", &signature), mismatch);
+    assert_eq!(verify(b"manifest", &by_another_key), mismatch);
+    let malformed = verify(b"manifest", "!!notb64!!");
+    assert_eq!(malformed, Err(SignatureError::Encoding));
 }
 
 /// A rotated key pasted wrong would only show on users' machines, as every update refused.

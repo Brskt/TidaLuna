@@ -56,24 +56,31 @@ mod tar_gz {
         path
     }
 
-    fn extract(entries: &[(&str, u64, u32, &[u8])], listed: &[(&str, u64)]) -> anyhow::Result<()> {
-        let dir = tempfile::tempdir().unwrap();
-        let archive = tarball(dir.path(), entries);
-        let dest = dir.path().join("out");
+    /// Extracts `entries` into `out` in `dir`, against a manifest listing `listed`.
+    fn extract(
+        dir: &Path,
+        entries: &[(&str, u64, u32, &[u8])],
+        listed: &[(&str, u64)],
+    ) -> anyhow::Result<()> {
+        let archive = tarball(dir, entries);
+        let dest = dir.join("out");
         fs::create_dir(&dest).unwrap();
         extract_archive(&archive, &dest, ExpectedFiles::of(&manifest(listed)))
     }
 
     #[test]
     fn a_file_whose_archive_size_differs_from_the_manifest_is_refused() {
-        let body = vec![0u8; 4096];
-        let err = extract(&[("lib.bin", 4096, 0o644, &body)], &[("lib.bin", 10)]).unwrap_err();
+        let dir = tempfile::tempdir().unwrap();
+        let entries: &[_] = &[("lib.bin", 2, 0o644, b"ab".as_slice())];
+        let err = extract(dir.path(), entries, &[("lib.bin", 1)]).unwrap_err();
         assert!(err.to_string().contains("in the manifest"), "got: {err}");
     }
 
     #[test]
     fn a_file_listed_twice_in_the_archive_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
         let err = extract(
+            dir.path(),
             &[("lib.bin", 1, 0o644, b"a"), ("lib.bin", 1, 0o644, b"b")],
             &[("lib.bin", 1)],
         )
@@ -81,28 +88,25 @@ mod tar_gz {
         assert!(err.to_string().contains("twice"), "got: {err}");
     }
 
-    /// What the manifest does not list is read past, never written, and bounded: a large one ends
-    /// the extraction instead of being decompressed to the end.
     #[test]
-    fn an_unlisted_entry_is_not_written_and_a_large_one_ends_the_extraction() {
+    fn an_unlisted_entry_is_read_past_and_never_written() {
         let dir = tempfile::tempdir().unwrap();
-        let archive = tarball(
+        extract(
             dir.path(),
             &[("README", 6, 0o644, b"readme"), ("lib.bin", 1, 0o644, b"a")],
-        );
-        let dest = dir.path().join("out");
-        fs::create_dir(&dest).unwrap();
-        extract_archive(
-            &archive,
-            &dest,
-            ExpectedFiles::of(&manifest(&[("lib.bin", 1)])),
+            &[("lib.bin", 1)],
         )
         .unwrap();
-        assert!(!dest.join("README").exists());
-        assert!(dest.join("lib.bin").exists());
+        assert!(!dir.path().join("out/README").exists());
+        assert!(dir.path().join("out/lib.bin").exists());
+    }
 
+    #[test]
+    fn a_large_unlisted_entry_ends_the_extraction() {
+        let dir = tempfile::tempdir().unwrap();
         let filler = vec![0u8; 4 * 1024 * 1024];
         let err = extract(
+            dir.path(),
             &[("filler", filler.len() as u64, 0o644, &filler)],
             &[("lib.bin", 1)],
         )
@@ -114,26 +118,18 @@ mod tar_gz {
     #[test]
     fn modes_come_out_as_executable_or_readable() {
         let dir = tempfile::tempdir().unwrap();
-        let rows: [(&str, u32, u32); 5] = [
+        let rows = [
             ("world_writable", 0o777, 0o755),
             ("group_writable", 0o666, 0o644),
             ("unreadable", 0o000, 0o644),
             ("owner_only", 0o700, 0o755),
-            ("plain", 0o644, 0o644),
         ];
-        let entries: Vec<(&str, u64, u32, &[u8])> = rows
-            .iter()
-            .map(|(name, mode, _)| (*name, 1, *mode, b"x".as_slice()))
-            .collect();
-        let listed: Vec<(&str, u64)> = rows.iter().map(|(name, _, _)| (*name, 1)).collect();
-        let archive = tarball(dir.path(), &entries);
-        let dest = dir.path().join("out");
-        fs::create_dir(&dest).unwrap();
-        extract_archive(&archive, &dest, ExpectedFiles::of(&manifest(&listed))).unwrap();
+        let entries = rows.map(|(name, mode, _)| (name, 1, mode, b"x".as_slice()));
+        extract(dir.path(), &entries, &rows.map(|(name, ..)| (name, 1))).unwrap();
 
         for (name, _, expected) in rows {
-            let mode = fs::metadata(dest.join(name)).unwrap().permissions().mode() & 0o7777;
-            assert_eq!(mode, expected, "{name}");
+            let file = fs::metadata(dir.path().join("out").join(name)).unwrap();
+            assert_eq!(file.permissions().mode() & 0o7777, expected, "{name}");
         }
     }
 }

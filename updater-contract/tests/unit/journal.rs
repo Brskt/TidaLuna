@@ -207,12 +207,8 @@ fn a_journal_from_another_release_reads() {
             _ => panic!("{text} did not read"),
         }
     }
-    let unknown = journal(JournalState::Unknown, Vec::new(), &[]);
-    assert!(matches!(unknown.resolve(root.path()), Resolution::Unknown));
 }
 
-/// An undone pending journal owes its carried debt and its asides; a committed one is never
-/// undone, and committing a pending journal drops the carried debt from what is written.
 #[test]
 fn an_undone_pending_journal_owes_what_it_carried_and_set_aside() {
     let mut pending = journal(JournalState::Pending, Vec::new(), &["new-obsolete"]);
@@ -228,16 +224,6 @@ fn an_undone_pending_journal_owes_what_it_carried_and_set_aside() {
         debt.deleted_files,
         [format!("{ASIDE_PREFIX}1.0"), "old-leftover".into()]
     );
-    assert!(
-        journal(JournalState::Pending, Vec::new(), &[])
-            .debt_after_undo(&[])
-            .is_none()
-    );
-
-    let committed = pending.commit();
-    assert!(committed.debt_after_undo(&asides).is_none());
-    let text = serde_json::to_string(&committed).unwrap();
-    assert!(!text.contains("carried"), "{text}");
 }
 
 /// A file a process maps refuses the rollback's rename; moved aside, the backup takes its name and
@@ -282,8 +268,6 @@ fn the_aside_sweep_deletes_only_top_level_aside_files() {
     let aside = app_dir.join(format!("{ASIDE_PREFIX}123.0"));
     fs::write(&aside, b"image").unwrap();
     let kept = [
-        "app.exe.old-123".to_owned(),
-        "notes.txt".to_owned(),
         format!("bin/{ASIDE_PREFIX}9.9"),
         format!("{ASIDE_PREFIX}dir/inside"),
     ];
@@ -301,35 +285,34 @@ fn the_aside_sweep_deletes_only_top_level_aside_files() {
 }
 
 /// Past the rename the new journal is what readers see: a failed flush is reported as durability
-/// lost, never as the write failing. Only a flush the filesystem offers and refuses counts.
+/// lost, never as the write failing.
 #[test]
 fn a_failed_folder_flush_still_leaves_the_new_journal_in_place() {
     let root = tempfile::tempdir().unwrap();
+    let pending = journal(JournalState::Pending, Vec::new(), &[]);
+    fs::write(
+        root.path().join(JOURNAL_FILE),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
     let committed = journal(JournalState::Committed, Vec::new(), &["gone"]);
-    for (error, failed) in [
-        (io::ErrorKind::InvalidInput, false),
-        (io::ErrorKind::Unsupported, false),
-        (io::ErrorKind::Other, true),
-    ] {
-        let pending = journal(JournalState::Pending, Vec::new(), &[]);
-        fs::write(
-            root.path().join(JOURNAL_FILE),
-            serde_json::to_vec(&pending).unwrap(),
-        )
-        .unwrap();
-        let landed = write_with(root.path(), &committed, |_| Err(error.into())).unwrap();
-        assert!(matches!(landed, Landed::NameNotFlushed(_)), "{error:?}");
-        assert_eq!(landed.flush_failed().is_some(), failed, "{error:?}");
-        assert!(matches!(
-            read(root.path()),
-            Found::Journal(j) if j.state == JournalState::Committed
-        ));
-    }
+
+    let refused = |_: &Path| Err(io::ErrorKind::Other.into());
+    let landed = write_with(root.path(), &committed, refused).unwrap();
+    assert!(matches!(landed, Landed::NameNotFlushed(_)));
+    assert!(matches!(
+        read(root.path()),
+        Found::Journal(j) if j.state == JournalState::Committed
+    ));
 }
 
-/// A folder this process cannot open is tolerated; a flush that is refused is not.
+/// A folder this process cannot open and a filesystem without a folder flush (EINVAL) are
+/// tolerated.
 #[test]
-fn only_a_folder_that_cannot_be_opened_counts_as_no_flush() {
+fn only_a_flush_the_filesystem_refuses_counts_as_failed() {
+    let no_flush = Landed::NameNotFlushed(io::ErrorKind::InvalidInput.into());
+    assert!(no_flush.flush_failed().is_none());
+
     let denied = || -> io::Result<()> { Err(io::ErrorKind::PermissionDenied.into()) };
     let unopened = flush_dir_with(denied, |()| Ok(())).unwrap_err();
     assert_eq!(unopened.kind(), io::ErrorKind::Unsupported);

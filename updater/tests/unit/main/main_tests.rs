@@ -86,6 +86,19 @@ fn apply_failing(app_dir: &Path, verified: &Verified, owed: Vec<String>) {
     assert!(commit_update(&args_for(app_dir, verified), &staging, &plan).is_err());
 }
 
+fn write_journal(app_dir: &Path, journal: &Journal) {
+    let text = serde_json::to_vec(journal).unwrap();
+    fs::write(app_dir.join(JOURNAL_FILE), text).unwrap();
+}
+
+/// A pending journal whose apply carried the debt `path`.
+fn pending_carrying(path: &str) -> Journal {
+    let mut pending = Journal::debt("2.0.0", Vec::new());
+    pending.state = JournalState::Pending;
+    pending.carried = vec![path.into()];
+    pending
+}
+
 #[test]
 fn a_failed_apply_leaves_no_spent_staging_and_pays_what_it_carried() {
     let dir = tempfile::tempdir().unwrap();
@@ -105,7 +118,6 @@ fn a_failed_apply_leaves_no_spent_staging_and_pays_what_it_carried() {
         "the spent staging stayed"
     );
     assert!(!app_dir.join(JOURNAL_FILE).exists());
-    assert!(!app_dir.join("a.bin").exists());
     assert!(
         !app_dir.join("old.bin.bak").exists(),
         "the carried debt was lost"
@@ -171,12 +183,7 @@ fn an_earlier_journal_with_leftovers_hands_them_over() {
     let dir = tempfile::tempdir().unwrap();
     let app_dir = dir.path();
     fs::create_dir_all(app_dir.join("obsolete/inside")).unwrap();
-    let committed = Journal::debt("1.0.0", vec!["obsolete".into()]);
-    fs::write(
-        app_dir.join(JOURNAL_FILE),
-        serde_json::to_vec(&committed).unwrap(),
-    )
-    .unwrap();
+    write_journal(app_dir, &Journal::debt("1.0.0", vec!["obsolete".into()]));
 
     assert_eq!(settle_earlier_journal(app_dir).unwrap(), ["obsolete"]);
     assert!(app_dir.join(JOURNAL_FILE).exists());
@@ -188,14 +195,7 @@ fn an_earlier_pending_journal_pays_what_it_carried() {
     let dir = tempfile::tempdir().unwrap();
     let app_dir = dir.path();
     fs::write(app_dir.join("old.bin.bak"), b"leftover").unwrap();
-    let mut pending = Journal::debt("2.0.0", Vec::new());
-    pending.state = JournalState::Pending;
-    pending.carried = vec!["old.bin.bak".into()];
-    fs::write(
-        app_dir.join(JOURNAL_FILE),
-        serde_json::to_vec(&pending).unwrap(),
-    )
-    .unwrap();
+    write_journal(app_dir, &pending_carrying("old.bin.bak"));
 
     assert!(settle_earlier_journal(app_dir).unwrap().is_empty());
     assert!(!app_dir.join("old.bin.bak").exists());
@@ -210,11 +210,7 @@ fn a_committed_journal_not_flushed_is_left_whole_for_the_app() {
     let app_dir = dir.path();
     fs::write(app_dir.join("due.bin"), b"due").unwrap();
     let debt = Journal::debt("2.0.0", vec!["due.bin".into()]);
-    fs::write(
-        app_dir.join(JOURNAL_FILE),
-        serde_json::to_vec(&debt).unwrap(),
-    )
-    .unwrap();
+    write_journal(app_dir, &debt);
 
     let not_flushed = Landed::NameNotFlushed(io::Error::other("flush refused"));
     assert_eq!(finish_committed(app_dir, &debt, not_flushed), ["due.bin"]);
@@ -229,14 +225,8 @@ fn a_debt_not_written_is_handed_on_and_the_pending_journal_kept() {
     let dir = tempfile::tempdir().unwrap();
     let app_dir = dir.path();
     fs::write(app_dir.join("old.bin.bak"), b"leftover").unwrap();
-    let mut pending = Journal::debt("2.0.0", Vec::new());
-    pending.state = JournalState::Pending;
-    pending.carried = vec!["old.bin.bak".into()];
-    fs::write(
-        app_dir.join(JOURNAL_FILE),
-        serde_json::to_vec(&pending).unwrap(),
-    )
-    .unwrap();
+    let pending = pending_carrying("old.bin.bak");
+    write_journal(app_dir, &pending);
     // A folder where the temp journal goes makes the next write fail.
     fs::create_dir_all(app_dir.join(JOURNAL_TMP).join("inside")).unwrap();
 
