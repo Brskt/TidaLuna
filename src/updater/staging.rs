@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use updater_contract::{STAGING_DIR, manifest_asset_name};
+use updater_contract::{Manifest, STAGING_DIR, manifest_asset_name};
 
-use super::util::exe_dir;
+use super::util::{exe_dir, is_newer};
 use crate::util::staged_file::{Untestable, Writer, remove_if_unheld};
 
-/// What a retired staging is renamed to. A sweep on this prefix never matches the live
-/// [`STAGING_DIR`], which is shorter than this prefix.
+/// What a retired staging is renamed to. The live [`STAGING_DIR`] is shorter than this prefix, and
+/// a sweep on the prefix never matches it; matching the staging takes its exact name.
 const TRASH_PREFIX: &str = ".update-staging.trash-";
 
 /// Where a download works until it is promoted to [`STAGING_DIR`]. It needs its own name: an
@@ -220,7 +220,7 @@ impl Promotion {
 impl Drop for Promotion {
     /// Runs when `finish` never did, for instance because the download ended during a pause. Only
     /// trash folders go, each under a name of its own. A staging left without its manifest is
-    /// retired by whatever stages next.
+    /// retired by whatever stages next, or swept at the next launch.
     fn drop(&mut self) {
         let trashes: Vec<_> = self
             .set_aside
@@ -300,9 +300,9 @@ fn finish_in(app_dir: &Path, retired: Retired, after: &str) {
     }
 }
 
-/// Deletes the trash and the unfinished downloads a previous run left in the install folder; a
-/// download another instance still runs holds its mark, and keeps its folder. Runs before CEF,
-/// like the recovery.
+/// Deletes what earlier runs left in the install folder: trash, unfinished downloads, and a
+/// staging that is no update. A download another instance still runs holds its mark, and keeps
+/// its folder. Runs before CEF, like the recovery.
 pub(crate) fn sweep_staging_trash() {
     if let Some(app_dir) = exe_dir() {
         sweep_trash_in(&app_dir);
@@ -322,7 +322,9 @@ fn sweep_trash_in(app_dir: &Path) {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        let swept = if kind.is_dir() && name.starts_with(TRASH_PREFIX) {
+        let swept = if kind.is_dir()
+            && (name.starts_with(TRASH_PREFIX) || (name == STAGING_DIR && is_debris(app_dir)))
+        {
             fs::remove_dir_all(entry.path())
         } else if kind.is_dir() && name.starts_with(ATTEMPT_PREFIX) {
             sweep_attempt(app_dir, &entry.path(), &name).map(|writer| {
@@ -341,11 +343,25 @@ fn sweep_trash_in(app_dir: &Path) {
         } else {
             continue;
         };
-        if let Err(e) = swept {
+        // Gone already is what was wanted: `read_dir` still lists a mark this very sweep deleted
+        // with its folder, and another instance may have finished its own.
+        if let Err(e) = swept
+            && e.kind() != io::ErrorKind::NotFound
+        {
             crate::verr!("[UPDATER] Leftover staging {name:?} not deleted: {e}");
         }
     }
     untestable.report(app_dir);
+}
+
+/// A staging whose manifest is gone, or whose version is not newer than this build's. The scan
+/// adopts neither; one whose manifest cannot be read is kept.
+fn is_debris(app_dir: &Path) -> bool {
+    match fs::read(app_dir.join(STAGING_DIR).join(manifest_asset_name())) {
+        Ok(bytes) => serde_json::from_slice::<Manifest>(&bytes)
+            .is_ok_and(|staged| !is_newer(&staged.version, env!("CARGO_PKG_VERSION"))),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 /// Deletes an attempt folder whose download is over: one without its mark (made first, removed

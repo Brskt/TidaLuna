@@ -385,7 +385,8 @@ fn main() {
             return;
         }
     };
-    // Deletes what a previous run set aside or left unfinished when it quit: no scan reads those.
+    // Deletes what a previous run set aside or left unfinished when it quit, and a staging that is
+    // no update. The scan adopts none of those.
     updater::sweep_staging_trash();
     // And the staged files a killed run left beside their destinations; a live one is locked.
     crate::util::staged_file::sweep_staged(&data_dir);

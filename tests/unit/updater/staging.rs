@@ -19,6 +19,55 @@ fn stage(app_dir: &Path) {
     fs::write(staging.join(manifest()), b"{}").unwrap();
 }
 
+/// A staging of `version`, as a finished download leaves it.
+fn stage_naming(app_dir: &Path, version: &str) {
+    stage(app_dir);
+    let named = serde_json::json!({
+        "version": version,
+        "min_version": "0.0.0",
+        "target": updater_contract::TARGET,
+        "files": {},
+    });
+    fs::write(
+        app_dir.join(STAGING_DIR).join(manifest()),
+        named.to_string(),
+    )
+    .unwrap();
+}
+
+fn survives_a_sweep(app_dir: &Path) -> bool {
+    sweep_trash_in(app_dir);
+    app_dir.join(STAGING_DIR).join("bin/libcef.so").exists()
+}
+
+/// An apply that was killed, or could not delete its staging, can leave one without a manifest,
+/// or one no newer than this build, which an older exe put back would offer at every launch. A
+/// newer one is a finished download.
+#[test]
+fn the_sweep_deletes_a_staging_that_is_no_update_and_keeps_a_newer_one() {
+    let newer = tempfile::tempdir().unwrap();
+    stage_naming(newer.path(), "999.0.0");
+    assert!(
+        survives_a_sweep(newer.path()),
+        "a newer staging was deleted"
+    );
+
+    let own = tempfile::tempdir().unwrap();
+    stage_naming(own.path(), env!("CARGO_PKG_VERSION"));
+    assert!(
+        !survives_a_sweep(own.path()),
+        "this build's own staging stayed"
+    );
+
+    let spent = tempfile::tempdir().unwrap();
+    stage(spent.path());
+    fs::remove_file(spent.path().join(STAGING_DIR).join(manifest())).unwrap();
+    assert!(
+        !survives_a_sweep(spent.path()),
+        "a staging without its manifest stayed"
+    );
+}
+
 /// A plugin can chain cancels and downloads, and each cancelled extraction keeps its tree until it
 /// ends.
 #[test]
