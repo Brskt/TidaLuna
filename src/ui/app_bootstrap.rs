@@ -492,13 +492,24 @@ wrap_browser_process_handler! {
             self.client.borrow().clone()
         }
 
-        // A duplicate launch handed to us by the process singleton: focus the
-        // existing window and return 1 to suppress the default blank relaunch window.
+        // A duplicate launch handed to us by the process singleton: show the link its command
+        // line carries, focus the existing window, and return 1 to suppress the default blank
+        // relaunch window. Only a launch the instance lock did not turn away gets this far.
         fn on_already_running_app_relaunch(
             &self,
-            _command_line: Option<&mut CommandLine>,
+            command_line: Option<&mut CommandLine>,
             _current_directory: Option<&CefString>,
         ) -> i32 {
+            if let Some(command_line) = command_line {
+                let mut list = CefStringList::new();
+                command_line.arguments(Some(&mut list));
+                let args = crate::ui::cef_collections::string_list_values((&mut list).into());
+                if let Some(link) = crate::ui::deep_link::url_from_args(
+                    args.into_iter().map(std::ffi::OsString::from),
+                ) {
+                    crate::ui::deep_link::deliver(&link);
+                }
+            }
             crate::ui::app_window::AppWindow::raise_current();
             1
         }

@@ -346,6 +346,18 @@ pub(crate) fn report_unshown() {
     }
 }
 
+/// Said where a launch ends after Chromium handed its session to the running instance: a link
+/// still held then may be lost, and nothing here confirms the instance took it. Ungated: the
+/// instance's `accepted` line is gated, and the click saw nothing wrong.
+pub(crate) fn report_relayed() {
+    if let Some(target) = take_pending() {
+        crate::verr!(
+            "[deep_link] {} was still held when the session was handed to a running instance, which may not have received the link",
+            for_log(&target)
+        );
+    }
+}
+
 /// Where a launch turned away by an update or the installer leaves its link, in the data folder.
 const DEFERRED_LINK: &str = "deferred-link";
 

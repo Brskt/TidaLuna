@@ -586,7 +586,7 @@ fn main() {
             platform::refusal::InitFailure::HandedOver => {
                 crate::vprintln!("[CEF]    Another instance owns the session; exiting");
                 platform::app_lock::close_channel();
-                ui::deep_link::report_unshown();
+                ui::deep_link::report_relayed();
                 return;
             }
             platform::refusal::InitFailure::Finished => {
