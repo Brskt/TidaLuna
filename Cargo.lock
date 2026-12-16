@@ -4737,6 +4737,7 @@ dependencies = [
  "tray-icon",
  "tray-item",
  "twox-hash",
+ "updater-contract",
  "url",
  "wasapi",
  "windows",
@@ -5130,6 +5131,19 @@ dependencies = [
  "windows-sys 0.61.2",
  "winres",
  "zip",
+]
+
+[[package]]
+name = "updater-contract"
+version = "0.0.0"
+dependencies = [
+ "base16ct",
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
 ]
 
 [[package]]
@@ -5766,13 +5780,12 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
- "base16ct",
  "base64 0.23.1",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "updater-contract",
  "zip",
 ]
 

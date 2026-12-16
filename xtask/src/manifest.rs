@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+pub(crate) use updater_contract::{FileEntry, Manifest};
+use updater_contract::{MANIFEST_FILE, sha256_file};
 
-use crate::{project_root, read_workspace_version};
+use crate::read_workspace_version;
 
 /// Minimum `SANDBOX_PROTOCOL_VERSION` the Linux .deb's system bootstrap must
 /// have for in-app updates produced by this xtask to be safe to apply.
@@ -21,24 +20,8 @@ use crate::{project_root, read_workspace_version};
 /// the value here (read via the manifest field) against the system file.
 pub(crate) const LINUX_SANDBOX_PROTOCOL_REQUIRED: u32 = 1;
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Manifest {
-    pub(crate) version: String,
-    pub(crate) min_version: String,
-    pub(crate) target: String,
-    pub(crate) files: BTreeMap<String, FileEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sandbox_protocol_required: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) delta_from: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct FileEntry {
-    pub(crate) sha256: String,
-    pub(crate) size: u64,
-}
-
+/// The platform of the host that packages, macOS included: the published macOS manifests carry
+/// this name, which `updater_contract::TARGET` calls unsupported.
 fn target_triple() -> String {
     let os = if cfg!(target_os = "windows") {
         "windows"
@@ -59,27 +42,12 @@ fn target_triple() -> String {
     format!("{os}-{arch}")
 }
 
-fn sha256_file(path: &Path) -> Result<(String, u64), String> {
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    let size = metadata.len();
-
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("read error {}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let hash = base16ct::lower::encode_string(&hasher.finalize());
-    Ok((hash, size))
+fn file_entry(path: &Path) -> Result<FileEntry, String> {
+    let size = fs::metadata(path)
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .len();
+    let sha256 = sha256_file(path).map_err(|e| format!("cannot hash {}: {e}", path.display()))?;
+    Ok(FileEntry { sha256, size })
 }
 
 fn collect_files(
@@ -99,9 +67,8 @@ fn collect_files(
 
         if path.is_dir() {
             collect_files(&path, base, files)?;
-        } else if name != "manifest.json" && name != "manifest.json.sig" {
-            let (sha256, size) = sha256_file(&path)?;
-            files.insert(name, FileEntry { sha256, size });
+        } else if name != MANIFEST_FILE && name != format!("{MANIFEST_FILE}.sig") {
+            files.insert(name, file_entry(&path)?);
         }
     }
     Ok(())
@@ -150,8 +117,8 @@ pub(crate) fn generate_manifest(bundle_dir: &Path) -> Result<(), String> {
 
     let json =
         serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
-    fs::write(bundle_dir.join("manifest.json"), &json)
-        .map_err(|e| format!("write manifest.json: {e}"))?;
+    fs::write(bundle_dir.join(MANIFEST_FILE), &json)
+        .map_err(|e| format!("write {MANIFEST_FILE}: {e}"))?;
 
     println!("  Generated manifest.json ({} files)", manifest.files.len());
     Ok(())
@@ -171,8 +138,8 @@ pub(crate) fn generate_keypair() -> Result<(), String> {
     println!("PRIVATE KEY (store in GitHub Secret UPDATE_SIGNING_KEY):");
     println!("{private_b64}");
     println!();
-    println!("PUBLIC KEY (embed in updater binary):");
-    println!("const UPDATE_PUBLIC_KEY: [u8; 32] = {public_bytes:?};");
+    println!("PUBLIC KEY (replace the one in updater-contract/src/key.rs):");
+    println!("pub const UPDATE_PUBLIC_KEY: [u8; 32] = {public_bytes:?};");
     println!();
     println!("PUBLIC KEY (base64):");
     println!("{}", BASE64.encode(public_bytes));
@@ -180,34 +147,21 @@ pub(crate) fn generate_keypair() -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn sign_manifest() -> Result<(), String> {
-    let key_b64 = std::env::var("UPDATE_SIGNING_KEY")
-        .map_err(|_| "UPDATE_SIGNING_KEY environment variable not set".to_string())?;
-
-    let key_bytes = BASE64
-        .decode(key_b64.trim())
-        .map_err(|e| format!("invalid base64 in UPDATE_SIGNING_KEY: {e}"))?;
-
-    let key_array: [u8; 32] = key_bytes
-        .try_into()
-        .map_err(|_| "UPDATE_SIGNING_KEY must be exactly 32 bytes (base64-encoded)".to_string())?;
-
-    let signing_key = SigningKey::from_bytes(&key_array);
-
-    let project_root = project_root()?;
-    let manifest_path = project_root.join("dist/manifest.json");
-    let sig_path = project_root.join("dist/manifest.json.sig");
-
-    let manifest_bytes = fs::read(&manifest_path)
-        .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
-
-    let signature = signing_key.sign(&manifest_bytes);
-    let sig_b64 = BASE64.encode(signature.to_bytes());
-
-    fs::write(&sig_path, &sig_b64)
-        .map_err(|e| format!("cannot write {}: {e}", sig_path.display()))?;
-
-    println!("Signed manifest.json -> manifest.json.sig");
+/// Check a release manifest's `.sig` beside it against the key the builds embed. Run by CI after
+/// signing: a secret that no longer matches the key fails the release instead of every client.
+pub(crate) fn verify_manifest(args: &[String]) -> Result<(), String> {
+    let [manifest] = args else {
+        return Err("usage: verify-manifest <manifest.json>".to_string());
+    };
+    let manifest = Path::new(manifest);
+    let sig_path = manifest.with_extension("json.sig");
+    let bytes =
+        fs::read(manifest).map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+    let sig = fs::read_to_string(&sig_path)
+        .map_err(|e| format!("cannot read {}: {e}", sig_path.display()))?;
+    updater_contract::verify_manifest(&bytes, &sig)
+        .map_err(|e| format!("{}: {e}", manifest.display()))?;
+    println!("{} verifies against the embedded key", manifest.display());
     Ok(())
 }
 

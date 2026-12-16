@@ -7,6 +7,20 @@
 ;   ${SEVENZR_EXE}  absolute path to the official 7zr.exe to embed + ship
 ;   ${PAYLOAD_KB}   decompressed payload size in KB, for AddSize
 ;   ${OUT_DIR}      absolute path to target/installer/, OutFile destination
+;   ${JOURNAL_FILE} ${JOURNAL_TMP} ${STAGING_DIR}  the updater's names in $INSTDIR, from
+;                   updater-contract
+
+; An undefined ${NAME} compiles as its literal text, without an error: the installer would look
+; for a file of that name and never see the updater's.
+!ifndef JOURNAL_FILE
+  !error "JOURNAL_FILE comes from cargo xtask package (-DJOURNAL_FILE=...)"
+!endif
+!ifndef JOURNAL_TMP
+  !error "JOURNAL_TMP comes from cargo xtask package (-DJOURNAL_TMP=...)"
+!endif
+!ifndef STAGING_DIR
+  !error "STAGING_DIR comes from cargo xtask package (-DSTAGING_DIR=...)"
+!endif
 
 Unicode true
 
@@ -330,19 +344,19 @@ Function .onInit
   ; Discard any incomplete updater transaction, keeping post-install recovery
   ; from undoing this install. Verified delete: Delete failure (AV held,
   ; ACL block) leaves the file on disk; we abort if the file persists.
-  IfFileExists "$INSTDIR\.update-journal.json" 0 journal_clear
+  IfFileExists "$INSTDIR\${JOURNAL_FILE}" 0 journal_clear
     MessageBox MB_YESNO|MB_ICONEXCLAMATION \
       "TidaLunar has a pending update transaction.$\nContinue and discard it?$\n$\n(Recommended: cancel, launch TidaLunar once to complete recovery, then re-run installer.)" \
       /SD IDNO IDYES journal_discard
     Abort
   journal_discard:
     ClearErrors
-    Delete "$INSTDIR\.update-journal.json"
-    RMDir /r "$INSTDIR\.update-staging"
-    IfFileExists "$INSTDIR\.update-journal.json" journal_discard_failed journal_clear
+    Delete "$INSTDIR\${JOURNAL_FILE}"
+    RMDir /r "$INSTDIR\${STAGING_DIR}"
+    IfFileExists "$INSTDIR\${JOURNAL_FILE}" journal_discard_failed journal_clear
   journal_discard_failed:
     MessageBox MB_OK|MB_ICONSTOP \
-      "Failed to discard pending update journal at $INSTDIR\.update-journal.json. Close TidaLunar and any antivirus blocker, then retry."
+      "Failed to discard pending update journal at $INSTDIR\${JOURNAL_FILE}. Close TidaLunar and any antivirus blocker, then retry."
     Abort
   journal_clear:
 FunctionEnd
@@ -398,15 +412,15 @@ Section "TidaLunar" SecMain
   ; 3. Re-check journal - legacy updaters not yet honoring the install
   ;    mutex could have started AFTER .onInit and been killed mid-write
   ;    by step 1. Verified delete; abort on persistence.
-  IfFileExists "$INSTDIR\.update-journal.json" 0 journal_recheck_clear
+  IfFileExists "$INSTDIR\${JOURNAL_FILE}" 0 journal_recheck_clear
     DetailPrint "Discarding journal written after .onInit (legacy updater transition guard)."
-    Delete "$INSTDIR\.update-journal.json"
-    RMDir /r "$INSTDIR\.update-staging"
-    IfFileExists "$INSTDIR\.update-journal.json" journal_recheck_failed journal_recheck_clear
+    Delete "$INSTDIR\${JOURNAL_FILE}"
+    RMDir /r "$INSTDIR\${STAGING_DIR}"
+    IfFileExists "$INSTDIR\${JOURNAL_FILE}" journal_recheck_failed journal_recheck_clear
   journal_recheck_failed:
     DetailPrint "Failed to discard journal at recheck; aborting install."
     FileOpen $1 "$INSTDIR\install-cleanup-warning.log" w
-    FileWrite $1 "journal recheck failed: file remains at $INSTDIR\.update-journal.json$\r$\n"
+    FileWrite $1 "journal recheck failed: file remains at $INSTDIR\${JOURNAL_FILE}$\r$\n"
     FileClose $1
     MessageBox MB_OK|MB_ICONSTOP \
       "Could not discard pending update journal. Close TidaLunar processes and antivirus blockers, then retry."

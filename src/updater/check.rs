@@ -1,5 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
+use updater_contract::{TARGET, manifest_asset_name};
+
 use crate::util::one_at_a_time::OneAtATime;
 
 use super::UpdateChannel;
@@ -44,7 +46,7 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
         }
     };
 
-    let manifest_name = super::manifest_name();
+    let manifest_name = manifest_asset_name();
     let release = releases
         .into_iter()
         .filter(|r| !r.draft && (channel == UpdateChannel::Dev || !r.prerelease))
@@ -58,10 +60,7 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
     let Some(release) = release else {
         // The list was read: no release on this channel carries this platform's manifest.
         // That answers what is installable rather than failing to find out.
-        crate::vprintln!(
-            "[UPDATER] No installable release found for {}",
-            super::TARGET
-        );
+        crate::vprintln!("[UPDATER] No installable release found for {TARGET}");
         return CheckOutcome::UpToDate;
     };
 
@@ -80,7 +79,6 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
     crate::vprintln!("[UPDATER] Update available: v{remote_version}");
 
     // Find manifest for our platform
-    let manifest_name = super::manifest_name();
     let Some(manifest_asset) = release.assets.iter().find(|a| a.name == manifest_name) else {
         // The filter above already required this asset. Losing it here means the release
         // changed under the check, not that there is nothing to install.

@@ -154,6 +154,9 @@ pub(super) fn package_windows_nsis(arch: &str) -> Result<(), String> {
             .arg(format!("-DSEVENZR_EXE={}", sevenzr.display()))
             .arg(format!("-DPAYLOAD_KB={payload_kb}"))
             .arg(format!("-DOUT_DIR={}", out_dir.display()))
+            .arg(format!("-DJOURNAL_FILE={}", updater_contract::JOURNAL_FILE))
+            .arg(format!("-DJOURNAL_TMP={}", updater_contract::JOURNAL_TMP))
+            .arg(format!("-DSTAGING_DIR={}", updater_contract::STAGING_DIR))
             .arg(&nsi),
         "makensis",
     )?;

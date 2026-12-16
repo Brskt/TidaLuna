@@ -702,6 +702,9 @@ jobs:
 
             if [ -n "$UPDATE_SIGNING_KEY" ] && [ -f "release-assets/manifest-${target}.json" ]; then
               python3 scripts/sign-manifest.py "release-assets/manifest-${target}.json"
+              # The builds embed the public key: a secret that no longer matches it fails the
+              # release here instead of every update on the clients.
+              cargo xtask verify-manifest "release-assets/manifest-${target}.json"
             fi
 
             # Bundle archive = both the human portable download and the updater

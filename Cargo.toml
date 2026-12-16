@@ -1,5 +1,5 @@
 [workspace]
-members = ["xtask", "updater"]
+members = ["xtask", "updater", "updater-contract"]
 
 [workspace.dependencies]
 anyhow = "1.0.105"
@@ -18,6 +18,8 @@ zip = { version = "9.9.0", default-features = false, features = [
 flate2 = "1.1.11"
 bzip2 = "0.6.1"
 tar = "0.4.46"
+# A path dependency with a version: `cargo deny` refuses a wildcard requirement.
+updater-contract = { path = "updater-contract", version = "0.0.0" }
 openh264 = { version = "0.9.10", default-features = false, features = [
   "libloading",
 ] }
@@ -151,6 +153,7 @@ twox-hash = { version = "2.1.5", default-features = false, features = [
   "xxhash64",
 ] }
 url = "2.5.9"
+updater-contract = { workspace = true }
 bzip2 = { workspace = true }
 openh264 = { workspace = true }
 # Direct only for the API trait codec::load_api calls, which openh264 does not re-export;

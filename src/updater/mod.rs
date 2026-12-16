@@ -52,43 +52,11 @@ impl UpdateChannel {
     }
 }
 
-const TARGET: &str = {
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        "windows-amd64"
-    }
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    {
-        "windows-arm64"
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        "linux-amd64"
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        "linux-arm64"
-    }
-    #[cfg(not(any(
-        all(target_os = "windows", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-    )))]
-    {
-        "unsupported"
-    }
-};
-
 const UPDATER_EXE: &str = if cfg!(target_os = "windows") {
     "updater.exe"
 } else {
     "updater"
 };
-
-fn manifest_name() -> String {
-    format!("manifest-{TARGET}.json")
-}
 
 /// Platform suffix for the release archive: `{os}_{arch}.{ext}`. Windows ships
 /// a flat `.zip`, Linux a `.tar.gz` whose entries are wrapped in a single

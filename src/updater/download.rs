@@ -5,10 +5,11 @@ use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
+use updater_contract::{manifest_asset_name, sha256_file};
 
 use super::staging::{Attempt, Promotion};
 use super::types::{GhAsset, Manifest, UPDATER_STATE};
-use super::util::{exe_dir, sha256_file, update_get};
+use super::util::{exe_dir, update_get};
 use crate::util::byte_cap::bump_capped;
 // Extraction is zip on Windows and tar.gz on Linux; anywhere else bails before
 // it needs to vet an entry's path.
@@ -232,7 +233,7 @@ async fn download_update_inner(
         }
     };
 
-    let manifest_name = super::manifest_name();
+    let manifest_name = manifest_asset_name();
     let sig_name = format!("{manifest_name}.sig");
     // Written last - acts as the completion marker for --skip-download
     let staging = attempt.path();
@@ -281,7 +282,7 @@ async fn download_manifest_and_sig(
     client: &reqwest::Client,
     assets: &[GhAsset],
 ) -> Result<(Bytes, Bytes, Manifest), anyhow::Error> {
-    let manifest_name = super::manifest_name();
+    let manifest_name = manifest_asset_name();
     let sig_name = format!("{manifest_name}.sig");
 
     let manifest_asset = assets

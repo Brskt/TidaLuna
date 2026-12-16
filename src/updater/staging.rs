@@ -10,11 +10,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use updater_contract::{STAGING_DIR, manifest_asset_name};
 
 use super::util::exe_dir;
 use crate::util::staged_file::{Untestable, Writer, remove_if_unheld};
-
-const STAGING_DIR: &str = ".update-staging";
 
 /// What a retired staging is renamed to. A sweep on this prefix never matches the live
 /// [`STAGING_DIR`], which is shorter than this prefix.
@@ -248,7 +247,7 @@ pub(super) fn retire_staging_in(app_dir: &Path, trash_name: &str) -> Retired {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Retired::Nothing,
         // A download not finished has no manifest yet: with or without one to remove, nothing is
         // left adoptable.
-        Err(_) => match fs::remove_file(staging.join(super::manifest_name())) {
+        Err(_) => match fs::remove_file(staging.join(manifest_asset_name())) {
             Ok(()) => Retired::ManifestRemoved,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Retired::ManifestRemoved,
             Err(e) => Retired::Stuck(e),

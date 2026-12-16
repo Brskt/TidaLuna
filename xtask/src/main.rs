@@ -34,7 +34,7 @@ fn main() {
         Some("package") => package::package(&args[1..]),
         Some("delta") => delta::delta(&args[1..]),
         Some("generate-keypair") => manifest::generate_keypair(),
-        Some("sign-manifest") => manifest::sign_manifest(),
+        Some("verify-manifest") => manifest::verify_manifest(&args[1..]),
         Some(cmd) => {
             eprintln!("Unknown command: {cmd}");
             eprintln!();
@@ -80,7 +80,7 @@ fn usage() {
     );
     eprintln!("                   --dist <dir>            New bundle dir (default: dist)");
     eprintln!("  generate-keypair Generate an Ed25519 keypair for update signing");
-    eprintln!("  sign-manifest    Sign dist/manifest.json using $UPDATE_SIGNING_KEY");
+    eprintln!("  verify-manifest  Check <manifest.json> against its .sig with the embedded key");
 }
 
 fn clippy() -> Result<(), String> {

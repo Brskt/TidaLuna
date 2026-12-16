@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
@@ -7,34 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::UpdateChannel;
 
-// Types (shared with the updater crate via identical definitions)
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Manifest {
-    pub(super) version: String,
-    pub(super) min_version: String,
-    pub(super) target: String,
-    pub(super) files: BTreeMap<String, FileEntry>,
-    /// Linux-only: minimum value of `/usr/lib/tidalunar/SANDBOX_PROTOCOL_VERSION`
-    /// the system bootstrap must have for this update to be safe to apply.
-    /// Defaults to `None` for backwards compatibility with manifests generated
-    /// before the field was added (2026-04). On non-Linux platforms the field
-    /// is always omitted at packaging time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) sandbox_protocol_required: Option<u32>,
-    /// Version this release's delta archive diffs against (the immediately
-    /// previous release). `None` when no delta exists. Stamped by CI, not by
-    /// `xtask bundle`. The updater downloads the delta only when this equals
-    /// its own current version.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) delta_from: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct FileEntry {
-    pub(super) sha256: String,
-    pub(super) size: u64,
-}
+pub(super) use updater_contract::Manifest;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Journal {
@@ -624,19 +596,6 @@ pub(crate) static UPDATER_STATE: LazyLock<TokioMutex<UpdaterState>> = LazyLock::
         skipped: None,
     })
 });
-
-impl Manifest {
-    pub(super) fn verify_target(&self) -> Result<(), anyhow::Error> {
-        if self.target != super::TARGET {
-            anyhow::bail!(
-                "manifest target mismatch: expected {}, got {}",
-                super::TARGET,
-                self.target
-            );
-        }
-        Ok(())
-    }
-}
 
 #[cfg(test)]
 #[path = "../../tests/unit/updater/types.rs"]

@@ -1,10 +1,9 @@
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
+use updater_contract::{STAGING_DIR, manifest_asset_name};
 
 use super::types::{GhRelease, Manifest};
 
@@ -147,10 +146,9 @@ pub(super) async fn fetch_gh_releases(
 /// Returns the staged version if a valid pre-downloaded update exists.
 pub(super) fn detect_staged_update() -> Option<String> {
     let app_dir = exe_dir()?;
-    let manifest_name = super::manifest_name();
-    let manifest_path = app_dir.join(".update-staging").join(&manifest_name);
-    let data = fs::read_to_string(&manifest_path).ok()?;
-    let manifest: Manifest = serde_json::from_str(&data).ok()?;
+    let manifest_path = app_dir.join(STAGING_DIR).join(manifest_asset_name());
+    let data = fs::read(&manifest_path).ok()?;
+    let manifest: Manifest = serde_json::from_slice(&data).ok()?;
     if manifest.verify_target().is_err() {
         return None;
     }
@@ -189,20 +187,6 @@ pub(super) fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-}
-
-pub(super) fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(base16ct::lower::encode_string(&hasher.finalize()))
 }
 
 /// Ordering key for release versions with CI dev builds in the mix: SemVer

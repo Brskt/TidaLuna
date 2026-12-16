@@ -3,7 +3,7 @@
 use super::*;
 
 fn manifest() -> String {
-    super::super::manifest_name()
+    manifest_asset_name()
 }
 
 /// A live-attempt counter private to each test; the process-wide one is shared by parallel tests.

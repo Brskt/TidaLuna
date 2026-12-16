@@ -425,7 +425,7 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
         // failed and the app kept running.
         let spawned = crate::state::rt_handle()
             .spawn_blocking(move || {
-                let manifest_name = super::manifest_name();
+                let manifest_name = updater_contract::manifest_asset_name();
                 let staging_manifest_path = app_dir.join(".update-staging").join(&manifest_name);
                 let skip_download = match fs::read_to_string(&staging_manifest_path) {
                     Ok(data) => match serde_json::from_str::<Manifest>(&data) {
