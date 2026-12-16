@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fsutil::same_path;
 use crate::names::TARGET;
 
 /// A release's manifest, as xtask writes it and CI signs it. A field added later takes
@@ -66,6 +70,22 @@ impl fmt::Display for ReleaseMismatch {
 impl std::error::Error for ReleaseMismatch {}
 
 impl Manifest {
+    /// The manifest at `path`. `None` only when there is none: a file that cannot be read or
+    /// parsed is an error, and a passing antivirus must not read as a first install.
+    pub fn load(path: &Path) -> io::Result<Option<Self>> {
+        let data = match fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(serde_json::from_slice(&data)?))
+    }
+
+    /// Whether this release installs `path`; such a file is live, whatever calls it obsolete.
+    pub fn ships(&self, path: &str) -> bool {
+        self.files.keys().any(|listed| same_path(listed, path))
+    }
+
     /// The signature covers the manifest, not the release tag it came under: an older signed
     /// manifest put up under a newer tag would install the older build.
     pub fn verify_release(&self, release: &str) -> Result<(), ReleaseMismatch> {

@@ -11,6 +11,10 @@ pub const JOURNAL_FILE: &str = ".update-journal.json";
 /// The next journal while it is written, renamed over [`JOURNAL_FILE`] once whole.
 pub const JOURNAL_TMP: &str = ".update-journal.json.tmp";
 
+/// Prefix of the names a rollback moves held images to, at the top of the install folder; the
+/// app deletes them at boot.
+pub const ASIDE_PREFIX: &str = ".update-aside.";
+
 /// The manifest of the build in the install folder.
 pub const MANIFEST_FILE: &str = "manifest.json";
 
