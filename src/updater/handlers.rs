@@ -307,16 +307,13 @@ pub(crate) fn handle_updater_apply(msg: &crate::app_state::IpcMessage) {
     // that would emit anything is even spawned, and a click on Apply used to produce no visible
     // effect at all: no spinner, no error, the button still offering a restart that was never
     // going to happen.
-    let app_dir = match exe_dir() {
-        Some(d) => d,
-        None => {
-            crate::vprintln!("[UPDATER] Cannot resolve exe dir");
-            crate::app_state::emit_ipc_event_with_args(
-                "updater.error",
-                &["Could not locate the application directory"],
-            );
-            return;
-        }
+    let Some(app_dir) = exe_dir() else {
+        crate::vprintln!("[UPDATER] Cannot resolve exe dir");
+        crate::app_state::emit_ipc_event_with_args(
+            "updater.error",
+            &["Could not locate the application directory"],
+        );
+        return;
     };
 
     let updater_path = app_dir.join(UPDATER_EXE);

@@ -13,12 +13,11 @@ use super::types::{GhAsset, Manifest, UPDATER_STATE};
 use super::util::{MAX_MANIFEST_BYTES, exe_dir, fetch_capped};
 use crate::util::byte_cap::bump_capped;
 
-macro_rules! check_cancel {
-    ($cancel:expr) => {
-        if $cancel.is_cancelled() {
-            bail!("cancelled");
-        }
-    };
+fn check_cancel(cancel: &CancellationToken) -> anyhow::Result<()> {
+    if cancel.is_cancelled() {
+        bail!("cancelled");
+    }
+    Ok(())
 }
 
 /// Tries at promoting a finished download, a pause apart: on Windows a file of the fresh tree
@@ -111,10 +110,10 @@ async fn download_update_inner(
     version: &str,
     assets: &[GhAsset],
     cancel: &CancellationToken,
-) -> Result<Attempt, anyhow::Error> {
+) -> anyhow::Result<Attempt> {
     let app_dir = exe_dir().context("cannot resolve exe dir")?;
     let client = &*crate::state::CORE_CLIENT;
-    check_cancel!(cancel);
+    check_cancel(cancel)?;
 
     let (manifest_bytes, sig_bytes) = download_manifest_and_sig(client, assets).await?;
     let manifest = admit_manifest(&manifest_bytes, &sig_bytes, version)?;
@@ -140,7 +139,7 @@ async fn download_update_inner(
             mark
         );
     }
-    check_cancel!(cancel);
+    check_cancel(cancel)?;
 
     // A delta omits every file whose hash CI found unchanged between the two releases, a
     // claim about the releases and not about this disk. Verification below can therefore
@@ -186,7 +185,7 @@ async fn download_update_inner(
             cancel,
         )
         .await?;
-        check_cancel!(cancel);
+        check_cancel(cancel)?;
 
         crate::vprintln!("[UPDATER] Extracting...");
         {
@@ -202,7 +201,7 @@ async fn download_update_inner(
             .context("extract task panicked")??;
         }
         fs::remove_file(&archive_path).ok();
-        check_cancel!(cancel);
+        check_cancel(cancel)?;
 
         // Off the runtime, like `extract_archive` above: verifying a delta hashes every file
         // the archive did not ship, which is most of what CEF installs, and would stall every
@@ -323,7 +322,7 @@ async fn stream_to_file(
     dest: &Path,
     attempt: &Attempt,
     cancel: &CancellationToken,
-) -> Result<(), anyhow::Error> {
+) -> anyhow::Result<()> {
     let name = dest
         .file_name()
         .and_then(|n| n.to_str())
@@ -352,7 +351,7 @@ async fn stream_to_file(
             .await
             .map_err(|_| anyhow::anyhow!("the server stopped sending"))?;
         let Some(chunk) = next else { break };
-        check_cancel!(cancel);
+        check_cancel(cancel)?;
         let chunk = chunk.context("read archive chunk")?;
         total = bump_capped(total, chunk.len(), MAX_ARCHIVE_BYTES)?;
         pending.extend_from_slice(&chunk);

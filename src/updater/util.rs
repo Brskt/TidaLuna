@@ -118,7 +118,7 @@ fn header_u64(resp: &reqwest::Response, name: &str) -> Option<u64> {
 async fn fetch_gh_json<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     endpoint: &str,
-) -> Result<T, anyhow::Error> {
+) -> anyhow::Result<T> {
     use anyhow::Context;
 
     if let Some(left) = paused_now() {
@@ -164,9 +164,7 @@ async fn fetch_gh_json<T: serde::de::DeserializeOwned>(
 
 /// The repo's release list, newest first (one page; the fork's whole history
 /// fits well under the 100-item cap).
-pub(super) async fn fetch_gh_releases(
-    client: &reqwest::Client,
-) -> Result<Vec<GhRelease>, anyhow::Error> {
+pub(super) async fn fetch_gh_releases(client: &reqwest::Client) -> anyhow::Result<Vec<GhRelease>> {
     fetch_gh_json(client, "releases?per_page=100").await
 }
 
@@ -277,7 +275,7 @@ pub(super) fn read_system_sandbox_protocol_from(path: &str) -> Option<u32> {
 pub(super) fn check_sandbox_protocol(
     manifest: &super::types::Manifest,
     system_protocol: Option<u32>,
-) -> Result<(), anyhow::Error> {
+) -> anyhow::Result<()> {
     let Some(system_protocol) = system_protocol else {
         return Ok(());
     };
@@ -302,7 +300,7 @@ pub(super) fn check_sandbox_protocol(
 #[cfg(target_os = "linux")]
 pub(super) fn enforce_sandbox_protocol_gate(
     manifest: &super::types::Manifest,
-) -> Result<(), anyhow::Error> {
+) -> anyhow::Result<()> {
     let system = read_system_sandbox_protocol();
     check_sandbox_protocol(manifest, system)
 }

@@ -181,8 +181,7 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
         .assets
         .iter()
         .find(|a| a.name == archive_name)
-        .map(|a| a.size)
-        .unwrap_or(0);
+        .map_or(0, |a| a.size);
 
     CheckOutcome::Available {
         info: UpdateInfo {
