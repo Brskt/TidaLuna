@@ -169,6 +169,9 @@ pub(super) fn take(data_dir: &Path, own: u32) -> Result<Taken, Unguarded> {
 pub(super) enum Cause {
     Failed(std::io::Error),
     Panicked,
+    /// Still running, but `accept` finds no descriptor or memory to take a connection with.
+    #[cfg(all(unix, any(target_os = "macos", test)))]
+    Starved(std::io::Error),
 }
 
 enum Standing {
@@ -225,6 +228,11 @@ impl Fate {
             ),
             Cause::Panicked => crate::verr!(
                 "[LOCK]   the {} reader panicked; what reaches it is lost",
+                self.socket
+            ),
+            #[cfg(all(unix, any(target_os = "macos", test)))]
+            Cause::Starved(e) => crate::verr!(
+                "[LOCK]   the {} reader cannot accept ({e}); what reaches it waits for resources",
                 self.socket
             ),
         }

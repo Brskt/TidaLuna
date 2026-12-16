@@ -310,6 +310,18 @@ enum Unserved {
     /// The name earlier builds lock on stays bound; they still exit on it.
     #[cfg(target_os = "linux")]
     Legacy(std::io::Error),
+    /// The guard stood down after a link was read from the launch events, and the running
+    /// instance did not confirm taking it. Holds why the hand-over did not land.
+    #[cfg(all(unix, any(target_os = "macos", test)))]
+    LateLink(&'static str),
+    /// No launch event arrived in the wait, and this launch went on: a link clicked for it may
+    /// be lost.
+    #[cfg(all(unix, any(target_os = "macos", test)))]
+    NoLaunchEvent,
+    /// A lower bound on the links the launch events carried that this launch could not take: the
+    /// pump reads only what is queued, and the events of one `open` do not all arrive together.
+    #[cfg(all(unix, any(target_os = "macos", test)))]
+    LinksUnread(usize),
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -457,6 +469,18 @@ impl AppLock {
                 #[cfg(target_os = "linux")]
                 Unserved::Legacy(e) => crate::verr!(
                     "[LOCK]   no legacy listener ({e}); earlier builds cannot reach this instance"
+                ),
+                #[cfg(all(unix, any(target_os = "macos", test)))]
+                Unserved::LateLink(why) => crate::verr!(
+                    "[LOCK]   a launch link was read and the running instance did not confirm taking it ({why})"
+                ),
+                #[cfg(all(unix, any(target_os = "macos", test)))]
+                Unserved::NoLaunchEvent => crate::verr!(
+                    "[LOCK]   no launch event arrived within the wait; a link clicked for this launch may be lost"
+                ),
+                #[cfg(all(unix, any(target_os = "macos", test)))]
+                Unserved::LinksUnread(count) => crate::verr!(
+                    "[LOCK]   at least {count} more launch link(s) could not be read; they may be lost"
                 ),
             }
         }
