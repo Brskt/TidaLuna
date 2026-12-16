@@ -7,7 +7,7 @@ mod salvage;
 mod storage;
 
 pub(crate) use dependencies::{
-    LunaMeta, check_dependencies_satisfied, find_dependants, find_enabled_dependants,
+    LunaMeta, Unmet, check_dependencies_satisfied, find_dependants, find_enabled_dependants,
     parse_luna_meta,
 };
 pub(crate) use salvage::{Discarded, Salvage, salvage_into};
@@ -422,6 +422,8 @@ pub(crate) enum UpdateOutcome {
     Gone,
     /// An enabled plugin whose new version needs plugins that are not enabled.
     MissingDependencies(Vec<String>),
+    /// The dependencies of the new version could not be read.
+    Unverified(String),
 }
 
 /// Swaps an installed plugin's manifest and code for a new version, keeping `enabled` and
@@ -462,8 +464,11 @@ pub(crate) fn update(
     if stored_manifest == manifest && stored_code == code {
         return Ok(UpdateOutcome::UpToDate);
     }
-    if enabled && let Err(missing) = check_dependencies_satisfied(conn, manifest) {
-        return Ok(UpdateOutcome::MissingDependencies(missing));
+    if enabled && let Err(unmet) = check_dependencies_satisfied(conn, manifest) {
+        return Ok(match unmet {
+            Unmet::Missing(missing) => UpdateOutcome::MissingDependencies(missing),
+            Unmet::Unreadable(why) => UpdateOutcome::Unverified(why),
+        });
     }
     let tx = conn.transaction()?;
     tx.execute(

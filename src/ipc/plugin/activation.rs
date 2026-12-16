@@ -1,6 +1,7 @@
 use super::ipc_callback_err;
 use super::jsrt::{Entry, NotRun, PassGuard, answer_page_call, in_section};
 use crate::app_state::{IpcCallback, IpcMessage, Ticket, with_state};
+use crate::plugins::store::Unmet;
 
 /// Enable: deps -> DB enable -> transpile -> eval_js -> persist `ever_dispatched`.
 /// Not one transaction (DB write + renderer eval can't be); a crash mid-sequence
@@ -55,7 +56,7 @@ fn enable_admitted(admission: &super::admission::Admission, url: &str) -> Result
     // 1. Check name + deps, set enabled=1, get code (all DB ops)
     let (plugin_name, code) = {
         let url = url.to_string();
-        db.call_plugins(move |pc| {
+        db.call_plugins(move |pc| -> Result<_, String> {
             // The stored name, the one the startup pass loads the plugin under.
             let crate::plugins::store::StoredPlugin {
                 name,
@@ -68,14 +69,14 @@ fn enable_admitted(admission: &super::admission::Admission, url: &str) -> Result
             let name = crate::plugins::name::PluginName::parse(&name)
                 .map_err(|refused| format!("Cannot enable: {refused}"))?;
 
-            // Check dependencies are satisfied
-            if let Err(missing) = crate::plugins::store::check_dependencies_satisfied(pc, &manifest)
-            {
-                return Err(format!(
-                    "Cannot enable: deps not satisfied: {}",
-                    missing.join(", ")
-                ));
-            }
+            crate::plugins::store::check_dependencies_satisfied(pc, &manifest).map_err(
+                |unmet| match unmet {
+                    Unmet::Missing(missing) => {
+                        format!("Cannot enable: deps not satisfied: {}", missing.join(", "))
+                    }
+                    Unmet::Unreadable(why) => format!("Cannot enable: {why}"),
+                },
+            )?;
 
             // DB: set enabled=1
             crate::plugins::store::enable(pc, &url).map_err(|e| format!("DB error: {e}"))?;

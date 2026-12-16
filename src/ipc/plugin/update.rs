@@ -314,7 +314,7 @@ async fn pull(url: &str, lane: DbLane) -> Pulled {
         Ok(UpdateOutcome::MissingDependencies(missing)) => Pulled::Blocked {
             reason: format!("The new version needs: {}", missing.join(", ")),
         },
-        Err(why) => unavailable(why),
+        Ok(UpdateOutcome::Unverified(why)) | Err(why) => unavailable(why),
     }
 }
 

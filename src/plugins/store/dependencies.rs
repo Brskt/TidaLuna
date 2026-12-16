@@ -90,21 +90,21 @@ fn find_dependants_inner(
     Ok(dependants)
 }
 
+/// Why a plugin's dependencies do not let it run.
+pub(crate) enum Unmet {
+    /// The dependencies that are not installed or not enabled.
+    Missing(Vec<String>),
+    /// The manifest or the store could not be read, which says nothing about the dependencies.
+    Unreadable(String),
+}
+
 /// Check that all dependencies of a plugin are installed AND enabled.
-/// - `Ok(())`: all deps satisfied (or no deps)
-/// - `Err(names)`: missing/disabled dep names, or error message if manifest is invalid
-pub(crate) fn check_dependencies_satisfied(
-    conn: &mut Connection,
-    manifest: &str,
-) -> Result<(), Vec<String>> {
+pub(crate) fn check_dependencies_satisfied(conn: &Connection, manifest: &str) -> Result<(), Unmet> {
     let meta = match parse_luna_meta(manifest) {
         Ok(None) => return Ok(()),
         Ok(Some(m)) => m,
-        Err(msg) => return Err(vec![msg]),
+        Err(msg) => return Err(Unmet::Unreadable(msg)),
     };
-    if meta.dependencies.is_empty() {
-        return Ok(());
-    }
 
     let mut missing = Vec::new();
     for dep in &meta.dependencies {
@@ -114,7 +114,7 @@ pub(crate) fn check_dependencies_satisfied(
                 params![dep.name],
                 |row| row.get::<_, i32>(0),
             )
-            .unwrap_or(0)
+            .map_err(|e| Unmet::Unreadable(format!("DB error: {e}")))?
             > 0;
         if !satisfied {
             missing.push(dep.name.clone());
@@ -123,6 +123,6 @@ pub(crate) fn check_dependencies_satisfied(
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(missing)
+        Err(Unmet::Missing(missing))
     }
 }
