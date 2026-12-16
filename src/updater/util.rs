@@ -17,6 +17,33 @@ pub(super) fn update_get(client: &reqwest::Client, url: &str) -> reqwest::Reques
     client.get(url).timeout(UPDATE_REQUEST_TIMEOUT)
 }
 
+/// Cap on the manifest and its detached signature: small first-party files, refused past this
+/// before anything checks them.
+pub(super) const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// `url`'s whole body, refused past `max` bytes and on any status but success. A release asset
+/// removed since the check answers 404: that status is the error, not a parse failure.
+pub(super) async fn fetch_capped(
+    client: &reqwest::Client,
+    url: &str,
+    max: usize,
+    what: &str,
+) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context;
+
+    let resp = update_get(client, url)
+        .send()
+        .await
+        .with_context(|| format!("download {what}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("{what} download returned {}", resp.status());
+    }
+    // Formatted, not wrapped: its cap would print twice in a full chain.
+    crate::state::read_capped(resp, max)
+        .await
+        .map_err(|e| anyhow::anyhow!("{what}: {e}"))
+}
+
 /// The shortest pause after a refusal without `retry-after`. GitHub asks for a minute when it
 /// names no wait.
 const PAUSE_FLOOR: Duration = Duration::from_secs(60);

@@ -46,7 +46,39 @@ impl fmt::Display for TargetMismatch {
 
 impl std::error::Error for TargetMismatch {}
 
+/// A signed manifest that names another version than the release it was fetched for.
+#[derive(Debug)]
+pub struct ReleaseMismatch {
+    pub signed: String,
+    pub release: String,
+}
+
+impl fmt::Display for ReleaseMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the manifest names v{}, the release is v{}",
+            self.signed, self.release
+        )
+    }
+}
+
+impl std::error::Error for ReleaseMismatch {}
+
 impl Manifest {
+    /// The signature covers the manifest, not the release tag it came under: an older signed
+    /// manifest put up under a newer tag would install the older build.
+    pub fn verify_release(&self, release: &str) -> Result<(), ReleaseMismatch> {
+        if self.version == release {
+            Ok(())
+        } else {
+            Err(ReleaseMismatch {
+                signed: self.version.clone(),
+                release: release.to_owned(),
+            })
+        }
+    }
+
     pub fn verify_target(&self) -> Result<(), TargetMismatch> {
         if self.target == TARGET {
             Ok(())

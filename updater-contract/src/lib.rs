@@ -12,4 +12,4 @@ pub use key::{SignatureError, UPDATE_PUBLIC_KEY, verify_manifest, verify_manifes
 pub use names::{
     JOURNAL_FILE, JOURNAL_TMP, MANIFEST_FILE, STAGING_DIR, TARGET, manifest_asset_name,
 };
-pub use wire::{FileEntry, Manifest, TargetMismatch};
+pub use wire::{FileEntry, Manifest, ReleaseMismatch, TargetMismatch};

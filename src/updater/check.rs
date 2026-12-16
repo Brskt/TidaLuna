@@ -9,7 +9,10 @@ use super::staging::retire_staging;
 use super::types::{
     Announcement, CheckOutcome, CheckSettlement, StagedVerdict, UPDATER_STATE, UpdateInfo,
 };
-use super::util::{Paused, detect_staged_update, dev_order_key, fetch_gh_releases, is_newer};
+use super::util::{
+    MAX_MANIFEST_BYTES, Paused, detect_staged_update, dev_order_key, fetch_capped,
+    fetch_gh_releases, is_newer,
+};
 
 /// At most one unasked check runs at a time, the launch's or TIDAL's hourly one. The hourly one
 /// arrives on a channel open to every trusted frame; unguarded, a plugin could loop it into
@@ -88,29 +91,23 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
         };
     };
 
-    let manifest_resp = match super::util::update_get(client, &manifest_asset.browser_download_url)
-        .send()
-        .await
+    let manifest_body = match fetch_capped(
+        client,
+        &manifest_asset.browser_download_url,
+        MAX_MANIFEST_BYTES,
+        "manifest",
+    )
+    .await
     {
-        Ok(r) => r,
+        Ok(body) => body,
         Err(e) => {
-            crate::vprintln!("[UPDATER] Failed to download manifest: {e}");
+            crate::vprintln!("[UPDATER] Failed to download manifest: {e:#}");
             return CheckOutcome::Failed {
                 reason: "Could not download the update manifest".to_string(),
             };
         }
     };
-
-    let manifest_body = match manifest_resp.text().await {
-        Ok(t) => t,
-        Err(e) => {
-            crate::vprintln!("[UPDATER] Failed to read manifest body: {e}");
-            return CheckOutcome::Failed {
-                reason: "Could not read the update manifest".to_string(),
-            };
-        }
-    };
-    let manifest: super::types::Manifest = match serde_json::from_str(&manifest_body) {
+    let manifest: super::types::Manifest = match serde_json::from_slice(&manifest_body) {
         Ok(m) => m,
         Err(e) => {
             crate::vprintln!("[UPDATER] Failed to parse manifest: {e}");
@@ -125,6 +122,14 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
         crate::vprintln!("[UPDATER] {e}");
         return CheckOutcome::Failed {
             reason: "The update manifest is not for this platform".to_string(),
+        };
+    }
+    // The download refuses a release whose manifest names another version; offering it would
+    // send the user into a download that always fails.
+    if let Err(e) = manifest.verify_release(remote_version) {
+        crate::vprintln!("[UPDATER] v{remote_version} not offered: {e}");
+        return CheckOutcome::Withheld {
+            reason: format!("v{remote_version} cannot be installed: {e}"),
         };
     }
 

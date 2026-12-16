@@ -3,13 +3,12 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
-use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use updater_contract::{manifest_asset_name, sha256_file};
 
 use super::staging::{Attempt, Promotion};
 use super::types::{GhAsset, Manifest, UPDATER_STATE};
-use super::util::{exe_dir, update_get};
+use super::util::{MAX_MANIFEST_BYTES, exe_dir, fetch_capped};
 use crate::util::byte_cap::bump_capped;
 // Extraction is zip on Windows and tar.gz on Linux; anywhere else bails before
 // it needs to vet an entry's path.
@@ -100,6 +99,16 @@ pub(super) async fn download_update(
     }
 }
 
+/// The manifest of the release offered as `version`, admitted only once its signature checks out,
+/// it names that very version, and it was built for this platform. Nothing reads its fields before.
+fn admit_manifest(bytes: &[u8], sig: &[u8], version: &str) -> anyhow::Result<Manifest> {
+    super::verify::verify_manifest_signature(bytes, sig).context("manifest signature invalid")?;
+    let manifest: Manifest = serde_json::from_slice(bytes).context("invalid manifest JSON")?;
+    manifest.verify_release(version)?;
+    manifest.verify_target()?;
+    Ok(manifest)
+}
+
 async fn download_update_inner(
     version: &str,
     assets: &[GhAsset],
@@ -109,11 +118,8 @@ async fn download_update_inner(
     let client = &*crate::state::CORE_CLIENT;
     check_cancel!(cancel);
 
-    let (manifest_bytes, sig_bytes, manifest): (Bytes, Bytes, Manifest) =
-        download_manifest_and_sig(client, assets).await?;
-    super::verify::verify_manifest_signature(&manifest_bytes, &sig_bytes)
-        .context("manifest signature invalid")?;
-    manifest.verify_target()?;
+    let (manifest_bytes, sig_bytes) = download_manifest_and_sig(client, assets).await?;
+    let manifest = admit_manifest(&manifest_bytes, &sig_bytes, version)?;
     #[cfg(target_os = "linux")]
     super::util::enforce_sandbox_protocol_gate(&manifest)?;
 
@@ -244,44 +250,11 @@ async fn download_update_inner(
     Ok(attempt)
 }
 
-/// Cap on the metadata downloads (manifest JSON + detached signature). Small
-/// first-party files; the bound stops an oversized body from being buffered in
-/// the live app process before the signature can be verified.
-const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Fetch `url` into memory, failing if the body exceeds `max` bytes. The cap is
-/// the only pre-verification defense, since the signature can only be checked
-/// once the bytes are received.
-async fn fetch_capped(
-    client: &reqwest::Client,
-    url: &str,
-    max: u64,
-    what: &str,
-) -> Result<Bytes, anyhow::Error> {
-    let resp = update_get(client, url)
-        .send()
-        .await
-        .with_context(|| format!("download {what}"))?;
-    // An asset removed since the check answers 404. Report that status to the user instead of
-    // parsing the body as a manifest.
-    if !resp.status().is_success() {
-        bail!("{what} download returned {}", resp.status());
-    }
-    let mut buf = Vec::new();
-    let mut total = 0u64;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("read {what} bytes"))?;
-        total = bump_capped(total, chunk.len(), max)?;
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(buf))
-}
-
+/// The manifest and its detached signature, as fetched: parsed only once the signature checks out.
 async fn download_manifest_and_sig(
     client: &reqwest::Client,
     assets: &[GhAsset],
-) -> Result<(Bytes, Bytes, Manifest), anyhow::Error> {
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let manifest_name = manifest_asset_name();
     let sig_name = format!("{manifest_name}.sig");
 
@@ -295,7 +268,7 @@ async fn download_manifest_and_sig(
         .with_context(|| format!("release missing {sig_name}"))?;
 
     crate::vprintln!("[UPDATER] Downloading manifest + signature...");
-    let (manifest_bytes, sig_bytes) = tokio::try_join!(
+    tokio::try_join!(
         fetch_capped(
             client,
             &manifest_asset.browser_download_url,
@@ -308,12 +281,7 @@ async fn download_manifest_and_sig(
             MAX_MANIFEST_BYTES,
             "signature",
         ),
-    )?;
-
-    let manifest: Manifest =
-        serde_json::from_slice(&manifest_bytes).context("invalid manifest JSON")?;
-
-    Ok((manifest_bytes, sig_bytes, manifest))
+    )
 }
 
 /// Hard ceiling on the archive download. Far above any real release; bounds disk

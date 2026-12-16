@@ -652,6 +652,10 @@ jobs:
 
             if [ -f "$dir/manifest.json" ]; then
               cp "$dir/manifest.json" "release-assets/manifest-${target}.json"
+              # The updater refuses a manifest that names another version than its release:
+              # fail here rather than on every client.
+              jq -e --arg v "$VERSION" '.version == $v' "release-assets/manifest-${target}.json" > /dev/null \
+                || { echo "manifest-${target}.json does not name $VERSION"; exit 1; }
             fi
 
             # Consecutive delta: diff this build against the previous release's
