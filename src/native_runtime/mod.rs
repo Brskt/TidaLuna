@@ -15,6 +15,7 @@ mod ending;
 mod host;
 mod hosts;
 mod live;
+mod local_socket;
 mod net_fetch;
 mod pulse;
 pub(crate) mod trust;

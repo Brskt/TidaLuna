@@ -157,22 +157,23 @@ async fn a_line_past_the_bound_fails_only_what_it_was_for() {
     assert_eq!(refused["ok"], false);
 }
 
-// The app acts with the rights of the user. A plugin that was not granted the network would reach
-// any server by asking.
+// The app acts with the rights of the user. A plugin that was not granted the network, and that its
+// barrier keeps from it, would reach any server by asking.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_without_the_network_is_served_none_of_it() {
     // Takes connections and answers none of them: a fetch that is served stays.
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.local_addr().unwrap());
     for (reach, served) in [(Reach::Nothing, false), (Reach::Network, true)] {
-        let (host, _lines) = Host::recording(owner("Asks"), reach);
+        let (host, mut lines) = Host::recording(owner("Asks"), reach);
         let (tx, read) = oneshot::channel();
         host.live()
             .insert_pending("1".to_string(), Waiting { tx })
             .unwrap();
         let asks = format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
             json!({ "type": "net.fetch", "reqId": 1, "url": url }),
+            json!({ "type": "socket.open", "stream": 1, "path": "nowhere" }),
             json!({ "id": "1" }),
         );
         let (mut stdout, app) = tokio::io::duplex(asks.len());
@@ -181,6 +182,9 @@ async fn a_process_without_the_network_is_served_none_of_it() {
         let _ = read.await.expect("the lines are read");
 
         assert_eq!(host.live().has_fetches(), served, "{reach:?}");
+        // A connection is either still open or was answered.
+        let talks = host.live().has_sockets() || lines.try_recv().is_ok();
+        assert_eq!(talks, served, "{reach:?}");
     }
 }
 

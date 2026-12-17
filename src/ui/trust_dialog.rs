@@ -60,7 +60,7 @@ fn row_text(row: &str) -> (&str, &'static str) {
     match row {
         "net" => (
             "Network Access",
-            "Open connections and make requests to any server (TCP, HTTP, TLS, DNS).",
+            "Connect to any server, and to other programs on this computer.",
         ),
         "fs" => (
             "Filesystem",

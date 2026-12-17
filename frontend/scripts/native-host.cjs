@@ -426,6 +426,84 @@ function checkedSocketArgs(args, at) {
     return out;
 }
 
+// The OS keeps every pipe and socket file from this process. A connection to one is asked of Rust;
+// nothing below is a guard.
+var localSockets = new Map();
+var nextLocalSocket = 1;
+var LOCAL_CHUNK = 65536;
+var _ReadablePrototypePush = _uncurryThis(require("stream").Readable.prototype.push);
+
+// The plugin already holds `socket`, the one Bun built. Only what reaches the engine is replaced.
+// Each read and each write waits for Rust, which is what slows a fast side down.
+function connectThroughRust(socket, path, onConnect) {
+    var id = nextLocalSocket++;
+    var state = "opening";
+    var afterWrite = null;
+    function ask(type, fields) {
+        hostStdout.write(ipcLine({ type: "socket." + type, stream: id, ...fields }));
+    }
+    function own(name, descriptor) {
+        descriptor.configurable = true;
+        _ObjectDefineProperty(socket, name, descriptor);
+    }
+    function close() {
+        state = "closed";
+        if (localSockets.delete(id)) ask("close");
+    }
+    own("readyState", { get: function() { return state; } });
+    own("connecting", { get: function() { return state === "opening"; } });
+    own("_read", { value: function() { ask("read"); } });
+    own("_writev", { value: undefined });
+    own("_write", { value: function(chunk, encoding, done) {
+        var bytes = _Buffer.isBuffer(chunk) ? chunk : _Buffer.from(chunk, encoding);
+        var sent = 0;
+        (function next(error) {
+            if (error || sent >= bytes.length) { afterWrite = null; done(error); return; }
+            afterWrite = next;
+            ask("write", { data: bytes.toString("base64", sent, sent + LOCAL_CHUNK) });
+            sent += LOCAL_CHUNK;
+        })();
+    } });
+    // A pipe has no half-close: ending one side ends both.
+    own("_final", { value: function(done) {
+        close();
+        _ReadablePrototypePush(socket, null);
+        done();
+    } });
+    // The engine's handle is what emits `close`, and this socket has none.
+    own("_destroy", { value: function(error, done) {
+        close();
+        done(error);
+        mockedProcessBase.nextTick(function() { socket.emit("close", !!error); });
+    } });
+    localSockets.set(id, function(type, data) {
+        if (type === "socket.opened") {
+            state = "open";
+            socket.emit("connect");
+            socket.emit("ready");
+            // The end of a connection nobody reads yet has to show, as it does with the engine.
+            if (!socket.isPaused()) socket.read(0);
+        } else if (type === "socket.data") {
+            _ReadablePrototypePush(socket, _Buffer.from(data, "base64"));
+        } else if (type === "socket.wrote") {
+            if (afterWrite) afterWrite();
+        } else {
+            localSockets.delete(id);
+            var failed = state === "opening" ? "connect" : afterWrite ? "write" : null;
+            if (!failed) { _ReadablePrototypePush(socket, null); return; }
+            var code = failed === "connect" ? data : "EPIPE";
+            var error = new Error(failed + " " + code + " " + path);
+            error.code = code;
+            error.syscall = failed;
+            error.address = path;
+            socket.destroy(error);
+        }
+    });
+    if (onConnect) socket.once("connect", onConnect);
+    ask("open", { path: path });
+    return socket;
+}
+
 // On the real modules, not on a facade. http looks `net.createConnection` up on the exports at
 // each request, and passes the plugin's options through.
 ;(function guardSocketOptions() {
@@ -455,8 +533,18 @@ function checkedSocketArgs(args, at) {
         replace(Real.prototype, "constructor", guarded);
         return guarded;
     }
+    var connect = net.Socket.prototype.connect;
+    var TLSSocket = tls.TLSSocket;
     // Every way to connect ends here: `net.connect`, http and https included.
-    replace(net.Socket.prototype, "connect", guardCall(net.Socket.prototype.connect));
+    replace(net.Socket.prototype, "connect", function() {
+        var args = checkedSocketArgs(arguments, 0);
+        var tuple = _ArrayIsArray(args[0]) ? args[0] : _netNormalizeArgs(args);
+        var path = tuple[0].path;
+        // TLS would send its handshake around the replaced `_write`.
+        if (path && typeof path === "string" && !(this instanceof TLSSocket))
+            return connectThroughRust(this, path, tuple[1]);
+        return _ReflectApply(connect, this, args);
+    });
     net.Socket = net.Stream = guardClass(net.Socket, 0);
     // The engine builds the socket, adopting the descriptor, before it calls the guarded connect.
     net.connect = net.createConnection = guardCall(net.createConnection);
@@ -2241,6 +2329,11 @@ rl.on("line", async (line) => {
     var id = cmd.id;
     var type = cmd.type;
     if (type === "net.fetch.result") { handleFetchResult(cmd); return; }
+    if (cmd.stream) {
+        var answered = localSockets.get(cmd.stream);
+        if (answered) answered(type, cmd.data);
+        return;
+    }
     if (!id) return;
 
     try {

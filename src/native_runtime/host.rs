@@ -15,6 +15,7 @@ use super::barrier::Reach;
 use super::ending::{Gone, Retired};
 use super::find_binary;
 use super::live::{Fate, Live, Rx, Waiting};
+use super::local_socket;
 use super::net_fetch::{self, Clients, RedirectMode};
 use super::pulse::{Beat, Limits, Owed, Pulse};
 use crate::plugins::name::PluginName;
@@ -49,7 +50,7 @@ pub(crate) struct Host {
     owner: PluginName,
     reach: Reach,
     live: Mutex<Live>,
-    /// Cancelled when the process ends, with its fetches.
+    /// Cancelled when the process ends, with its fetches and any write a server has not taken.
     ended: CancellationToken,
     stdin_tx: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
@@ -472,7 +473,9 @@ async fn read_replies<R: AsyncBufRead + Unpin>(stdout: R, host: Arc<Host>, max: 
         let kind = parsed.get("type").and_then(|t| t.as_str());
         // The app serves these with the rights of the user. A plugin can write such a line itself,
         // past the trust gate of the host script.
-        if host.reach() != Reach::Network && kind.is_some_and(|kind| kind.starts_with("net.")) {
+        if host.reach() != Reach::Network
+            && kind.is_some_and(|kind| kind.starts_with("net.") || kind.starts_with("socket."))
+        {
             crate::vprintln!(
                 "[NATIVE] The Bun process of '{}' asked the app for the network it was not granted",
                 host.owner().as_str()
@@ -490,6 +493,10 @@ async fn read_replies<R: AsyncBufRead + Unpin>(stdout: R, host: Arc<Host>, max: 
             // The child aborted (AbortSignal): cancel the in-flight fetch.
             Some("net.fetch.cancel") => {
                 net_fetch::cancel(&parsed, &host);
+                continue;
+            }
+            Some(kind) if kind.starts_with("socket.") => {
+                local_socket::handle(&parsed, &host);
                 continue;
             }
             _ => {}
