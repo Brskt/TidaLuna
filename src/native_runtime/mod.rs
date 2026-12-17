@@ -46,6 +46,16 @@ pub(crate) fn bundled_bun_version(_: &crate::updater::Recovered) -> Option<Strin
     (!v.is_empty()).then_some(v)
 }
 
+/// The native root with its links resolved, spelled as Bun does. Windows and macOS keep a confined
+/// process from resolving it; the host then compares with this one.
+pub(crate) fn resolved_root(root: &std::path::Path) -> PathBuf {
+    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.into());
+    match real.to_str().and_then(|real| real.strip_prefix(r"\\?\")) {
+        Some(plain) => plain.into(),
+        None => real,
+    }
+}
+
 /// Find a binary next to the executable, or fall back to bare name (resolved via PATH by OS).
 pub(crate) fn find_binary(exe_dir: &std::path::Path, name: &str) -> Option<PathBuf> {
     // bin/ subdirectory (new layout)

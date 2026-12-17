@@ -18,13 +18,20 @@
 // - Primordials frozen (prototypes + safe constructors)
 // - SAFE_MODULES exports frozen (prevents cross-plugin mutation)
 //
-// This is a JS-level guardrail, not an OS-level sandbox.
+// This is a JS-level guardrail. What the OS refuses the process is in
+// src/native_runtime/barrier.rs.
 // Function constructor remains available - constructed code lands in
 // the same hardened realm with no privileged access.
 
 const readline = require("readline");
 const { createHash } = require("crypto");
 const realFs = require("fs");
+// Bun's own `realpathSync` reads every folder from the root down, which a confined process may not;
+// `.native` asks for the one path. Taken once; a later write to it changes nothing here.
+const realpathNative = realFs.realpathSync.native;
+if (typeof realpathNative !== "function") throw new Error("host: no fs.realpathSync.native");
+// The OS keeps the path from this process, which says nothing about whether it exists.
+const isOutOfReach = (e) => e.code === "EPERM" || e.code === "EACCES";
 const pathMod = require("path");
 const { fileURLToPath } = require("url");
 
@@ -1790,7 +1797,7 @@ function lexicalFsPath(p) {
 
 function realpathOrAncestor(resolved) {
     try {
-        return realFs.realpathSync(resolved);
+        return realpathNative(resolved);
     } catch (_) {
         return resolveFromExistingAncestor(resolved);
     }
@@ -1817,13 +1824,14 @@ function resolveFromExistingAncestor(resolved) {
     var current = resolved;
     while (true) {
         var real;
-        // Only a realpathSync throw means "this ancestor does not exist yet". The join used
+        // Only a realpath throw means "this ancestor does not exist yet", or is out of this
+        // process's reach, where the OS refuses whatever the gate answers. The join used
         // to share this catch. Anything it threw promoted an existing ancestor to a
         // missing one, the walk ran on to the root, and the fallthrough handed the gate the
         // caller's raw lexical path with its symlinks unresolved, authorizing a write
         // outside the dataDir that isInDirs then read as contained.
         try {
-            real = realFs.realpathSync(current);
+            real = realpathNative(current);
         } catch (_) {
             _ArrayPrototypeUnshift(parts, pathMod.basename(current));
             var parent = pathMod.dirname(current);
@@ -1858,8 +1866,15 @@ function confinedDataDir(dataDir, nativeRoot) {
     if (typeof nativeRoot !== "string" || !nativeRoot) throw new Error("register: no native root");
     if (typeof dataDir !== "string" || !dataDir) throw new Error("register: no data dir");
     realFs.mkdirSync(dataDir, { recursive: true });
-    var canonicalDataDir = realFs.realpathSync(dataDir);
-    var canonicalRoot = realFs.realpathSync(nativeRoot);
+    var canonicalDataDir = realpathNative(dataDir);
+    var canonicalRoot = nativeRoot;
+    try {
+        canonicalRoot = realpathNative(nativeRoot);
+    } catch (e) {
+        // The barrier can keep the root from this process. Rust sends it resolved, and one that
+        // is not fails the comparison below.
+        if (!isOutOfReach(e)) throw e;
+    }
     if (canonicalDataDir === canonicalRoot
         || !_StringPrototypeStartsWith(canonicalDataDir, canonicalRoot + pathMod.sep)) {
         throw new Error("register: data dir is not strictly under the native root");
@@ -2134,11 +2149,16 @@ function probeDirsFor(runtimeDir) {
         if (!candidates[i] || typeof candidates[i] !== "string") continue;
         var lexical = pathMod.resolve(candidates[i]);
         var real;
-        try { real = realFs.realpathSync(lexical); } catch (_) { continue; }
+        try {
+            real = realpathNative(lexical);
+        } catch (e) {
+            if (!isOutOfReach(e)) continue;
+            real = lexical;
+        }
         // Both names for the one directory. existsSync compares the socket's lexical
         // path, and a caller may hand us either the realpath or a path with a symlinked
-        // prefix (macOS TMPDIR under /var, its realpath under /private/var). Only dirs
-        // that resolve are added: this is the same disclosed dir by two spellings.
+        // prefix (macOS TMPDIR under /var, its realpath under /private/var). A dir that is
+        // not there is left out: this is the same disclosed dir by two spellings.
         add(real);
         add(lexical);
     }
@@ -2218,7 +2238,7 @@ function makeSandboxedFs(dataDirs, grants, ipcDirs) {
             // connecting; whoever does not cannot use the answer.
             return isInDirs(lexical, ipcDirs) && isSocket(real);
         },
-        realpathSync: gatedRealpath(realFs.realpathSync),
+        realpathSync: gatedRealpath(realpathNative),
         mkdirSync: function(p, o) { return realFs.mkdirSync(checkMkdir(p), o); },
         unlinkSync: function(p) { return realFs.unlinkSync(checkDelete(p)); },
         rmSync: function(p, o) { return realFs.rmSync(checkDelete(p), o); },
@@ -2237,8 +2257,7 @@ function makeSandboxedFs(dataDirs, grants, ipcDirs) {
 
     // Callers feature-detect .native before using it (typescript, resolve); a facade
     // without one fails their check and takes a path they only meant as a fallback.
-    ownProp(facade.realpathSync, "native",
-        gatedRealpath(realFs.realpathSync.native || realFs.realpathSync));
+    ownProp(facade.realpathSync, "native", gatedRealpath(realpathNative));
 
     _ObjectDefineProperty(facade, 'promises', {
         get: function() { return makeSandboxedFsPromises(dataDirs, grants, ipcDirs); },

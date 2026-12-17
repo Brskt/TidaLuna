@@ -45,23 +45,73 @@ fn recorder() -> (OnGone, mpsc::UnboundedReceiver<Gone>) {
     )
 }
 
-fn spawn(script: &'static str, name: &str, limits: Limits, on_gone: OnGone) -> Arc<Host> {
+/// A plugin's folder.
+struct Folder(PathBuf);
+
+fn spawn(script: &'static str, name: &str, limits: Limits, on_gone: OnGone) -> (Arc<Host>, Folder) {
+    let root = crate::state::test_root::root().data.join("native");
+    let data = Folder(root.join(name));
+    let host = spawn_in((Reach::Network, &data.0), script, name, limits, on_gone);
+    (host, data)
+}
+
+fn spawn_in(
+    reach: (Reach, &Path),
+    script: &'static str,
+    name: &str,
+    limits: Limits,
+    on_gone: OnGone,
+) -> Arc<Host> {
     Host::spawn_with(
         &tokio::runtime::Handle::current(),
         &bun(),
         script,
         owner(name),
-        Reach::Network,
+        reach,
         limits,
         on_gone,
     )
     .expect("bun spawns")
 }
 
+async fn reply(host: &Host, cmd: serde_json::Value) -> serde_json::Value {
+    let rx = host.send(cmd).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("the host answers")
+        .expect("a reply")
+        .expect("no error")
+}
+
+/// What `exports.ask(arg)` of a plugin's `code` answers, through the host script the app ships.
+async fn plugin_answers(
+    name: &str,
+    code: &str,
+    trust: serde_json::Value,
+    arg: serde_json::Value,
+) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let root = super::super::resolved_root(dir.path());
+    let data = Folder(dir.path().join(name));
+    let reach = Reach::for_network(trust["net"] == true);
+    let (on_gone, _gone) = recorder();
+    let script = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/frontend/scripts/native-host.cjs"
+    ));
+    let host = spawn_in((reach, &data.0), script, name, Limits::DEFAULT, on_gone);
+
+    let register = json!({ "type": "register", "name": "m", "code": code, "trust": trust,
+                           "dataDir": data.0, "nativeRoot": root });
+    reply(&host, register).await;
+    let ask = json!({ "type": "call", "name": "m", "fn": "ask", "args": [arg] });
+    reply(&host, ask).await["result"].take()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_sent_after_the_process_ended_is_refused_at_once() {
     let (on_gone, _gone) = recorder();
-    let host = spawn(DIES_ON_FIRST_LINE, "Dies", Limits::DEFAULT, on_gone);
+    let (host, _data) = spawn(DIES_ON_FIRST_LINE, "Dies", Limits::DEFAULT, on_gone);
 
     let rx = host.send(json!({ "type": "scan", "code": "" })).unwrap();
     let got = tokio::time::timeout(Duration::from_secs(5), rx)
@@ -84,7 +134,7 @@ async fn a_frozen_host_is_killed_and_its_waiters_fail() {
         silent_for: ms(300),
         beat: Duration::from_secs(1),
     };
-    let host = spawn(FREEZES_ON_CALL, "Frozen", limits, on_gone);
+    let (host, _data) = spawn(FREEZES_ON_CALL, "Frozen", limits, on_gone);
 
     let rx = host.send(call()).unwrap();
     let got = tokio::time::timeout(Duration::from_secs(5), rx)
@@ -98,6 +148,76 @@ async fn a_frozen_host_is_killed_and_its_waiters_fail() {
         host.kill.lock().unwrap().is_none(),
         "the frozen process was not told to die"
     );
+}
+
+/// Sends back what it gets, until the other side leaves.
+async fn echo(mut client: impl AsyncRead + tokio::io::AsyncWrite + Unpin) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0; 4096];
+    while let Ok(n @ 1..) = client.read(&mut buf).await {
+        client.write_all(&buf[..n]).await.unwrap();
+    }
+}
+
+/// Connects to a server that is not there, then to one that is. `seen` has the events in order.
+const TALKS_TO_A_SERVER: &str = r#"const net = require("net");
+exports.ask = async ([absent, present]) => {
+    const seen = [];
+    const run = (path, use) => new Promise((done) => {
+        const socket = net.createConnection(path);
+        for (const event of ["connect", "error", "end", "close"])
+            socket.on(event, (e) => { seen.push(e?.code ?? event); if (event === "close") done(); });
+        use(socket);
+    });
+    await run(absent, () => {});
+    const sent = Buffer.alloc(300000).map((_, i) => i % 251), got = [];
+    await run(present, (socket) => {
+        socket.on("data", (data) => {
+            got.push(data);
+            if (Buffer.concat(got).length === sent.length) socket.end();
+        });
+        socket.write(sent);
+    });
+    return { seen, whole: Buffer.concat(got).equals(sent) };
+};"#;
+
+// The plugin only sees a socket. One that says it is connected before the server answered ends a
+// client library that stops listening for errors then, and the process with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confined_plugin_talks_to_a_local_server() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let (absent, present, server) = {
+        let (absent, present) = (dir.path().join("absent"), dir.path().join("present"));
+        let listener = tokio::net::UnixListener::bind(&present).unwrap();
+        let server = tokio::spawn(async move { echo(listener.accept().await.unwrap().0).await });
+        (absent, present, server)
+    };
+    #[cfg(windows)]
+    let (absent, present, server) = {
+        let unique = dir.path().file_name().unwrap().to_str().unwrap();
+        let at = |name: &str| format!(r"\\?\pipe\tidalunar-test-{unique}-{name}");
+        let pipe = tokio::net::windows::named_pipe::ServerOptions::new()
+            .create(at("present"))
+            .unwrap();
+        let server = tokio::spawn(async move {
+            pipe.connect().await.unwrap();
+            echo(pipe).await;
+        });
+        (at("absent"), at("present"), server)
+    };
+
+    let trust = json!({ "net": true });
+    let arg = json!([absent, present]);
+    let got = plugin_answers("Talks", TALKS_TO_A_SERVER, trust, arg).await;
+    assert_eq!(
+        got,
+        json!({ "seen": ["ENOENT", "close", "connect", "end", "close"], "whole": true })
+    );
+
+    // The plugin ended the connection: the server has to see it go.
+    let gone = tokio::time::timeout(Duration::from_secs(10), server).await;
+    gone.expect("the connection ends").unwrap();
 }
 
 // The end of the output and the pulse can both see one death: the registry must hear it once.

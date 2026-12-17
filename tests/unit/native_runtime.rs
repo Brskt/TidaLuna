@@ -10,11 +10,17 @@ use std::process::Command;
 
 /// Resolves Bun through `find_binary` against `dist/`, the same lookup and the same
 /// layout the app uses at runtime, so the probe runs the shipped interpreter when one
-/// is built. Falls back to the name alone - production refuses that on purpose, but a
+/// is built. Falls back to the one on `PATH` - production refuses that on purpose, but a
 /// checkout with no `dist/` still has to be able to run its own tests.
 pub(super) fn bun_path(root: &Path) -> PathBuf {
     let name = if cfg!(windows) { "bun.exe" } else { "bun" };
-    super::find_binary(&root.join("dist"), name).unwrap_or_else(|| PathBuf::from(name))
+    super::find_binary(&root.join("dist"), name)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join(name))
+                .find(|path| path.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// Drives one harness over one host and returns its verdict plus everything it printed. The

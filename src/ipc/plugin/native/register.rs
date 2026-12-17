@@ -2,10 +2,11 @@ use crate::app_state::{IpcCallback, IpcMessage};
 use crate::ipc::plugin::source::MAX_CODE_BYTES;
 use crate::ipc::plugin::trust_prompt::recordable;
 use crate::ipc::plugin::{ipc_callback_err, ipc_callback_ok};
-use crate::native_runtime::Host;
+use crate::native_runtime::{Host, resolved_root};
 use crate::plugins::name::PluginName;
 use crate::state::NATIVE_HOSTS;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -34,6 +35,7 @@ fn admits_code(len: usize) -> bool {
 fn ensure_native_runtime(
     reservation: &PendingRegistration,
     grants: &TrustGrants,
+    data_dir: &Path,
 ) -> Result<Arc<Host>, String> {
     let front = crate::frontend::load::get().ok_or_else(|| {
         "Failed to start native runtime: the front files were not loaded".to_string()
@@ -48,6 +50,7 @@ fn ensure_native_runtime(
                 &front.native_host,
                 owner.clone(),
                 reach,
+                data_dir,
                 Arc::new(move |why| super::gone::host_gone(gone_owner.clone(), why)),
             )?;
             crate::vprintln!(
@@ -211,8 +214,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
 
     // One plain folder under the native root, or two for `@scope/name`: the type admits no name
     // that is the root itself or leaves it.
-    let data_dir_path = declared_name.data_dir_under(&native_data_dirs());
-    let data_dir = data_dir_path.to_string_lossy().to_string();
+    let data_dir = declared_name.data_dir_under(&native_data_dirs());
 
     // Everything above is in-memory and stays here. The two reads leave: this handler is entered
     // on the CEF UI thread, where each actor round trip froze the window. They travel as one trip
@@ -222,7 +224,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         // Off the UI thread (judging it stats every ancestor). A data dir inside the app's own
         // files would hand a plugin write access to them.
         let inside = {
-            let dir = data_dir_path.clone();
+            let dir = data_dir.clone();
             tokio::task::spawn_blocking(move || {
                 crate::platform::install_guard::get().is_some_and(|g| g.covers(&dir))
             })
@@ -239,7 +241,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
             Err(StateRefusal::InsideTheApp) => {
                 crate::verr!(
                     "[NATIVE] Refused a plugin data dir inside TidaLunar's own files: {}",
-                    data_dir_path.display()
+                    data_dir.display()
                 );
                 ipc_callback_err(&callback, 403, "registerNative: data dir is not usable");
                 return;
@@ -310,9 +312,9 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         let trust_grants =
             TrustGrants::from_decisions(decisions.into_iter().map(|d| (d.module, d.granted)));
 
-        // The scan runs where the stored grants send the module, and a known answer starts one
-        // process only.
-        let scanner = match ensure_native_runtime(&reservation, &trust_grants) {
+        // Started only now: the barrier creates the data dir and opens it to the process. The scan
+        // runs where the stored grants send the module, and a known answer starts one process only.
+        let scanner = match ensure_native_runtime(&reservation, &trust_grants, &data_dir) {
             Ok(host) => host,
             Err(e) => {
                 ipc_callback_err(&callback, 500, &e);
@@ -539,7 +541,7 @@ struct RegisterAttempt {
     code_hash: String,
     trust_grants: TrustGrants,
     manifest_json: String,
-    data_dir: String,
+    data_dir: PathBuf,
     /// The plugin this attempt was admitted for, and which load of it. Admission came before an
     /// unbounded wait: the mint checks this load is still the plugin's current one.
     plugin_url: String,
@@ -554,7 +556,11 @@ struct RegisterAttempt {
 /// Send register command to Bun, handle TRUST_REQUIRED sentinel. The answer to a dialog can change
 /// which process runs the module, picked here on every attempt.
 fn do_register(mut attempt: RegisterAttempt, callback: IpcCallback) {
-    let runtime = match ensure_native_runtime(&attempt.reservation, &attempt.trust_grants) {
+    let runtime = match ensure_native_runtime(
+        &attempt.reservation,
+        &attempt.trust_grants,
+        &attempt.data_dir,
+    ) {
         Ok(host) => host,
         Err(e) => {
             ipc_callback_err(&callback, 500, &e);
@@ -570,10 +576,10 @@ fn do_register(mut attempt: RegisterAttempt, callback: IpcCallback) {
         "name": attempt.reservation.module(),
         "code": attempt.code,
         "trust": trust_json,
-        "dataDir": attempt.data_dir,
+        "dataDir": attempt.data_dir.to_string_lossy(),
         // The host holds the data dir to this root on its own, on the canonical path: a second
         // check behind the name rule, which already keeps every data dir strictly inside it.
-        "nativeRoot": native_data_dirs().to_string_lossy(),
+        "nativeRoot": resolved_root(&native_data_dirs()).to_string_lossy(),
         "runtimeDir": std::env::var("XDG_RUNTIME_DIR").ok(),
     });
     // Also reached from the trust retry below, possibly long after an uninstall: the one place a

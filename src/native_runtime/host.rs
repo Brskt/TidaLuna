@@ -11,7 +11,7 @@ use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::barrier::Reach;
+use super::barrier::{self, Reach};
 use super::ending::{Gone, Retired};
 use super::find_binary;
 use super::live::{Fate, Live, Rx, Waiting};
@@ -109,6 +109,7 @@ impl Host {
         host_script: &'static str,
         owner: PluginName,
         reach: Reach,
+        data_dir: &Path,
         on_gone: OnGone,
     ) -> anyhow::Result<Arc<Self>> {
         let exe_dir = std::env::current_exe()
@@ -128,27 +129,13 @@ impl Host {
             &bun_path,
             host_script,
             owner,
-            reach,
+            (reach, data_dir),
             Limits::DEFAULT,
             on_gone,
         )
     }
 
-    /// Runs on a worker thread of the runtime. On Linux, `--no-orphans` ends Bun with the thread
-    /// that spawned it. One from `spawn_blocking` or `block_in_place` retires when idle and would
-    /// take a running plugin with it.
-    pub(crate) fn spawn_with(
-        rt: &tokio::runtime::Handle,
-        bun_path: &Path,
-        host_script: &'static str,
-        owner: PluginName,
-        reach: Reach,
-        limits: Limits,
-        on_gone: OnGone,
-    ) -> anyhow::Result<Arc<Self>> {
-        crate::vprintln!("[BUN]    Spawning: {}", bun_path.display());
-
-        let mut cmd = Command::new(bun_path);
+    fn set_up(cmd: &mut Command) {
         cmd.args(Self::spawn_args(&std::process::id().to_string()))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -156,7 +143,7 @@ impl Host {
             .kill_on_drop(true);
 
         // Hygiene: strip inherited env, only pass safe vars (matches upstream TidaLuna).
-        // This is NOT a security boundary: absolute paths and OS APIs remain accessible.
+        // Not a boundary; the barrier holds what the process may reach.
         cmd.env_clear();
         for key in [
             // Upstream TidaLuna whitelist (temp/home/path)
@@ -182,17 +169,41 @@ impl Host {
                 cmd.env(key, val);
             }
         }
-        cmd.current_dir(std::env::temp_dir());
 
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+    }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("Failed to spawn Bun: {e}"))?;
+    /// Runs on a worker thread of the runtime. On Linux, `--no-orphans` ends Bun with the thread
+    /// that spawned it. One from `spawn_blocking` or `block_in_place` retires when idle and would
+    /// take a running plugin with it.
+    pub(crate) fn spawn_with(
+        rt: &tokio::runtime::Handle,
+        bun_path: &Path,
+        host_script: &'static str,
+        owner: PluginName,
+        (reach, data_dir): (Reach, &Path),
+        limits: Limits,
+        on_gone: OnGone,
+    ) -> anyhow::Result<Arc<Self>> {
+        crate::vprintln!("[BUN]    Spawning: {}", bun_path.display());
+
+        // Bun runs the `preload` of a `bunfig.toml` and loads the `.env` of the folder it starts in,
+        // before the host script. Only an administrator writes to this one.
+        let start_dir = if cfg!(windows) {
+            std::env::var_os("SystemRoot")
+                .ok_or_else(|| anyhow::anyhow!("SystemRoot is not set"))?
+        } else {
+            "/".into()
+        };
+        let mut child = barrier::spawn_alone(bun_path, reach, data_dir, |cmd| {
+            cmd.current_dir(start_dir);
+            Self::set_up(cmd);
+        })
+        .map_err(|e| anyhow::anyhow!("Failed to spawn Bun behind its barrier: {e}"))?;
 
         let stdout = child.stdout.take().expect("stdout captured");
         let stderr = child.stderr.take().expect("stderr captured");
@@ -471,8 +482,8 @@ async fn read_replies<R: AsyncBufRead + Unpin>(stdout: R, host: Arc<Host>, max: 
         host.pulse().heard(Instant::now());
 
         let kind = parsed.get("type").and_then(|t| t.as_str());
-        // The app serves these with the rights of the user. A plugin can write such a line itself,
-        // past the trust gate of the host script.
+        // The app serves these with the rights of the user. One gate for all of them: a process its
+        // barrier keeps from the network would reach it through the app.
         if host.reach() != Reach::Network
             && kind.is_some_and(|kind| kind.starts_with("net.") || kind.starts_with("socket."))
         {
