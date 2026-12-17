@@ -73,11 +73,17 @@ impl Host {
     /// `-e` script is global to every plugin. The command reader is a parameter, out of their reach.
     pub(crate) const BOOTSTRAP: &str = r#"(function(){const b=[];const r=require("readline").createInterface({input:process.stdin});r.on("line",function h(l){if(l==="__END__"){r.removeListener("line",h);new Function("require","module","exports","__dirname","__filename","__rl",b.join("\n"))(require,{exports:{}},{},"/","[stdin]",r)}else b.push(l)})})()"#;
 
-    /// Bun's arguments, the same on every OS. `--no-orphans` has Bun end itself with the app, on
-    /// the paths that run no code of ours (a crash, a kill).
-    /// `parent` is the app's pid, which the host's macOS watchdog compares its parent against.
-    fn spawn_args(parent: &str) -> [&str; 4] {
-        ["--no-orphans", "-e", Self::BOOTSTRAP, parent]
+    /// `--no-orphans` has Bun end itself with the app on a crash or a kill. A rejection nobody handles
+    /// only warns, as in Electron, which plugins are written for; by default it ends Bun. `parent` is
+    /// the app's pid, which the host's macOS watchdog compares its parent against.
+    fn spawn_args(parent: &str) -> [&str; 5] {
+        [
+            "--no-orphans",
+            "--unhandled-rejections=warn",
+            "-e",
+            Self::BOOTSTRAP,
+            parent,
+        ]
     }
 
     fn new(

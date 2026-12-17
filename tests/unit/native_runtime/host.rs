@@ -258,6 +258,22 @@ async fn a_confined_plugin_talks_to_a_local_server() {
     gone.expect("the connection ends").unwrap();
 }
 
+/// Rejects a promise nobody handles, then answers. A Bun that ends on it finishes the turn of its
+/// loop first: an answer given in that turn would still come out.
+const LEAVES_A_REJECTION: &str = r#"exports.ask = async () => {
+    Promise.reject(new Error("left"));
+    for (let turn = 0; turn < 10; turn++) await new Promise((next) => setTimeout(next, 1));
+    return "still here";
+};"#;
+
+// A plugin leaves one when a server it talks to goes away. A process that ends on it takes the plugin
+// with it, which does not come back when the server does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejection_a_plugin_leaves_does_not_end_its_process() {
+    let got = plugin_answers("Rejects", LEAVES_A_REJECTION, json!({}), json!(null)).await;
+    assert_eq!(got, json!("still here"));
+}
+
 // The end of the output and the pulse can both see one death: the registry must hear it once.
 #[test]
 fn die_runs_the_exit_callback_once() {
