@@ -45,8 +45,15 @@ fn recorder() -> (OnGone, mpsc::UnboundedReceiver<Gone>) {
     )
 }
 
-/// A plugin's folder.
+/// A plugin's folder, whose container goes with it.
 struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        barrier::container::forget(&self.0).expect("the container goes");
+    }
+}
 
 fn spawn(script: &'static str, name: &str, limits: Limits, on_gone: OnGone) -> (Arc<Host>, Folder) {
     let root = crate::state::test_root::root().data.join("native");

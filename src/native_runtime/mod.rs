@@ -21,6 +21,8 @@ mod pulse;
 pub(crate) mod trust;
 
 pub(crate) use barrier::Reach;
+#[cfg(windows)]
+pub(crate) use barrier::container::forget;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use barrier::launcher;
 pub(crate) use ending::{Gone, Retired};

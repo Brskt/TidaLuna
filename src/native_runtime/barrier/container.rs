@@ -17,7 +17,7 @@ use windows_sys::Win32::Security::Authorization::{
     SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_FLAGS, ACE_HEADER, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
@@ -77,6 +77,18 @@ fn prepare(data_dir: &Path) -> io::Result<String> {
     let sid = make(&name)?;
     open_folder(&data_dir, &sid)?;
     Ok(name)
+}
+
+/// Removes what Windows keeps of a plugin's container. Its folder stays, with an entry that names
+/// the same container if the plugin comes back.
+pub(crate) fn forget(data_dir: &Path) -> io::Result<()> {
+    let Ok(data_dir) = std::fs::canonicalize(data_dir) else {
+        // Never started: no container.
+        return Ok(());
+    };
+    let name = wide(name_for(&data_dir).as_ref())?;
+    // SAFETY: the name ends with a NUL. A container that is not there is a success.
+    succeeded(unsafe { DeleteAppContainerProfile(name.as_ptr()) })
 }
 
 /// One container per folder, and one folder per container: a plugin must not read another's. The
@@ -458,3 +470,7 @@ fn quoted(arg: &OsStr) -> Vec<u16> {
     out.push(QUOTE);
     out
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/native_runtime/container.rs"]
+mod tests;

@@ -583,6 +583,18 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Classes\tidal"
   ${EndIf}
 
+  ; What Windows keeps of the native plugins' containers, which nothing else removes. Must match
+  ; name_for in src/native_runtime/barrier/container.rs.
+  FindFirst $R3 $R4 "$LOCALAPPDATA\Packages\tidalunar-native-*"
+  ${DoWhile} $R4 != ""
+    System::Call 'userenv::DeleteAppContainerProfile(w R4) i .R5'
+    ${If} $R5 != 0
+      DetailPrint "Could not remove the container $R4 (result: $R5)."
+    ${EndIf}
+    FindNext $R3 $R4
+  ${Loop}
+  FindClose $R3
+
   ${If} $RemoveUserData == 1
     RMDir /r "$LOCALAPPDATA\tidalunar"
   ${EndIf}

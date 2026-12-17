@@ -522,6 +522,43 @@ pub(crate) fn native_data_dirs() -> std::path::PathBuf {
     crate::state::cache_data_dir().join("native")
 }
 
+/// Remove what Windows keeps of the containers of an uninstall's plugins. Their data stays, as on
+/// the other systems.
+#[cfg(windows)]
+pub(super) fn forget_containers(scope: &CleanupScope) {
+    let root = native_data_dirs();
+    let folders = match scope {
+        CleanupScope::Plugin(owner) => vec![owner.data_dir_under(&root)],
+        CleanupScope::All => subfolders(&root)
+            .into_iter()
+            .flat_map(|dir| {
+                // `@scope` holds one folder per plugin.
+                let scoped = dir
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"@"));
+                if scoped { subfolders(&dir) } else { vec![dir] }
+            })
+            .collect(),
+    };
+    for folder in folders {
+        if let Err(e) = crate::native_runtime::forget(&folder) {
+            crate::verr!(
+                "[NATIVE] Could not remove the container of {}: {e}",
+                folder.display()
+            );
+        }
+    }
+}
+
+/// Empty for a folder that is not there (no plugin ever ran).
+#[cfg(windows)]
+fn subfolders(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries.flatten().map(|entry| entry.path()).collect()
+}
+
 /// Handle `__LunaNative.{name}` IPC calls to a registered native module.
 pub(super) fn handle_native_call(msg: &IpcMessage, callback: IpcCallback) {
     // The channel carries the token Rust issued at registration, not the module name: a

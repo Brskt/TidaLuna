@@ -77,6 +77,8 @@ fn uninstall_in_section(pass: &PassGuard, all: bool, target: &str) -> Result<(),
             crate::verr!("[PLUGIN] Could not clear the trust of an uninstalled plugin: {e}");
         }
         super::native::clear_native_channels(&scope);
+        #[cfg(windows)]
+        super::native::forget_containers(&scope);
     }
     // Uninstall is terminal: the capabilities go too, and a leftover renderer closure stops writing
     // as this plugin. A disable keeps them for its unload handler.
