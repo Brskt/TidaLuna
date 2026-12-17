@@ -80,6 +80,7 @@ if (onUnix) fs.symlinkSync(scratch, nativeLink);
 const nativeAlias = onUnix ? path.join(scratch, "nativealias") : null;
 if (onUnix) fs.symlinkSync(nativeRoot, nativeAlias);
 const nativeAliasSelf = onUnix ? nativeAlias + path.sep + "Song Downloader" : null;
+const spareFd = fs.openSync(os.devNull, "r");
 
 const ASSERTIONS = `
 ;(function probe() {
@@ -248,6 +249,38 @@ const ASSERTIONS = `
     var reqNet = makeRequireProxy(new Set(["net"]), fsOnly, F.dataDir, "Probe/mod.native.ts", mockedProcess);
     t("the same module WITH trust is handed over",
         typeof reqNet("net").createServer, "function");
+
+    // Descriptors 0, 1 and 2 are the pipes to Rust. The one used here is a spare: a refusal that
+    // fails closes nothing of the harness.
+    var N = reqNet("net");
+    var reqWeb = makeRequireProxy(new Set(["http", "tls"]), fsOnly, F.dataDir, "Probe/mod.native.ts", mockedProcess);
+    var adopted = { fd: F.spareFd, writable: true };
+    function dial(make) {
+        return function() { var s = make(); s.on("error", function() {}); s.destroy(); return s; };
+    }
+    [
+        ["a Socket", function() { return new N.Socket(adopted); }],
+        ["a Stream", function() { return new N.Stream(adopted); }],
+        ["a socket's own constructor", function() { return new (new N.Socket().constructor)(adopted); }],
+        ["connect", function() { return N.connect(adopted); }],
+        ["a Socket told to connect", function() { return new N.Socket().connect(adopted); }],
+        ["a marked argument list", function() { return new N.Socket().connect(N._normalizeArgs([adopted])); }],
+        ["an http request", function() { return reqWeb("http").request(adopted); }],
+        ["a TLS socket", function() { return new (reqWeb("tls").TLSSocket)(undefined, adopted); }],
+        ["a TLS connect", function() { return reqWeb("tls").connect(adopted); }],
+    ].forEach(function(way) {
+        threw(way[0] + " is refused a descriptor", dial(way[1]), "socket option 'fd'");
+    });
+    threw("an engine handle is refused too",
+        dial(function() { return new N.Socket({ handle: {} }); }), "socket option 'handle'");
+    var reads = 0;
+    dial(function() { return N.connect({ get fd() { reads++; }, path: F.insideSock }); })();
+    t("an option is read once, never again by the engine", reads, 1);
+    Object.prototype.fd = F.spareFd;
+    try {
+        threw("a descriptor planted on Object.prototype is refused",
+            dial(function() { return new N.Socket({ writable: true }); }), "socket option 'fd'");
+    } finally { delete Object.prototype.fd; }
     var reqFs = makeRequireProxy(new Set(["fs"]), fsOnly, F.dataDir, "Probe/mod.native.ts", mockedProcess);
     t("fs trust yields the sandboxed facade, never the real module",
         reqFs("fs") === fsOnly, true);
@@ -691,7 +724,7 @@ function run() {
     fn(require, { exports: {} }, {}, path.dirname(HOST), HOST, {
         scratch, dataDir, dataDirNative, outsideFile, runtimeDir, runtimePlain,
         insideSock, outsideSock, bridgedSock, bridgedToFile,
-        aliasReal, aliasLink, onUnix,
+        aliasReal, aliasLink, onUnix, spareFd,
         nativeRoot, nativeSelf, nativeDot, nativeEmpty, nativeLink, nativeAlias, nativeAliasSelf,
     });
 }

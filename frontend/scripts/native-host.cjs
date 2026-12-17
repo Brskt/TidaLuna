@@ -378,6 +378,91 @@ function pinMethod(proto, name) {
     pinMethod(Readable.prototype, "isPaused");
 })();
 
+// As socket options, these make Bun adopt a descriptor or an engine handle, and descriptors 0, 1 and
+// 2 are the pipes to Rust, where a plugin would forge protocol lines. `path` and `port` remain.
+var ADOPTING_OPTIONS = ["fd", "handle"];
+var _ReflectApply = Reflect.apply;
+var _ReflectConstruct = Reflect.construct;
+var _netNormalizeArgs = require("net")._normalizeArgs;
+
+function refuseAdoption(name) {
+    throw new Error("[sandbox] socket option '" + name + "' is not available");
+}
+
+// Each option is read once, into the copy the engine gets. A getter or a Proxy of the plugin's
+// cannot show one value to this check and another to the engine.
+function withoutAdoption(options) {
+    var out = _ObjectCreate(null);
+    var keys = _ObjectKeys(options);
+    for (var i = 0; i < keys.length; i++) {
+        var value = options[keys[i]];
+        if (_ArrayPrototypeIndexOf(ADOPTING_OPTIONS, keys[i]) === -1) out[keys[i]] = value;
+        else if (value !== undefined && value !== null) refuseAdoption(keys[i]);
+    }
+    return out;
+}
+
+// The engine passes itself `[options, callback]` arrays marked with a private symbol, and
+// net._normalizeArgs marks one for anybody. The array is rebuilt around the checked copy.
+function withoutAdoptionInTuple(tuple) {
+    var first = tuple[0];
+    if (first !== null && typeof first === "object") first = withoutAdoption(first);
+    return _netNormalizeArgs([first, tuple[1]]);
+}
+
+// `at` is where the call takes its options. A TLSSocket also takes a live socket, which must reach
+// the engine as it is.
+function checkedSocketArgs(args, at) {
+    // The engine copies its options onto an ordinary object, which inherits a planted name.
+    for (var n = 0; n < ADOPTING_OPTIONS.length; n++) {
+        if (_ObjectGetOwnPropertyDescriptor(_ObjectPrototypeRef, ADOPTING_OPTIONS[n]) !== undefined)
+            refuseAdoption(ADOPTING_OPTIONS[n]);
+    }
+    var out = bareArray();
+    for (var i = 0; i < args.length; i++) out[i] = args[i];
+    var options = out[at];
+    if (options !== null && typeof options === "object")
+        out[at] = _ArrayIsArray(options) ? withoutAdoptionInTuple(options) : withoutAdoption(options);
+    return out;
+}
+
+// On the real modules, not on a facade. http looks `net.createConnection` up on the exports at
+// each request, and passes the plugin's options through.
+;(function guardSocketOptions() {
+    var net = require("net");
+    var tls = require("tls");
+    function replace(target, name, value) {
+        var d = _ObjectGetOwnPropertyDescriptor(target, name);
+        d.value = value;
+        _ObjectDefineProperty(target, name, d);
+    }
+    function guardCall(real) {
+        return function() {
+            return _ReflectApply(real, this, checkedSocketArgs(arguments, 0));
+        };
+    }
+    // A Proxy keeps `instanceof`, `extends` and `Socket.call(this)` working. `constructor` leads
+    // back to the class from any socket, and has to give the guarded one.
+    function guardClass(Real, at) {
+        var guarded = new Proxy(Real, {
+            construct: function(target, args, newTarget) {
+                return _ReflectConstruct(target, checkedSocketArgs(args, at), newTarget);
+            },
+            apply: function(target, self, args) {
+                return _ReflectApply(target, self, checkedSocketArgs(args, at));
+            },
+        });
+        replace(Real.prototype, "constructor", guarded);
+        return guarded;
+    }
+    // Every way to connect ends here: `net.connect`, http and https included.
+    replace(net.Socket.prototype, "connect", guardCall(net.Socket.prototype.connect));
+    net.Socket = net.Stream = guardClass(net.Socket, 0);
+    // The engine builds the socket, adopting the descriptor, before it calls the guarded connect.
+    net.connect = net.createConnection = guardCall(net.createConnection);
+    tls.TLSSocket = guardClass(tls.TLSSocket, 1);
+})();
+
 // Every line this process writes to Rust is built on a null prototype: JSON.stringify finds
 // no INHERITED toJSON to call. Object.prototype is left unfrozen for npm compat,
 // restorePrototypes preserves additions, and toJSON has no default to shadow: adding it IS
