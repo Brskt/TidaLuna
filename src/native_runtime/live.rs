@@ -1,6 +1,6 @@
 //! What a Bun process and Rust still owe each other: the commands waiting for a reply, and the
-//! fetches it asked for. Closed once, when the process ends. After that nothing can be added: no
-//! command waits on a reader that is gone and no fetch runs for a process that cannot read it.
+//! fetches it asked for. Closed once, when the process ends. After that no command can be added: it
+//! would wait on a reader that is gone.
 
 use std::collections::HashMap;
 
@@ -20,12 +20,6 @@ pub(crate) struct Waiting {
 #[derive(Debug)]
 pub(crate) struct Closed;
 
-/// Everything still owed at the close, for the closer to fail and cancel.
-pub(crate) struct Drained {
-    pub(crate) waiting: Vec<Waiting>,
-    pub(crate) fetches: Vec<CancellationToken>,
-}
-
 /// How the process ended. Set once, by whoever closes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fate {
@@ -36,7 +30,8 @@ pub(crate) enum Fate {
 pub(crate) struct Live {
     fate: Option<Fate>,
     pending: HashMap<String, Waiting>,
-    /// Keyed by the process's own `reqId`: two processes number theirs alike.
+    /// For the process to cancel one, by the `reqId` it gave. It can give one twice, or none: the end
+    /// of the process does not go through here.
     fetches: HashMap<String, CancellationToken>,
 }
 
@@ -49,16 +44,8 @@ impl Live {
         }
     }
 
-    pub(crate) fn insert_fetch(
-        &mut self,
-        key: String,
-        token: CancellationToken,
-    ) -> Result<(), Closed> {
-        if self.is_closed() {
-            return Err(Closed);
-        }
+    pub(crate) fn insert_fetch(&mut self, key: String, token: CancellationToken) {
         self.fetches.insert(key, token);
-        Ok(())
     }
 
     /// Cancels a fetch the process aborted.
@@ -97,15 +84,13 @@ impl Live {
         self.fate
     }
 
-    /// `None` when already closed: the first closer alone fails what was owed, and its fate stands.
-    pub(crate) fn close(&mut self, fate: Fate) -> Option<Drained> {
+    /// The commands left for the closer to fail. `None` when already closed: the first closer alone
+    /// fails them, and its fate stands.
+    pub(crate) fn close(&mut self, fate: Fate) -> Option<Vec<Waiting>> {
         if self.is_closed() {
             return None;
         }
         self.fate = Some(fate);
-        Some(Drained {
-            waiting: self.pending.drain().map(|(_, w)| w).collect(),
-            fetches: self.fetches.drain().map(|(_, t)| t).collect(),
-        })
+        Some(self.pending.drain().map(|(_, w)| w).collect())
     }
 }

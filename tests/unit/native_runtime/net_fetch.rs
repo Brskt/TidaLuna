@@ -35,6 +35,32 @@ fn a_fetch_request_outside_the_allowed_shape_is_rejected() {
     }
 }
 
+// The process picks the id, or gives none: a fetch the app lost track of would hold one of the few
+// places every plugin shares, for a plugin the user stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_fetch_outlives_its_process() {
+    // Takes connections and answers none of them.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let owner = crate::plugins::name::PluginName::parse("Leaves").unwrap();
+    let (host, _lines) = Host::recording(owner, super::super::Reach::Network);
+    let fetch = |id: Value| dispatch(json!({ "reqId": id, "url": url }), host.clone());
+
+    fetch(json!(null));
+    fetch(json!(1));
+    fetch(json!(1));
+    host.retire(super::super::Retired::Left);
+    fetch(json!(null));
+
+    // Each fetch holds the host while it runs.
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(&host) > 1 {
+            tokio::task::yield_now().await;
+        }
+    });
+    assert!(ended.await.is_ok(), "a fetch still runs");
+}
+
 /// Answers every request with a cookie, and reports whether each request carried one.
 async fn cookie_server() -> (String, tokio::sync::mpsc::UnboundedReceiver<bool>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

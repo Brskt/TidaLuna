@@ -138,17 +138,15 @@ fn reqid_key(req: &Value) -> Option<String> {
     }
 }
 
-/// Spawn a `net.fetch` on the runtime, tracked against a later `net.fetch.cancel`. Nothing runs
-/// for a process already gone: its result would have no reader.
+/// Spawn a `net.fetch` on the runtime, tracked against a later `net.fetch.cancel`. It ends with the
+/// process, and one asked for after that never runs: its result would have no reader.
 pub(super) fn dispatch(req: Value, host: Arc<Host>) {
     let key = reqid_key(&req);
-    let token = CancellationToken::new();
-    if let Some(ref k) = key
-        && host.live().insert_fetch(k.clone(), token.clone()).is_err()
-    {
-        return;
+    let token = host.ended().child_token();
+    if let Some(ref k) = key {
+        host.live().insert_fetch(k.clone(), token.clone());
     }
-    crate::state::rt_handle().spawn(handle_net_fetch(req, host, token, key));
+    tokio::spawn(handle_net_fetch(req, host, token, key));
 }
 
 /// Cancel an in-flight `net.fetch` (the child aborted via AbortSignal).
@@ -167,7 +165,7 @@ async fn handle_net_fetch(
 ) {
     tokio::select! {
         biased;
-        // The child already rejected the plugin's promise; drop silently.
+        // The child already rejected the plugin's promise, or is gone; drop silently.
         _ = token.cancelled() => {}
         _ = run_fetch(req, &host) => {}
     }

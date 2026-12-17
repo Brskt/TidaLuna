@@ -9,6 +9,7 @@ use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use super::barrier::Reach;
 use super::ending::{Gone, Retired};
@@ -48,6 +49,8 @@ pub(crate) struct Host {
     owner: PluginName,
     reach: Reach,
     live: Mutex<Live>,
+    /// Cancelled when the process ends, with its fetches.
+    ended: CancellationToken,
     stdin_tx: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     /// Asks the task holding the child to kill it. Taken by the first stop.
@@ -86,6 +89,7 @@ impl Host {
             owner,
             reach,
             live: Mutex::new(Live::open()),
+            ended: CancellationToken::new(),
             stdin_tx,
             next_id: AtomicU64::new(1),
             kill: Mutex::new(kill),
@@ -279,18 +283,16 @@ impl Host {
         self.pulse.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Closes the books, fails every waiter and cancels every fetch, outside the lock. False when
-    /// already closed: the first end stands.
+    /// Closes the books, fails every waiter and cancels what runs for the process, outside the lock.
+    /// False when already closed: the first end stands.
     fn close(&self, fate: Fate) -> bool {
-        let Some(drained) = self.live().close(fate) else {
+        let Some(waiting) = self.live().close(fate) else {
             return false;
         };
-        for waiting in drained.waiting {
+        for waiting in waiting {
             let _ = waiting.tx.send(Err("native process stopped".to_string()));
         }
-        for fetch in drained.fetches {
-            fetch.cancel();
-        }
+        self.ended.cancel();
         self.nudge.notify_one();
         true
     }
@@ -324,6 +326,10 @@ impl Host {
 
     pub(crate) fn reach(&self) -> Reach {
         self.reach
+    }
+
+    pub(super) fn ended(&self) -> &CancellationToken {
+        &self.ended
     }
 
     pub(super) fn client(&self, redirect: RedirectMode) -> reqwest::Client {
