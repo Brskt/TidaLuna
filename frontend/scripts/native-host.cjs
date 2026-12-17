@@ -558,6 +558,18 @@ function connectThroughRust(socket, path, onConnect) {
     tls.TLSSocket = guardClass(tls.TLSSocket, 1);
 })();
 
+// `bun -e` leaves every builtin module on the global under its bare name, past the require gate.
+// Only those the gate gives freely may stay. One that cannot be removed stops the host.
+;(function dropModuleGlobals() {
+    require("module").builtinModules.forEach(function(id) {
+        var name = id.slice(id.indexOf(":") + 1); // `bun:ffi` is the global `ffi`
+        // hardenProcess replaces `process` itself.
+        if (name === "process" || isSafe(name)) return;
+        delete globalThis[name];
+        if (name in globalThis) throw new Error("[sandbox] global '" + name + "' cannot be removed");
+    });
+})();
+
 // Every line this process writes to Rust is built on a null prototype: JSON.stringify finds
 // no INHERITED toJSON to call. Object.prototype is left unfrozen for npm compat,
 // restorePrototypes preserves additions, and toJSON has no default to shadow: adding it IS
@@ -2338,7 +2350,8 @@ const modules = _ObjectCreate(null);
 const moduleScopes = _ObjectCreate(null);
 
 // Reuse bootstrap readline if available, fall back to own instance for standalone dev usage.
-const rl = globalThis.__rl || readline.createInterface({ input: hostStdin });
+// `__rl` is a parameter, never a global: whoever holds it can emit a command line, trust included.
+const rl = typeof __rl !== "undefined" ? __rl : readline.createInterface({ input: hostStdin });
 rl.on("close", () => hostExit(0));
 
 rl.on("line", async (line) => {

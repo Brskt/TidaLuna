@@ -69,8 +69,9 @@ pub(crate) struct Host {
 
 impl Host {
     /// Bootstrap: Function() wrapper provides a proper CJS module scope
-    /// (require/module/exports) that direct execution wouldn't have.
-    pub(crate) const BOOTSTRAP: &str = r#"let b=[];const r=require("readline").createInterface({input:process.stdin});globalThis.__rl=r;r.on("line",function h(l){if(l==="__END__"){r.removeListener("line",h);new Function("require","module","exports","__dirname","__filename",b.join("\n"))(require,{exports:{}},{},"/","[stdin]")}else b.push(l)})"#;
+    /// (require/module/exports) that direct execution wouldn't have. A name declared at the top of a
+    /// `-e` script is global to every plugin. The command reader is a parameter, out of their reach.
+    pub(crate) const BOOTSTRAP: &str = r#"(function(){const b=[];const r=require("readline").createInterface({input:process.stdin});r.on("line",function h(l){if(l==="__END__"){r.removeListener("line",h);new Function("require","module","exports","__dirname","__filename","__rl",b.join("\n"))(require,{exports:{}},{},"/","[stdin]",r)}else b.push(l)})})()"#;
 
     /// Bun's arguments, the same on every OS. `--no-orphans` has Bun end itself with the app, on
     /// the paths that run no code of ours (a crash, a kill).

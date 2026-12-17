@@ -9,10 +9,10 @@ use tokio::sync::mpsc;
 
 use super::*;
 
-const DIES_ON_FIRST_LINE: &str = r#"globalThis.__rl.on("line", () => process.exit(3));"#;
+const DIES_ON_FIRST_LINE: &str = r#"__rl.on("line", () => process.exit(3));"#;
 
 /// Answers probes until its first call, which never returns: the loop is gone.
-const FREEZES_ON_CALL: &str = r#"globalThis.__rl.on("line", (l) => {
+const FREEZES_ON_CALL: &str = r#"__rl.on("line", (l) => {
     const c = JSON.parse(l);
     if (c.type === "scan") console.log(JSON.stringify({ id: c.id, ok: true }));
     else for (;;) {}
@@ -175,6 +175,17 @@ async fn the_process_of_a_plugin_starts_no_other() {
     let reply = reply(&host, call()).await;
     let refused = reply["result"].as_str().unwrap_or("it started");
     assert!(refused.contains("spawn"), "{refused}");
+}
+
+const REPORTS_LEFTOVERS: &str = r#"exports.ask = () =>
+    ["__rl", "r", "b", "fs", "child_process", "net", "readline", "ffi"]
+        .filter((name) => name in globalThis || (0, eval)("typeof " + name) !== "undefined");"#;
+
+// Only `bun -e` puts the builtin modules on the global: a host run from a file never shows them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_reaches_nothing_the_bootstrap_left_on_the_global() {
+    let left = plugin_answers("Leftovers", REPORTS_LEFTOVERS, json!({}), json!(null)).await;
+    assert_eq!(left, json!([]));
 }
 
 /// Sends back what it gets, until the other side leaves.
