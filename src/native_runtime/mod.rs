@@ -21,6 +21,8 @@ mod pulse;
 pub(crate) mod trust;
 
 pub(crate) use barrier::Reach;
+#[cfg(target_os = "macos")]
+pub(crate) use barrier::launcher;
 pub(crate) use ending::{Gone, Retired};
 pub(crate) use host::Host;
 pub(crate) use hosts::Hosts;

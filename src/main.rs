@@ -183,6 +183,10 @@ fn main() {
     if plugins::transpile_helper::is_helper_launch(std::env::args_os()) {
         plugins::transpile_helper::run();
     }
+    #[cfg(target_os = "macos")]
+    if native_runtime::launcher::is_launch(std::env::args_os()) {
+        native_runtime::launcher::run();
+    }
 
     // Seed the live log level from the LOGS env var before anything can log.
     logging::init_env_floor();

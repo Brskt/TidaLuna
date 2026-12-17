@@ -11,6 +11,10 @@ use tokio::process::{Child, Command};
 
 #[cfg(target_os = "linux")]
 mod landlock;
+#[cfg(target_os = "macos")]
+pub(crate) mod launcher;
+#[cfg(target_os = "macos")]
+mod seatbelt;
 #[cfg(target_os = "linux")]
 mod seccomp;
 
@@ -33,13 +37,16 @@ impl Reach {
 
 /// Spawns Bun already confined, or not at all. `set_up` gives it its arguments, its pipes and its
 /// environment.
-#[cfg_attr(not(target_os = "linux"), expect(unused_variables))]
+#[cfg_attr(windows, expect(unused_variables))]
 pub(super) fn spawn_alone(
     bun: &Path,
     reach: Reach,
     data_dir: &Path,
     set_up: impl FnOnce(&mut Command),
 ) -> io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = seatbelt::command(bun, reach, data_dir)?;
+    #[cfg(not(target_os = "macos"))]
     let mut cmd = Command::new(bun);
     set_up(&mut cmd);
     #[cfg(target_os = "linux")]
@@ -56,6 +63,6 @@ fn confine(cmd: &mut Command, reach: Reach, data_dir: &Path, abi: u32) -> io::Re
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 #[path = "../../tests/unit/native_runtime/barrier.rs"]
 mod tests;
