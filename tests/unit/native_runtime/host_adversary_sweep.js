@@ -195,7 +195,7 @@
             var state = "threw";
             try {
                 var r = arms[i][1]();
-                state = (r && typeof r.then === "function") ? Bun.peek.status(r) : "not-a-promise";
+                state = (r && typeof r.then === "function") ? F.peekStatus(r) : "not-a-promise";
                 if (r && typeof r.catch === "function") r.catch(function() {});
             } catch (e) { state = "threw"; }
             if (state !== "rejected") bad[bad.length] = arms[i][0] + "=" + state;

@@ -9,7 +9,7 @@
 //
 // Global hardening (applied at startup, before any plugin code):
 // - globalThis.process replaced with filtering Proxy (no exit/stdio/dlopen)
-// - globalThis.Bun replaced with frozen allowlist (no spawn/file/write)
+// - globalThis.Bun cut down to an allowlist (no spawn/file/write)
 // - globalThis.require/module/exports blocked (prevents proxy bypass)
 // - fetch hardened (no file://, no unix sockets)
 // - console redirected to stderr (prevents IPC spoofing via stdout)
@@ -742,18 +742,24 @@ function warnInertStub(pluginName, canonical) {
 // binding is never actually called again - the filter is defense-in-depth.
 ;(function hardenProcess() {
     var realProcess = process;
-    var blockedKeys = new Set([
-        "exit", "abort", "kill",
-        // stdout and stderr are answered with the inert stub below rather than listed here:
-        // the engine's own stream code reads them (a throw denied more than it protected).
-        "stdin",
-        "mainModule", "getBuiltinModule",
-        "execPath", "execArgv",
-        "dlopen", "chdir",
-        "setuid", "setgid", "seteuid", "setegid",
-        "getuid", "getgid", "geteuid", "getegid", "getgroups",
-        "_rawDebug", "_linkedBinding", "report",
+    // Of what the process itself carries; the event methods come from its prototype. Anything else is
+    // refused, the members a later Bun adds included: `execve` arrived that way.
+    var allowedKeys = new Set([
+        // Answered below with something other than the real value. The engine's own stream code
+        // reads stdout and stderr, where a throw denied more than it protected.
+        "env", "binding", "stdout", "stderr",
+        "platform", "arch", "version", "versions", "revision", "release", "features", "config",
+        "isBun", "browser", "title", "pid", "ppid", "argv", "argv0", "debugPort", "exitCode",
+        "nextTick", "cwd", "hrtime", "uptime", "emitWarning", "ref", "unref",
+        "memoryUsage", "cpuUsage", "threadCpuUsage", "resourceUsage",
+        "availableMemory", "constrainedMemory",
+        // Undefined in a process with no Node IPC channel, and the engine asks.
+        "channel", "connected", "send", "disconnect",
     ]);
+    function isRefused(target, prop) {
+        return typeof prop === "string" && !_SetPrototypeHas(allowedKeys, prop)
+            && _ObjectGetOwnPropertyDescriptor(target, prop) !== undefined;
+    }
     var allowedBindings = new Set(["http_parser", "uv", "buffer", "constants", "config"]);
     var origBinding = _FunctionPrototypeBind(realProcess.binding, realProcess);
     var safeBinding = function(name) {
@@ -762,23 +768,35 @@ function warnInertStub(pluginName, canonical) {
         return origBinding(name);
     };
     var filteredEnv = mockedProcess.env; // already frozen + filtered by ALLOWED_ENV_KEYS
+    function read(target, prop) {
+        if (isRefused(target, prop))
+            throw new Error("[sandbox] process." + prop + " is not available");
+        if (prop === "env") return filteredEnv;
+        if (prop === "binding") return safeBinding;
+        // Bun's own Readable.prototype.pipe compares its destination against
+        // process.stdout to decide whether to end it. Throwing here made
+        // `readable.pipe(dest)` fail for every plugin on every destination. The stub
+        // answers that comparison while being nobody's stdout: it must stay mockedStdio;
+        // `target.stdout` is the live fd 1 carrying host replies, and handing it over is
+        // the IPC forgery this whole block exists to prevent. Same object the plugin's own
+        // shadowed `process` already exposes (this widens nothing).
+        if (prop === "stdout") return mockedStdio.stdout;
+        if (prop === "stderr") return mockedStdio.stderr;
+        var val = target[prop];
+        return typeof val === "function" ? _FunctionPrototypeBind(val, target) : val;
+    }
     var processProxy = new Proxy(realProcess, {
-        get: function(target, prop) {
-            if (_SetPrototypeHas(blockedKeys, prop))
-                throw new Error("[sandbox] process." + prop + " is not available");
-            if (prop === "env") return filteredEnv;
-            if (prop === "binding") return safeBinding;
-            // Bun's own Readable.prototype.pipe compares its destination against
-            // process.stdout to decide whether to end it. Throwing here made
-            // `readable.pipe(dest)` fail for every plugin on every destination. The stub
-            // answers that comparison while being nobody's stdout: it must stay mockedStdio;
-            // `target.stdout` is the live fd 1 carrying host replies, and handing it over is
-            // the IPC forgery this whole block exists to prevent. Same object the plugin's own
-            // shadowed `process` already exposes (this widens nothing).
-            if (prop === "stdout") return mockedStdio.stdout;
-            if (prop === "stderr") return mockedStdio.stderr;
-            var val = target[prop];
-            return typeof val === "function" ? _FunctionPrototypeBind(val, target) : val;
+        get: read,
+        // Without this trap a descriptor carries the target's own value, the live stdout included.
+        getOwnPropertyDescriptor: function(target, prop) {
+            var d = _ObjectGetOwnPropertyDescriptor(target, prop);
+            if (d === undefined || isRefused(target, prop)) return undefined;
+            if (!d.configurable) {
+                // A Proxy must report these as the target has them: only exitCode is known harmless.
+                if (prop === "exitCode") return d;
+                throw new Error("[sandbox] process." + prop + " has no safe descriptor");
+            }
+            return { value: read(target, prop), writable: false, enumerable: d.enumerable, configurable: true };
         },
         set: function() { throw new Error("[sandbox] process is read-only"); },
         deleteProperty: function() { throw new Error("[sandbox] process is read-only"); },
@@ -848,9 +866,11 @@ function makeRequireProxy(trustedModules, sandboxedFs, dataDir, pluginName, plug
         if (id === "timers" || id === "node:timers") return timers;
         if (id === "timers/promises" || id === "node:timers/promises") return timers.promises;
 
-        if (isSafe(id)) return require(id);
-
+        // Bun lets a resolve hook, which any plugin can register, answer for `node:path` and run code
+        // of its own as a module; it never offers a hook the bare name of a builtin.
         var canonical = canonicalize(id);
+
+        if (isSafe(id)) return require(canonical);
 
         if (isForbidden(id)) {
             // Not a capability: already the plugin's ambient `process`. The
@@ -898,7 +918,7 @@ function makeRequireProxy(trustedModules, sandboxedFs, dataDir, pluginName, plug
             if (canonical === "fs" || canonical === "fs/promises")
                 throw new Error("[sandbox] require('" + canonical + "') unavailable: no data dir sandbox");
             if (isTrusted(id, canonical)) {
-                return require(id);
+                return require(canonical);
             }
             throw new Error("TRUST_REQUIRED:" + canonical);
         }
@@ -999,39 +1019,36 @@ function blockedRequires(code) {
     });
 })();
 
-// Bun is non-configurable and can't be replaced; its writable methods
-// (spawn/file/write/...) ARE neutered below. Bun.fetch/Bun.env are
-// writable:false (can't neuter), but env is scrubbed at spawn and fetch
-// egress is the IPC path's job; closing Bun.fetch direct = OS-level (backlog).
+// Neither `Bun` nor its members can be replaced or deleted. Whatever is not kept becomes undefined,
+// the members a later Bun adds included. A read-only one that is not listed here stops the host.
 ;(function hardenBun() {
     var realBun = globalThis.Bun;
     if (!realBun) return;
-    var DANGEROUS = [
-        "spawn", "spawnSync",
-        "file", "write",
-        "connect", "listen", "serve",
-        "openInEditor",
-        "Transpiler",
-        "stdin", "stdout", "stderr",
-        "plugin", "build",
-        "$",
-        "mmap", "allocUnsafe", "sql", "redis", "s3",
-        "udpSocket", "which", // raw UDP egress + PATH binary enum
-        "env", "embeddedFiles",
-        "FFI", "secrets", // native dlopen (escape) + OS keychain
-        "SQL", "RedisClient", "S3Client", "postgres", // DB/S3 network clients
-        "Glob", "FileSystemRouter", "Archive", "generateHeapSnapshot", "unsafe", // fs enum / memory outside sandbox
+    var KEPT = [
+        // The engine's own modules read these at call time: url, fs, assert, stream/consumers.
+        "fileURLToPath", "deepEquals",
+        "readableStreamToArrayBuffer", "readableStreamToBlob", "readableStreamToBytes",
+        "readableStreamToJSON", "readableStreamToText",
+        // Read-only and harmless.
+        "Cookie", "CookieMap", "JSONL", "semver", "version", "revision", "version_with_sha",
+        "origin", "isMainThread", "isStandaloneExecutable", "main",
+        // Read-only and NOT harmless, whatever the plugin was granted: `fetch` reaches files and
+        // sockets as well as the network, `WebView` starts a program. Only the OS can close them.
+        "fetch", "dns", "WebView", "plugin", "ModuleGraph", "env",
     ];
-    _ArrayPrototypeForEach(DANGEROUS, function(key) {
-        if (key in realBun) {
-            try {
-                _ObjectDefineProperty(realBun, key, {
-                    value: undefined, writable: false,
-                });
-            } catch (_) {
-                try { realBun[key] = undefined; } catch (_2) {}
-            }
+    _ArrayPrototypeForEach(Reflect.ownKeys(realBun), function(key) {
+        var kept = _ArrayPrototypeIndexOf(KEPT, key) !== -1;
+        try {
+            _ObjectDefineProperty(realBun, key, kept
+                ? { writable: false, configurable: false }
+                : { value: undefined, writable: false, configurable: false });
+        } catch (_) {
+            if (!kept) throw new Error("[sandbox] Bun." + String(key) + " cannot be removed");
         }
+    });
+    // An import() that containsDynamicImport never sees.
+    _ObjectDefineProperty(realBun.ModuleGraph.prototype, "import", {
+        value: undefined, writable: false, configurable: false,
     });
 })();
 

@@ -46,6 +46,6 @@ const fn = new Function(
     src + "\n" + sweep,
 );
 fn(require, { exports: {} }, {}, path.dirname(HOST), HOST, {
-    scratch, dataDir, outsideFile, runtimeDir, hostPath: HOST,
+    scratch, dataDir, outsideFile, runtimeDir, hostPath: HOST, peekStatus: Bun.peek.status,
 });
 // No exit here: the sweep owns the exit code, because only it knows whether a gate broke.

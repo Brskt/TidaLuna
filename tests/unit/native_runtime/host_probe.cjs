@@ -81,6 +81,7 @@ const nativeAlias = onUnix ? path.join(scratch, "nativealias") : null;
 if (onUnix) fs.symlinkSync(nativeRoot, nativeAlias);
 const nativeAliasSelf = onUnix ? nativeAlias + path.sep + "Song Downloader" : null;
 const spareFd = fs.openSync(os.devNull, "r");
+Bun.laterMember = process.laterMember = function() {};
 
 const ASSERTIONS = `
 ;(function probe() {
@@ -281,6 +282,11 @@ const ASSERTIONS = `
         threw("a descriptor planted on Object.prototype is refused",
             dial(function() { return new N.Socket({ writable: true }); }), "socket option 'fd'");
     } finally { delete Object.prototype.fd; }
+    t("the live stdout is not read off its property descriptor either",
+        Object.getOwnPropertyDescriptor(globalThis.process, "stdout").value === mockedStdio.stdout, true);
+    t("nor the live stdin",
+        Object.getOwnPropertyDescriptor(globalThis.process, "stdin"), undefined);
+    threw("nor opened", function() { globalThis.process.openStdin(); }, "process.openStdin is not available");
     var reqFs = makeRequireProxy(new Set(["fs"]), fsOnly, F.dataDir, "Probe/mod.native.ts", mockedProcess);
     t("fs trust yields the sandboxed facade, never the real module",
         reqFs("fs") === fsOnly, true);
@@ -306,8 +312,23 @@ const ASSERTIONS = `
     // The hardened ambient globals a plugin actually sees.
     threw("process.binding is blocked",
         function() { globalThis.process.binding("fs"); }, "is not allowed");
-    t("Bun.spawn is neutered", typeof globalThis.Bun.spawn, "undefined");
-    t("Bun.write is neutered", typeof globalThis.Bun.write, "undefined");
+    // laterMember stands for what the next Bun adds: both objects take it in unannounced.
+    t("what a plugin can call on Bun is this list", Reflect.ownKeys(globalThis.Bun)
+        .filter(function(k) { return typeof globalThis.Bun[k] === "function"; }).map(String).sort(), [
+        "Cookie", "CookieMap", "ModuleGraph", "WebView", "deepEquals", "fetch", "fileURLToPath",
+        "plugin", "readableStreamToArrayBuffer", "readableStreamToBlob", "readableStreamToBytes",
+        "readableStreamToJSON", "readableStreamToText",
+    ]);
+    t("and no module graph imports", typeof globalThis.Bun.ModuleGraph.prototype.import, "undefined");
+    threw("a member the process gains later is refused",
+        function() { globalThis.process.laterMember; }, "process.laterMember is not available");
+    globalThis.Bun.plugin({ name: "hook", setup: function(build) {
+        build.onResolve({ filter: /.*/, namespace: "node" }, function() { return { path: "x", namespace: "hook" }; });
+        build.onLoad({ filter: /.*/, namespace: "hook" }, function() { return { exports: {}, loader: "object" }; });
+    } });
+    t("a resolve hook does not answer for a safe builtin", reqNone("node:path") === reqNone("path"), true);
+    t("nor for a granted one", reqNet("node:net") === N, true);
+    globalThis.Bun.plugin.clearAll();
     // Bun's net, tls, http, https and http2 servers reach these through the global at call
     // time; once neutered, no plugin listens on a socket path at all. A Bun that kept its own
     // reference would reopen every path in silence.
@@ -487,7 +508,7 @@ const ASSERTIONS = `
             // state synchronously, which lets the probe assert the rejection itself without
             // becoming async, and staying synchronous is what keeps a hang unreachable.
             outcome = (arm && typeof arm.then === "function")
-                ? Bun.peek.status(arm)
+                ? F.peekStatus(arm)
                 : "not-a-promise";
             settle(arm);
         } catch (_) { outcome = "threw"; }
@@ -724,7 +745,7 @@ function run() {
     fn(require, { exports: {} }, {}, path.dirname(HOST), HOST, {
         scratch, dataDir, dataDirNative, outsideFile, runtimeDir, runtimePlain,
         insideSock, outsideSock, bridgedSock, bridgedToFile,
-        aliasReal, aliasLink, onUnix, spareFd,
+        aliasReal, aliasLink, onUnix, spareFd, peekStatus: Bun.peek.status,
         nativeRoot, nativeSelf, nativeDot, nativeEmpty, nativeLink, nativeAlias, nativeAliasSelf,
     });
 }
