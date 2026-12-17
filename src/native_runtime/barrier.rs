@@ -11,6 +11,8 @@ use tokio::process::{Child, Command};
 
 #[cfg(target_os = "linux")]
 mod landlock;
+#[cfg(target_os = "linux")]
+mod seccomp;
 
 /// What a process may reach beyond its plugin's own folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,6 +43,19 @@ pub(super) fn spawn_alone(
     let mut cmd = Command::new(bun);
     set_up(&mut cmd);
     #[cfg(target_os = "linux")]
-    landlock::confine(&mut cmd, reach, data_dir, landlock::abi()?)?;
+    confine(&mut cmd, reach, data_dir, landlock::abi()?)?;
     cmd.spawn()
 }
+
+/// Landlock holds the process to its files, seccomp to its system calls. What the kernel's `abi`
+/// leaves out of the first, the second covers.
+#[cfg(target_os = "linux")]
+fn confine(cmd: &mut Command, reach: Reach, data_dir: &Path, abi: u32) -> io::Result<()> {
+    landlock::confine(cmd, reach, data_dir, abi)?;
+    seccomp::confine(cmd, reach, abi);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/unit/native_runtime/barrier.rs"]
+mod tests;
