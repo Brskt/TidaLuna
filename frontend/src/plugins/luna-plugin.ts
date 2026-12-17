@@ -642,6 +642,10 @@ export class LunaPlugin {
         syncUpstream(url, this);
     }
 
+    // Called by plugins, not by this code: upstream's bundler has each plugin name itself on every
+    // module it imports. Nothing to keep, Rust reads the dependencies from the manifests.
+    addDependant(_plugin: LunaPlugin | undefined): void {}
+
     // Read the Settings component the running plugin registered on window.__pluginExports. The
     // wrapper registers it once the plugin's top level has finished, which is also what its ready
     // ack waits for: read after an enable, and again when Rust confirms the ready (loader.ts).
