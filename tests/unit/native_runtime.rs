@@ -14,13 +14,36 @@ use std::process::Command;
 /// checkout with no `dist/` still has to be able to run its own tests.
 pub(super) fn bun_path(root: &Path) -> PathBuf {
     let name = if cfg!(windows) { "bun.exe" } else { "bun" };
-    super::find_binary(&root.join("dist"), name)
+    let bun = super::find_binary(&root.join("dist"), name)
         .or_else(|| {
             std::env::split_paths(&std::env::var_os("PATH")?)
                 .map(|dir| dir.join(name))
                 .find(|path| path.is_file())
         })
-        .unwrap_or_else(|| PathBuf::from(name))
+        .unwrap_or_else(|| PathBuf::from(name));
+    #[cfg(windows)]
+    let bun = off_a_share(bun);
+    bun
+}
+
+/// A copy of `bun` on a local disk when the checkout is on a share, which a container never reads:
+/// Bun would not find its own libraries.
+#[cfg(windows)]
+fn off_a_share(bun: PathBuf) -> PathBuf {
+    static COPY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let on_a_share = std::fs::canonicalize(&bun)
+        .is_ok_and(|real| real.to_string_lossy().starts_with(r"\\?\UNC\"));
+    if !on_a_share {
+        return bun;
+    }
+    COPY.get_or_init(|| {
+        let dir = &crate::state::test_root::root().data;
+        std::fs::create_dir_all(dir).unwrap();
+        let copy = dir.join("bun.exe");
+        std::fs::copy(&bun, &copy).unwrap();
+        copy
+    })
+    .clone()
 }
 
 /// Drives one harness over one host and returns its verdict plus everything it printed. The

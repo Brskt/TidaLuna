@@ -183,7 +183,7 @@ fn main() {
     if plugins::transpile_helper::is_helper_launch(std::env::args_os()) {
         plugins::transpile_helper::run();
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     if native_runtime::launcher::is_launch(std::env::args_os()) {
         native_runtime::launcher::run();
     }

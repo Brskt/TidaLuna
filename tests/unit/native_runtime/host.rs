@@ -150,6 +150,26 @@ async fn a_frozen_host_is_killed_and_its_waiters_fail() {
     );
 }
 
+/// Answers with the error of starting Bun itself, the one program every OS has here. Without pipes:
+/// making them is refused first on Linux.
+const STARTS_A_PROGRAM: &str = r#"__rl.on("line", (l) => {
+    let refused = null;
+    const stdio = ["ignore", "ignore", "ignore"];
+    try { Bun.spawnSync([process.execPath, "--version"], { stdio }); } catch (e) { refused = e.message; }
+    console.log(JSON.stringify({ id: JSON.parse(l).id, ok: true, result: refused }));
+});"#;
+
+// `Bun.WebView` starts a program the plugin picks, and only the OS can refuse it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_process_of_a_plugin_starts_no_other() {
+    let (on_gone, _gone) = recorder();
+    let (host, _data) = spawn(STARTS_A_PROGRAM, "Starts", Limits::DEFAULT, on_gone);
+
+    let reply = reply(&host, call()).await;
+    let refused = reply["result"].as_str().unwrap_or("it started");
+    assert!(refused.contains("spawn"), "{refused}");
+}
+
 /// Sends back what it gets, until the other side leaves.
 async fn echo(mut client: impl AsyncRead + tokio::io::AsyncWrite + Unpin) {
     use tokio::io::AsyncReadExt;

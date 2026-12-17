@@ -154,6 +154,8 @@ impl Host {
             "USERPROFILE",
             "PATH",
             "APPDATA",
+            // An AppContainer does not start without it. Bun gets the container's own folder there.
+            "LOCALAPPDATA",
             // Deliberately absent: XDG_RUNTIME_DIR. Anything forwarded here is readable
             // by every plugin through globalThis.Bun.env, which cannot be neutered: the value
             // travels in the register command instead (see `do_register`).

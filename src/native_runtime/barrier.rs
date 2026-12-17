@@ -2,16 +2,20 @@
 //! `Bun.WebView` runs a program the plugin picks: no JavaScript can take either away.
 //!
 //! The network opens no pipe or socket file of this machine: the app opens those, in
-//! `local_socket.rs`.
+//! `local_socket.rs`. On Windows it opens no local or private address either.
 
 use std::io;
 use std::path::Path;
 
 use tokio::process::{Child, Command};
 
+#[cfg(windows)]
+pub(crate) mod container;
+#[cfg(windows)]
+mod job;
 #[cfg(target_os = "linux")]
 mod landlock;
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 pub(crate) mod launcher;
 #[cfg(target_os = "macos")]
 mod seatbelt;
@@ -37,7 +41,6 @@ impl Reach {
 
 /// Spawns Bun already confined, or not at all. `set_up` gives it its arguments, its pipes and its
 /// environment.
-#[cfg_attr(windows, expect(unused_variables))]
 pub(super) fn spawn_alone(
     bun: &Path,
     reach: Reach,
@@ -46,12 +49,27 @@ pub(super) fn spawn_alone(
 ) -> io::Result<Child> {
     #[cfg(target_os = "macos")]
     let mut cmd = seatbelt::command(bun, reach, data_dir)?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     let mut cmd = Command::new(bun);
+    #[cfg(windows)]
+    let mut cmd = container::command(bun, reach, data_dir)?;
     set_up(&mut cmd);
     #[cfg(target_os = "linux")]
     confine(&mut cmd, reach, data_dir, landlock::abi()?)?;
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    #[cfg(windows)]
+    put_in_a_job(&child)?;
+    Ok(child)
+}
+
+/// The launcher, which holds Bun in a job of its own. Nothing a plugin wrote runs before this: Bun
+/// gets its script on stdin, from the caller.
+#[cfg(windows)]
+fn put_in_a_job(child: &Child) -> io::Result<()> {
+    let process = child
+        .raw_handle()
+        .ok_or_else(|| io::Error::other("the process has already ended"))?;
+    job::Job::of_the_app()?.add(process)
 }
 
 /// Landlock holds the process to its files, seccomp to its system calls. What the kernel's `abi`

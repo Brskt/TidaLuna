@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use tokio::process::Command;
 
 use super::Reach;
+#[cfg(windows)]
+use super::container::run_bun;
 #[cfg(target_os = "macos")]
 use super::seatbelt::run_bun;
 
