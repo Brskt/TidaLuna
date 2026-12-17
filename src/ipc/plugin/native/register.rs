@@ -29,21 +29,33 @@ fn admits_code(len: usize) -> bool {
     len <= MAX_CODE_BYTES
 }
 
-/// The owner's Bun process, started if it has none running.
-fn ensure_native_runtime(owner: &PluginName) -> Result<Arc<Host>, String> {
+/// The Bun process `grants` send this module to, started if the plugin has none running. Grants read
+/// before a reinstall start nothing after it.
+fn ensure_native_runtime(
+    reservation: &PendingRegistration,
+    grants: &TrustGrants,
+) -> Result<Arc<Host>, String> {
     let front = crate::frontend::load::get().ok_or_else(|| {
         "Failed to start native runtime: the front files were not loaded".to_string()
     })?;
-    NATIVE_HOSTS.ensure(owner, || {
-        let gone_owner = owner.clone();
-        let host = Host::spawn(
-            crate::state::rt_handle(),
-            &front.native_host,
-            owner.clone(),
-            Arc::new(move |why| super::gone::host_gone(gone_owner.clone(), why)),
-        )?;
-        crate::vprintln!("[NATIVE] Bun process started for '{}'", owner.as_str());
-        Ok(host)
+    let owner = &reservation.owner;
+    let reach = grants.reach();
+    reservation.while_current(|_| {
+        NATIVE_HOSTS.ensure(owner, reach, || {
+            let gone_owner = owner.clone();
+            let host = Host::spawn(
+                crate::state::rt_handle(),
+                &front.native_host,
+                owner.clone(),
+                reach,
+                Arc::new(move |why| super::gone::host_gone(gone_owner.clone(), why)),
+            )?;
+            crate::vprintln!(
+                "[NATIVE] Bun process started for '{}' (reach: {reach:?})",
+                owner.as_str()
+            );
+            Ok(host)
+        })
     })
 }
 
@@ -137,9 +149,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         return;
     }
 
-    // Admitted before the reservation and Bun: a refusal here leaves nothing to undo, while one
-    // after `ensure_native_runtime` would start the plugin's Bun and the dropped reservation would
-    // stop it.
+    // Admitted before the reservation: a refusal here leaves nothing to undo.
     let ticket = match crate::state::db().admit(&plugin_url, crate::db::UNWEIGHED) {
         Ok(ticket) => ticket,
         Err(refused) => {
@@ -190,17 +200,6 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         name,
         code.len()
     );
-
-    // Spawns the plugin's Bun child on this thread when it has none running. It stays here on
-    // purpose: `--no-orphans` ties Bun to its spawning thread on Linux, and this thread lives as
-    // long as the app (see `Host::spawn_with`).
-    let runtime = match ensure_native_runtime(&declared_name) {
-        Ok(rt) => rt,
-        Err(e) => {
-            ipc_callback_err(&callback, 500, &e);
-            return;
-        }
-    };
 
     let code_hash = compute_code_hash(&code);
     crate::vprintln!(
@@ -311,7 +310,16 @@ pub(in crate::ipc::plugin) fn handle_register_native(
         let trust_grants =
             TrustGrants::from_decisions(decisions.into_iter().map(|d| (d.module, d.granted)));
 
-        let scanned = scanned_rows(&runtime, &code).await;
+        // The scan runs where the stored grants send the module, and a known answer starts one
+        // process only.
+        let scanner = match ensure_native_runtime(&reservation, &trust_grants) {
+            Ok(host) => host,
+            Err(e) => {
+                ipc_callback_err(&callback, 500, &e);
+                return;
+            }
+        };
+        let scanned = scanned_rows(&scanner, &code).await;
         if let Some(progress) = &progress {
             progress.step();
         }
@@ -340,7 +348,7 @@ pub(in crate::ipc::plugin) fn handle_register_native(
             prompt_ended_unanswered(&callback, attempt.reservation.module(), &row_names(&rows, ", "));
             return;
         }
-        do_register(runtime, attempt, callback);
+        do_register(attempt, callback);
     });
 }
 
@@ -543,8 +551,16 @@ struct RegisterAttempt {
     reservation: PendingRegistration,
 }
 
-/// Send register command to Bun, handle TRUST_REQUIRED sentinel.
-fn do_register(runtime: Arc<Host>, mut attempt: RegisterAttempt, callback: IpcCallback) {
+/// Send register command to Bun, handle TRUST_REQUIRED sentinel. The answer to a dialog can change
+/// which process runs the module, picked here on every attempt.
+fn do_register(mut attempt: RegisterAttempt, callback: IpcCallback) {
+    let runtime = match ensure_native_runtime(&attempt.reservation, &attempt.trust_grants) {
+        Ok(host) => host,
+        Err(e) => {
+            ipc_callback_err(&callback, 500, &e);
+            return;
+        }
+    };
     let trust_json = attempt.trust_grants.to_json();
     // Carried per registration rather than in the child's environment: the sandbox can
     // withhold a register field from an untrusted plugin, and cannot withhold an env var
@@ -562,10 +578,9 @@ fn do_register(runtime: Arc<Host>, mut attempt: RegisterAttempt, callback: IpcCa
     });
     // Also reached from the trust retry below, possibly long after an uninstall: the one place a
     // register line is written, and the one place that checks its entry first.
-    let rx = match attempt
-        .reservation
-        .send_if_current(|| runtime.send(cmd).inspect(|_| runtime.arm()))
-    {
+    let rx = match attempt.reservation.send_if_current(runtime.reach(), || {
+        runtime.send(cmd).inspect(|_| runtime.arm())
+    }) {
         Ok(rx) => rx,
         Err(e) => {
             ipc_callback_err(&callback, 500, &e);
@@ -687,7 +702,7 @@ fn do_register(runtime: Arc<Host>, mut attempt: RegisterAttempt, callback: IpcCa
                     }
 
                     // The attempt's reservation travels with it, keeping the retry on the same slot.
-                    do_register(runtime, attempt, callback);
+                    do_register(attempt, callback);
                     return;
                 }
 

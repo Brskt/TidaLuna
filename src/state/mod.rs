@@ -49,7 +49,7 @@ pub(crate) fn rt_handle() -> &'static tokio::runtime::Handle {
 
 pub(crate) static DB: std::sync::OnceLock<crate::db::DbActor> = std::sync::OnceLock::new();
 
-/// One Bun process per plugin that registered a native module.
+/// The Bun processes of the plugins that registered a native module.
 pub(crate) static NATIVE_HOSTS: std::sync::LazyLock<crate::native_runtime::Hosts> =
     std::sync::LazyLock::new(Default::default);
 

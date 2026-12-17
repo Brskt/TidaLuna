@@ -51,6 +51,7 @@ fn spawn(script: &'static str, name: &str, limits: Limits, on_gone: OnGone) -> A
         &bun(),
         script,
         owner(name),
+        Reach::Network,
         limits,
         on_gone,
     )
@@ -118,7 +119,13 @@ fn die_runs_the_exit_callback_once() {
 async fn a_line_past_the_bound_fails_only_what_it_was_for() {
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
     let (on_gone, _gone) = recorder();
-    let host = Arc::new(Host::new(owner("Big"), stdin_tx, None, on_gone));
+    let host = Arc::new(Host::new(
+        owner("Big"),
+        Reach::Nothing,
+        stdin_tx,
+        None,
+        on_gone,
+    ));
     let waiter = |id: &str| {
         let (tx, rx) = tokio::sync::oneshot::channel();
         host.live()

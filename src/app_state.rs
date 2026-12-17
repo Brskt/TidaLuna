@@ -863,7 +863,7 @@ pub(crate) fn context_ready() -> bool {
 /// loop closes the remaining windows; plugin work still running finds no ticket, writes nothing.
 pub(crate) fn quit_loop() {
     crate::platform::quit::begin_winding();
-    crate::state::NATIVE_HOSTS.stop_all(crate::native_runtime::Retired::AppExit);
+    crate::state::NATIVE_HOSTS.close();
     with_state(|s| {
         s.end_music_for_quit();
         s.end_page_plugins();

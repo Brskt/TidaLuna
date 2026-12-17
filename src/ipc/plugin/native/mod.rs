@@ -2,7 +2,7 @@ use super::trust_prompt::Prompts;
 use super::uninstall::CleanupScope;
 use super::{ipc_callback_err, ipc_callback_ok};
 use crate::app_state::{IpcCallback, IpcMessage};
-use crate::native_runtime::Retired;
+use crate::native_runtime::{Reach, Retired};
 use crate::plugins::name::PluginName;
 use crate::state::NATIVE_HOSTS;
 
@@ -112,16 +112,16 @@ static NEXT_ENTRY_EPOCH: AtomicU64 = AtomicU64::new(1);
 struct ModuleEntry {
     /// Which incarnation of the entry this is. Never reused, unlike the module name.
     epoch: u64,
-    /// The plugin whose process runs this module, as admitted at reservation.
+    /// The plugin this module belongs to, as admitted at reservation.
     owner: PluginName,
     /// Attempts in flight for this module. The entry outlives every one of them; no attempt can
     /// retire a module another is still acquiring.
     in_flight: usize,
     /// The channel once Bun has answered, `None` while the module is only being acquired.
     channel: Option<Channel>,
-    /// Bun was sent this module's code. Leaving the ledger with it set takes the module down in Bun
-    /// too: nothing else would reach or unload it there.
-    loaded: bool,
+    /// The process that was sent this module's code. Leaving the ledger with it set takes the module
+    /// down there too; nothing else would reach or unload it.
+    loaded: Option<Reach>,
 }
 
 impl ModuleEntry {
@@ -131,7 +131,7 @@ impl ModuleEntry {
             owner,
             in_flight: 0,
             channel: None,
-            loaded: false,
+            loaded: None,
         }
     }
 }
@@ -232,32 +232,44 @@ impl PendingRegistration {
         &self.module
     }
 
-    /// Run `send` under the ledger's lock, only while this attempt's entry is still the ledger's.
-    /// An uninstall removes the entry and stops the plugin's process under that lock: a send lands
-    /// ahead of the stop or is refused, never after it to load a module just taken down.
-    fn send_if_current<T>(&self, send: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    /// Run `act` under the ledger's lock, only while this attempt's entry is still the ledger's. An
+    /// uninstall removes the entry and stops the plugin's processes under that lock. What `act`
+    /// starts or sends lands ahead of the stop or is refused, never after it.
+    fn while_current<T>(
+        &self,
+        act: impl FnOnce(&mut ModuleEntry) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = modules
+        let entry = modules
             .get_mut(&self.module)
             .filter(|entry| entry.epoch == self.epoch)
-        else {
-            return Err("registerNative: the plugin was uninstalled".to_string());
-        };
-        let sent = send()?;
-        entry.loaded = true;
-        Ok(sent)
+            .ok_or_else(|| "registerNative: the plugin was uninstalled".to_string())?;
+        act(entry)
+    }
+
+    /// Sends the module's code to the process of `reach`. A module an earlier attempt loaded in the
+    /// other one is unloaded there, where no channel reaches it any more.
+    fn send_if_current<T>(
+        &self,
+        reach: Reach,
+        send: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.while_current(|entry| {
+            let sent = send()?;
+            if let Some(left) = entry.loaded.replace(reach).filter(|left| *left != reach) {
+                unload_in_child(&self.owner, left, &self.module);
+            }
+            Ok(sent)
+        })
     }
 
     /// The channel token of this attempt's module, minted only while the entry is still the one it
     /// reserved: an uninstall or a reinstall between the check of the load and here took it, and a
     /// token put back would reach a module Bun already unloaded, or the reinstall's own.
     fn mint(&self, code_hash: &str) -> Result<String, String> {
-        let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = modules
-            .get_mut(&self.module)
-            .filter(|entry| entry.epoch == self.epoch)
-            .ok_or_else(|| "registerNative: the plugin was uninstalled".to_string())?;
-        channel_token(entry, code_hash).ok_or_else(|| "RNG unavailable".to_string())
+        self.while_current(|entry| {
+            channel_token(entry, code_hash).ok_or_else(|| "RNG unavailable".to_string())
+        })
     }
 }
 
@@ -268,16 +280,16 @@ impl Drop for PendingRegistration {
         let released = release(&mut modules, &self.module, self.epoch, &self.owner);
         if released.owner_left {
             NATIVE_HOSTS.stop(&self.owner, Retired::Left);
-        } else if released.unload {
-            unload_in_child(&self.owner, &self.module);
+        } else if let Some(reach) = released.unload {
+            unload_in_child(&self.owner, reach, &self.module);
         }
     }
 }
 
 struct Released {
-    /// The entry left with Bun holding its code: the caller unloads it there.
-    unload: bool,
-    /// The owner holds no entry any more: its process has nothing left to run.
+    /// The entry left with this process holding its code: the caller unloads it there.
+    unload: Option<Reach>,
+    /// The owner holds no entry any more: its processes have nothing left to run.
     owner_left: bool,
 }
 
@@ -297,15 +309,15 @@ fn release(
     // one whose own attempts would otherwise be miscounted here.
     let Some(entry) = modules.get_mut(module).filter(|entry| entry.epoch == epoch) else {
         return Released {
-            unload: false,
+            unload: None,
             owner_left: owner_left(modules),
         };
     };
     entry.in_flight = entry.in_flight.saturating_sub(1);
     let unload = if entry.in_flight > 0 || entry.channel.is_some() {
-        false
+        None
     } else {
-        modules.remove(module).is_some_and(|entry| entry.loaded)
+        modules.remove(module).and_then(|entry| entry.loaded)
     };
     Released {
         unload,
@@ -343,6 +355,8 @@ enum Refused {
 struct CallSlot {
     module: String,
     owner: PluginName,
+    /// The process that runs the module.
+    reach: Reach,
     epoch: u64,
     token: String,
 }
@@ -356,11 +370,12 @@ impl CallSlot {
             return Err(Refused::UnknownChannel);
         }
         let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        let (module, epoch, owner, channel) = modules
+        let (module, epoch, owner, reach, channel) = modules
             .iter_mut()
             .find_map(|(module, entry)| {
                 let channel = entry.channel.as_mut().filter(|c| c.token == token)?;
-                Some((module, entry.epoch, entry.owner.clone(), channel))
+                let reach = entry.loaded?;
+                Some((module, entry.epoch, entry.owner.clone(), reach, channel))
             })
             .ok_or(Refused::UnknownChannel)?;
         if !admits_call(channel.calls) {
@@ -370,6 +385,7 @@ impl CallSlot {
         Ok(Self {
             module: module.clone(),
             owner,
+            reach,
             epoch,
             token: token.to_string(),
         })
@@ -450,7 +466,7 @@ fn prompt_ended_unanswered(callback: &IpcCallback, module: &str, dependency: &st
 
 /// Drop a plugin's channel tokens on uninstall: a leftover renderer closure would keep invoking
 /// exports whose grants were just withdrawn. Not on disable, where the cleanup handler still runs.
-/// Also ends the plugin's process, or its modules would live on (ordering: `send_if_current`).
+/// Also ends the plugin's processes, or its modules would live on (ordering: `while_current`).
 pub(super) fn clear_native_channels(scope: &CleanupScope) {
     let mut modules = NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
     remove_scope(&mut modules, scope);
@@ -479,11 +495,12 @@ fn remove_scope(modules: &mut HashMap<String, ModuleEntry>, scope: &CleanupScope
     }
 }
 
-/// Ask the owner's process to unload one module. Nothing awaits the answer: the entry has left the
-/// ledger already.
-fn unload_in_child(owner: &PluginName, module: &str) {
+/// Ask one process of the owner to unload one module. Nothing awaits the answer, the ledger no
+/// longer placing the module there.
+fn unload_in_child(owner: &PluginName, reach: Reach, module: &str) {
     if let Err(e) = NATIVE_HOSTS.send(
         owner,
+        reach,
         serde_json::json!({ "type": "cleanup", "name": module }),
     ) {
         crate::verr!("[NATIVE] Could not unload '{module}' from Bun: {e}");
@@ -534,7 +551,7 @@ pub(super) fn handle_native_call(msg: &IpcMessage, callback: IpcCallback) {
         "fn": export_name,
         "args": call_args,
     });
-    let rx = match NATIVE_HOSTS.send(&slot.owner, cmd) {
+    let rx = match NATIVE_HOSTS.send(&slot.owner, slot.reach, cmd) {
         Ok(rx) => rx,
         Err(e) => {
             ipc_callback_err(&callback, 500, &e);

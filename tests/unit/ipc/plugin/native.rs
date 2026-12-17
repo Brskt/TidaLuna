@@ -32,13 +32,14 @@ fn a_plugin_cannot_hold_unlimited_modules() {
 // test owns its module names: issuing supersedes the previous entry for a name, which is right in
 // production and evicts a neighbour's token here.
 
-/// The token a registration of `module` gets: reserved, then minted under that reservation.
+/// The token a registration of `module` gets: reserved, sent, then minted under that reservation.
 fn minted(module: &str, hash: &str) -> String {
     let plugin = owner(module.split_once('/').map_or(module, |(plugin, _)| plugin));
-    PendingRegistration::reserve(module, &plugin)
-        .expect("under the bound")
-        .mint(hash)
-        .expect("entropy available")
+    let reservation = PendingRegistration::reserve(module, &plugin).expect("under the bound");
+    reservation
+        .send_if_current(Reach::Nothing, || Ok(()))
+        .expect("a current entry");
+    reservation.mint(hash).expect("entropy available")
 }
 
 /// The module a call on `token` reaches, through the call path itself.
@@ -298,17 +299,22 @@ fn an_attempt_that_loaded_a_module_but_got_no_channel_unloads_it_as_it_goes() {
     let module = "Orphan/x.native.ts";
     let loaded = |in_flight: usize, with_channel: bool| {
         let mut entry = entry_with(in_flight, with_channel);
-        entry.loaded = true;
+        entry.loaded = Some(Reach::Network);
         entry
     };
     for (what, entry, unloads, kept) in [
-        ("sent to Bun, no channel", loaded(1, false), true, false),
-        ("never sent to Bun", entry_with(1, false), false, false),
-        ("a channel came of it", loaded(1, true), false, true),
+        (
+            "sent to Bun, no channel",
+            loaded(1, false),
+            Some(Reach::Network),
+            false,
+        ),
+        ("never sent to Bun", entry_with(1, false), None, false),
+        ("a channel came of it", loaded(1, true), None, true),
         (
             "another attempt still holds it",
             loaded(2, false),
-            false,
+            None,
             true,
         ),
     ] {
@@ -331,7 +337,7 @@ fn a_stale_release_still_reports_the_owner_gone() {
     let epoch = stale.epoch;
     let mut modules: HashMap<String, ModuleEntry> = HashMap::new();
     let r = release(&mut modules, "Stale/x.native.ts", epoch, &owner("Stale"));
-    assert!(!r.unload);
+    assert!(r.unload.is_none());
     assert!(
         r.owner_left,
         "no entry left for the owner: its process must go"
@@ -356,13 +362,32 @@ fn a_module_counts_as_loaded_once_its_register_is_queued() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(module)
-            .is_some_and(|entry| entry.loaded)
+            .and_then(|entry| entry.loaded)
     };
 
-    assert!(!loaded(), "a reservation alone marked the module loaded");
-    assert_eq!(reservation.send_if_current(|| Ok(1)), Ok(1));
-    assert!(loaded(), "a queued register left the module unmarked");
+    assert_eq!(loaded(), None, "a reservation alone marked the module");
+    assert_eq!(reservation.send_if_current(Reach::Nothing, || Ok(1)), Ok(1));
+    assert_eq!(loaded(), Some(Reach::Nothing));
     drop(reservation);
+}
+
+/// A network grant given while a module loads sends it to the other process. What it started in the
+/// first one would run on there, with no channel left to reach it.
+#[test]
+fn a_module_sent_to_the_other_process_is_unloaded_from_the_first() {
+    let plugin = owner("Moves");
+    let (host, mut sent) = crate::native_runtime::Host::recording(plugin.clone(), Reach::Nothing);
+    NATIVE_HOSTS
+        .ensure(&plugin, Reach::Nothing, move || Ok(host))
+        .expect("the table takes the host");
+    let reservation = PendingRegistration::reserve("Moves/x.native.ts", &plugin).unwrap();
+
+    for reach in [Reach::Nothing, Reach::Network] {
+        reservation.send_if_current(reach, || Ok(())).unwrap();
+    }
+
+    let line: serde_json::Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+    assert_eq!(line["type"], "cleanup");
 }
 
 /// An uninstall must stop the plugin's process; otherwise its modules would keep running.
@@ -371,7 +396,7 @@ fn uninstalling_stops_the_plugins_process() {
     let host = crate::native_runtime::Host::detached(owner("Unload"), std::sync::Arc::new(|_| {}));
     let held = host.clone();
     NATIVE_HOSTS
-        .ensure(&owner("Unload"), move || Ok(held))
+        .ensure(&owner("Unload"), Reach::Network, move || Ok(held))
         .expect("the table takes the host");
 
     clear_native_channels(&CleanupScope::Plugin(owner("Unload")));
@@ -382,6 +407,21 @@ fn uninstalling_stops_the_plugins_process() {
     );
 }
 
+/// A process that dies takes every channel of its plugin: the other one would run on unreachable.
+#[test]
+fn the_death_of_one_process_ends_the_other() {
+    let plugin = owner("Sibling");
+    let other = crate::native_runtime::Host::detached(plugin.clone(), std::sync::Arc::new(|_| {}));
+    let held = other.clone();
+    NATIVE_HOSTS
+        .ensure(&plugin, Reach::Network, move || Ok(held))
+        .expect("the table takes the host");
+
+    gone::host_gone(plugin, crate::native_runtime::Gone::Exited);
+
+    assert!(!other.is_live());
+}
+
 /// The trust dialog can sit open past an uninstall; its retry would then write a register line for
 /// a plugin that is gone. Refused here, and nothing is sent.
 #[test]
@@ -389,17 +429,20 @@ fn a_register_admitted_before_an_uninstall_is_not_sent_after_it() {
     let reservation =
         PendingRegistration::reserve("LateRegister/x.native.ts", &owner("LateRegister"))
             .expect("admitted");
-    assert_eq!(reservation.send_if_current(|| Ok(1)), Ok(1));
+    assert_eq!(reservation.while_current(|_| Ok(1)), Ok(1));
 
     clear_native_channels(&CleanupScope::Plugin(owner("LateRegister")));
 
-    let mut sent = false;
-    let refused = reservation.send_if_current(|| {
-        sent = true;
+    let mut acted = false;
+    let refused = reservation.while_current(|_| {
+        acted = true;
         Ok(())
     });
     assert!(refused.is_err());
-    assert!(!sent, "no line reaches the child for a cleared entry");
+    assert!(
+        !acted,
+        "a cleared entry starts no process and sends no line"
+    );
 }
 
 /// A reinstall makes a new entry under the old name. An attempt admitted for the old one must
@@ -411,8 +454,8 @@ fn a_reinstall_is_not_taken_for_the_attempt_that_preceded_it() {
     clear_native_channels(&CleanupScope::Plugin(owner("Reinstall")));
     let fresh = PendingRegistration::reserve(name, &owner("Reinstall")).expect("admitted");
 
-    assert!(stale.send_if_current(|| Ok(())).is_err());
-    assert!(fresh.send_if_current(|| Ok(())).is_ok());
+    assert!(stale.while_current(|_| Ok(())).is_err());
+    assert!(fresh.while_current(|_| Ok(())).is_ok());
 
     drop(stale);
     let held = NATIVE_MODULES

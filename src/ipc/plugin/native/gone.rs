@@ -1,7 +1,7 @@
 //! A plugin's Bun process ended without being asked to. Its modules went with it: nothing it
 //! registered can be reached or unloaded any more, and its loads in the page are given up.
 
-use super::{CleanupScope, NATIVE_MODULES, clear_pending_trust, remove_scope};
+use super::{CleanupScope, clear_native_channels, clear_pending_trust};
 use crate::app_state::with_state;
 use crate::ipc::plugin::{inject, jsrt};
 use crate::native_runtime::Gone;
@@ -9,17 +9,15 @@ use crate::plugins::name::PluginName;
 
 /// Called once by the host, with none of its locks held. The registry goes first, in-flight
 /// entries included: an attempt that reserved one can then send no register and mint no channel.
-/// Then the open trust prompts are abandoned as the system does, and the loads are given up.
+/// The plugin's other process goes with it, with no channel left to reach its modules. Then the open
+/// trust prompts are abandoned as the system does, and the loads are given up.
 pub(super) fn host_gone(owner: PluginName, why: Gone) {
     crate::vprintln!(
         "[NATIVE] Dropping the channels of '{}': its process ended ({why:?})",
         owner.as_str()
     );
     let scope = CleanupScope::Plugin(owner.clone());
-    remove_scope(
-        &mut NATIVE_MODULES.lock().unwrap_or_else(|e| e.into_inner()),
-        &scope,
-    );
+    clear_native_channels(&scope);
     clear_pending_trust(&scope);
 
     // Named now, at the death: a load marked while the pass lock is awaited is a healthy reload.

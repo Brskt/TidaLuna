@@ -6,7 +6,11 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 
-use super::{TRUST_ROWS, refuse_whole_rows, refused_module, row_modules, trust_module, trust_row};
+use super::{
+    NETWORK_MODULES, TRUST_ROWS, refuse_whole_rows, refused_module, row_modules, trust_module,
+    trust_row,
+};
+use crate::native_runtime::Reach;
 
 /// Where one row stands.
 #[derive(Debug, PartialEq, Eq)]
@@ -92,6 +96,16 @@ impl TrustGrants {
                 self.0.insert((*module).to_string(), granted);
             }
         }
+    }
+
+    /// The process that may run this module: the one with the network as soon as a network module is
+    /// allowed. No other row asks the OS for anything.
+    pub(super) fn reach(&self) -> Reach {
+        Reach::for_network(
+            NETWORK_MODULES
+                .iter()
+                .any(|m| self.0.get(*m) == Some(&true)),
+        )
     }
 
     /// What Bun's gate is handed: `null` when nothing was decided.

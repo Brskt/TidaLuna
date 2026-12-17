@@ -5,12 +5,12 @@
 //! Here we spawn a Bun child process and communicate via JSON lines on stdin/stdout.
 //!
 //! Lifecycle:
-//!   1. A plugin's first `__Luna.registerNative` IPC -> spawn its own Bun (`NATIVE_HOSTS`)
+//!   1. A plugin's `__Luna.registerNative` IPC -> spawn its Bun, one per `Reach` (`NATIVE_HOSTS`)
 //!   2. Send `register` command with module code -> Bun evals, returns export names
 //!   3. Plugin calls `__LunaNative.{name}` IPC -> `call` command to Bun -> result back
-//!   4. App exit -> tokio runtime dropped -> the task holding the child is dropped ->
-//!      kill_on_drop ends the process
+//!   4. App exit -> `NATIVE_HOSTS.close()` ends every process and starts none after
 
+mod barrier;
 mod ending;
 mod host;
 mod hosts;
@@ -19,6 +19,7 @@ mod net_fetch;
 mod pulse;
 pub(crate) mod trust;
 
+pub(crate) use barrier::Reach;
 pub(crate) use ending::{Gone, Retired};
 pub(crate) use host::Host;
 pub(crate) use hosts::Hosts;

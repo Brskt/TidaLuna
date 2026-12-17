@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use super::barrier::Reach;
 use super::ending::{Gone, Retired};
 use super::find_binary;
 use super::live::{Fate, Live, Rx, Waiting};
@@ -45,6 +46,7 @@ impl Tail {
 
 pub(crate) struct Host {
     owner: PluginName,
+    reach: Reach,
     live: Mutex<Live>,
     stdin_tx: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
@@ -75,12 +77,14 @@ impl Host {
 
     fn new(
         owner: PluginName,
+        reach: Reach,
         stdin_tx: mpsc::UnboundedSender<String>,
         kill: Option<oneshot::Sender<()>>,
         on_gone: OnGone,
     ) -> Self {
         Self {
             owner,
+            reach,
             live: Mutex::new(Live::open()),
             stdin_tx,
             next_id: AtomicU64::new(1),
@@ -99,6 +103,7 @@ impl Host {
         rt: &tokio::runtime::Handle,
         host_script: &'static str,
         owner: PluginName,
+        reach: Reach,
         on_gone: OnGone,
     ) -> anyhow::Result<Arc<Self>> {
         let exe_dir = std::env::current_exe()
@@ -113,14 +118,26 @@ impl Host {
                     "Bun binary not found beside the app. Native plugin modules require the bundled Bun."
                 )
             })?;
-        Self::spawn_with(rt, &bun_path, host_script, owner, Limits::DEFAULT, on_gone)
+        Self::spawn_with(
+            rt,
+            &bun_path,
+            host_script,
+            owner,
+            reach,
+            Limits::DEFAULT,
+            on_gone,
+        )
     }
 
+    /// Runs on a worker thread of the runtime. On Linux, `--no-orphans` ends Bun with the thread
+    /// that spawned it. One from `spawn_blocking` or `block_in_place` retires when idle and would
+    /// take a running plugin with it.
     pub(crate) fn spawn_with(
         rt: &tokio::runtime::Handle,
         bun_path: &Path,
         host_script: &'static str,
         owner: PluginName,
+        reach: Reach,
         limits: Limits,
         on_gone: OnGone,
     ) -> anyhow::Result<Arc<Self>> {
@@ -168,14 +185,9 @@ impl Host {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        // Enter the runtime: on Unix the spawn registers the piped fds and SIGCHLD with its
-        // drivers, and callers come from the CEF UI thread, which has no runtime context.
-        // `--no-orphans` ties Bun to the spawning thread on Linux (PR_SET_PDEATHSIG is per thread).
-        let mut child = {
-            let _guard = rt.enter();
-            cmd.spawn()
-                .map_err(|e| anyhow::anyhow!("Failed to spawn Bun: {e}"))?
-        };
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Failed to spawn Bun: {e}"))?;
 
         let stdout = child.stdout.take().expect("stdout captured");
         let stderr = child.stderr.take().expect("stderr captured");
@@ -183,7 +195,7 @@ impl Host {
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
-        let host = Arc::new(Self::new(owner, stdin_tx, Some(kill_tx), on_gone));
+        let host = Arc::new(Self::new(owner, reach, stdin_tx, Some(kill_tx), on_gone));
 
         let tail = rt.spawn(relay_stderr(stderr, host.owner.clone()));
 
@@ -310,6 +322,10 @@ impl Host {
         &self.owner
     }
 
+    pub(crate) fn reach(&self) -> Reach {
+        self.reach
+    }
+
     pub(super) fn client(&self, redirect: RedirectMode) -> reqwest::Client {
         self.clients.get_or_init(Clients::new).for_mode(redirect)
     }
@@ -380,7 +396,18 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn detached(owner: PluginName, on_gone: OnGone) -> Arc<Self> {
         let (stdin_tx, _) = mpsc::unbounded_channel();
-        Arc::new(Self::new(owner, stdin_tx, None, on_gone))
+        Arc::new(Self::new(owner, Reach::Nothing, stdin_tx, None, on_gone))
+    }
+
+    /// A host with no process behind it, and the lines it is sent.
+    #[cfg(test)]
+    pub(crate) fn recording(
+        owner: PluginName,
+        reach: Reach,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+        let (stdin_tx, lines) = mpsc::unbounded_channel();
+        let host = Self::new(owner, reach, stdin_tx, None, Arc::new(|_| {}));
+        (Arc::new(host), lines)
     }
 
     /// Synchronous (safe under a lock): the caller awaits the returned receiver outside it.

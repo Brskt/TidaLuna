@@ -57,6 +57,23 @@ fn a_stored_name_outside_the_rows_only_narrows_the_grants() {
     }
 }
 
+/// Only a granted network module opens the network: any other row doing it would open it without
+/// the user having been asked.
+#[test]
+fn only_a_granted_network_module_reaches_the_network() {
+    for (stored, network) in [
+        (&[("fs", true), ("os", true), ("dgram", true)][..], false),
+        (&[("net", false), ("http", true)], false),
+        (&[("https", true)], true),
+    ] {
+        assert_eq!(
+            grants(stored).reach(),
+            Reach::for_network(network),
+            "{stored:?}"
+        );
+    }
+}
+
 /// Two `registerNative` of one module with different code open two dialogs on `fs`: refused in the
 /// first, an allow in the second must not replace the refusal.
 #[test]
