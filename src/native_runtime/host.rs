@@ -469,9 +469,20 @@ async fn read_replies<R: AsyncBufRead + Unpin>(stdout: R, host: Arc<Host>, max: 
         };
         host.pulse().heard(Instant::now());
 
+        let kind = parsed.get("type").and_then(|t| t.as_str());
+        // The app serves these with the rights of the user. A plugin can write such a line itself,
+        // past the trust gate of the host script.
+        if host.reach() != Reach::Network && kind.is_some_and(|kind| kind.starts_with("net.")) {
+            crate::vprintln!(
+                "[NATIVE] The Bun process of '{}' asked the app for the network it was not granted",
+                host.owner().as_str()
+            );
+            continue;
+        }
+
         // Child-initiated egress request: dispatch off the read loop; the
         // HTTP round-trip never blocks other responses.
-        match parsed.get("type").and_then(|t| t.as_str()) {
+        match kind {
             Some("net.fetch") => {
                 net_fetch::dispatch(parsed, host.clone());
                 continue;

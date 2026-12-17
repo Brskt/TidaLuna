@@ -44,6 +44,11 @@ impl Live {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_fetches(&self) -> bool {
+        !self.fetches.is_empty()
+    }
+
     pub(crate) fn insert_fetch(&mut self, key: String, token: CancellationToken) {
         self.fetches.insert(key, token);
     }

@@ -157,6 +157,33 @@ async fn a_line_past_the_bound_fails_only_what_it_was_for() {
     assert_eq!(refused["ok"], false);
 }
 
+// The app acts with the rights of the user. A plugin that was not granted the network would reach
+// any server by asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_without_the_network_is_served_none_of_it() {
+    // Takes connections and answers none of them: a fetch that is served stays.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    for (reach, served) in [(Reach::Nothing, false), (Reach::Network, true)] {
+        let (host, _lines) = Host::recording(owner("Asks"), reach);
+        let (tx, read) = oneshot::channel();
+        host.live()
+            .insert_pending("1".to_string(), Waiting { tx })
+            .unwrap();
+        let asks = format!(
+            "{}\n{}\n",
+            json!({ "type": "net.fetch", "reqId": 1, "url": url }),
+            json!({ "id": "1" }),
+        );
+        let (mut stdout, app) = tokio::io::duplex(asks.len());
+        tokio::spawn(read_replies(BufReader::new(app), host.clone(), 1 << 10));
+        stdout.write_all(asks.as_bytes()).await.unwrap();
+        let _ = read.await.expect("the lines are read");
+
+        assert_eq!(host.live().has_fetches(), served, "{reach:?}");
+    }
+}
+
 // The plugin writes stderr: what is kept of it for the death report must stay bounded.
 #[test]
 fn the_stderr_tail_keeps_only_the_last_lines_and_trims_each() {

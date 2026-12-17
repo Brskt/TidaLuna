@@ -1,7 +1,8 @@
 //! net.fetch RPC: the Bun child emits a net.fetch line on stdout; we HTTP it via
-//! reqwest and write net.fetch.result back. Auth is the cjs trust gate. Each plugin's
-//! process holds its own client pair (follow + no-redirect) over one jar; cookies can't
-//! link plugins. In-flight fetches are tracked by reqId for net.fetch.cancel to drop one.
+//! reqwest and write net.fetch.result back. `read_replies` drops the line of a process that
+//! was not granted the network. Each plugin's process holds its own client pair (follow +
+//! no-redirect) over one jar; cookies can't link plugins. In-flight fetches are tracked by
+//! reqId for net.fetch.cancel to drop one.
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
