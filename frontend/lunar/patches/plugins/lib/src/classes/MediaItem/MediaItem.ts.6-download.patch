@@ -1,0 +1,14 @@
+Host: Rust writes the file of a DASH track as an MP4, lossless or not.
+
+--- a/plugins/lib/src/classes/MediaItem/MediaItem.ts
++++ b/plugins/lib/src/classes/MediaItem/MediaItem.ts
+@@ -500,8 +500,7 @@ export class MediaItem extends ContentBase {
+ 		if (!playbackInfo) throw new Error(`Track ${this.id} is not available`);
+ 		switch (playbackInfo.manifestMimeType) {
+ 			case "application/dash+xml":
+-				// Lossless DASH streams carry FLAC in MP4, which is remuxed into a native FLAC file
+-				return playbackInfo.manifest.tracks.audios[0]?.codec === "FLAC" ? "flac" : "m4a";
++				return "m4a";
+ 			case "application/vnd.tidal.bts":
+ 				return "flac";
+ 			default: {

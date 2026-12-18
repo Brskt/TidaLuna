@@ -34,7 +34,9 @@ mock.module("../src/ipc", () => ({
 			const nth = String(args[0]).replace("dash-", "");
 			return { initUrl: `https://cdn/init-${nth}.mp4`, segmentUrls: [`https://cdn/seg-${nth}.mp4`], codec: "mp4a.40.2" };
 		}
-		if (channel === "plugin.download") downloads.push(JSON.parse(args[0]));
+		if (channel !== "plugin.download") return;
+		downloads.push(JSON.parse(args[0]));
+		return "/music/a_b.m4a";
 	},
 }));
 
@@ -88,10 +90,20 @@ test("a download after the format ask hands Rust freshly signed urls", async () 
 // The tracks endpoint answers a video's id with a 500: a video's format questions never reach it.
 test("a video's format questions send no track playbackinfo", async () => {
 	const id = String(++nextId);
-	const item = new MediaItem(id, { type: "video", item: { id: Number(id), title: "v" } } as any, "track", {} as any);
+	const item = new MediaItem(id, { type: "video", item: { id: Number(id), title: "v" } } as any, "video", {} as any);
 	// Rust's last track format is on the page.
 	(window as any).__LUNAR_MEDIA_FORMAT__ = { sampleRate: 44100 };
 	expect(await item.updateFormat()).toBeUndefined();
 	expect(await item.playbackInfo()).toBeUndefined();
 	expect(requests).toEqual([]);
+});
+
+test("a download answers the path Rust wrote, not the one it was asked for", async () => {
+	expect(await freshItem().item.download("/music/a?b.m4a", "HIGH")).toBe("/music/a_b.m4a");
+});
+
+// Rust writes the MP4 it remuxed: named `.flac`, players refuse the file.
+test("a lossless DASH track is named for the MP4 it is written as", async () => {
+	codecs = "flac";
+	expect(await freshItem().item.fileExtension("HI_RES_LOSSLESS")).toBe("m4a");
 });

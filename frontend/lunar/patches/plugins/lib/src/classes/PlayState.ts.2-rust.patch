@@ -1,0 +1,79 @@
+Host: Rust plays, and neither its states nor the announcement of a track waits for the other. A play is counted for the
+track Rust held, not for the one announced when it ends.
+
+--- a/plugins/lib/src/classes/PlayState.ts
++++ b/plugins/lib/src/classes/PlayState.ts
+@@ -31,13 +31,27 @@ export class PlayState {
+ 	// Where the open play is counted from. `lastPlayStart` is the epoch plugins read, and the wall clock can
+ 	// step back: this one is monotonic.
+ 	private static playStartMono?: number;
++	// The track Rust held when the open play began, as the bridge names it. `undefined` when Rust named
++	// none: the play then counts for the announced track.
++	private static playedProduct?: string;
++	// Time played on tracks that are not the announced one: the next, whose `active` came before its
++	// announcement, and the last, whose `paused` comes after the next one's.
++	private static readonly otherPlaytime = new Map<string, number>();
++
++	private static heldProduct(): string | undefined {
++		const held = (globalThis as { __LUNAR_RUST_PRODUCT_ID__?: unknown }).__LUNAR_RUST_PRODUCT_ID__;
++		return typeof held === "string" ? held : undefined;
++	}
+ 
+ 	/** Counts what the open play lasted, and starts counting again from now */
+ 	private static countOpenPlay(): void {
+ 		if (this.playStartMono === undefined) return;
+ 		const now = performance.now();
+-		this.cumulativePlaytime += now - this.playStartMono;
++		const elapsed = now - this.playStartMono;
+ 		this.playStartMono = now;
++		const product = this.playedProduct;
++		if (product === undefined || this.currentMediaItem === undefined || product === String(this.currentMediaItem.id)) this.cumulativePlaytime += elapsed;
++		else this.otherPlaytime.set(product, (this.otherPlaytime.get(product) ?? 0) + elapsed);
+ 	}
+ 
+ 	private static readonly trace: Tracer = libTrace.withSource(".PlayState").trace;
+@@ -183,14 +197,19 @@ export class PlayState {
+ 		redux.intercept("playbackControls/SET_PLAYBACK_STATE", unloads, (state) => {
+ 			switch (state) {
+ 				case "PLAYING": {
++					// A play still open has nobody to close it when a self-load is replaced by another
++					// (no pause is sent), and Rust reports `active` twice for one start.
++					this.countOpenPlay();
+ 					this.lastPlayStart = Date.now();
+ 					this.playStartMono = performance.now();
++					this.playedProduct = this.heldProduct();
+ 					break;
+ 				}
+ 				default: {
+ 					this.countOpenPlay();
+ 					delete this.lastPlayStart;
+ 					delete this.playStartMono;
++					delete this.playedProduct;
+ 				}
+ 			}
+ 		});
+@@ -227,8 +246,23 @@ export class PlayState {
+ 			if (this.currentMediaItem !== undefined) {
+ 				checkAndScrobble(this.currentMediaItem);
+ 			}
++			const left = this.currentMediaItem === undefined ? undefined : String(this.currentMediaItem.id);
++			const announced = String(mediaItem.id);
+ 			this.currentMediaItem = mediaItem;
+-			this.cumulativePlaytime = 0;
++			// The announced track starts from what was played on it before its announcement. With no track
++			// announced before, nothing could have been counted for another one: the count is this one's.
++			this.cumulativePlaytime = this.otherPlaytime.get(announced) ?? (left === undefined ? this.cumulativePlaytime : 0);
++			for (const product of this.otherPlaytime.keys()) {
++				if (product !== this.playedProduct) this.otherPlaytime.delete(product);
++			}
++			this.otherPlaytime.delete(announced);
++			// A play still open on the track just left counts for nothing now: that track's count is settled,
++			// and the pause that closes it can arrive after this announcement.
++			if (left !== undefined && left !== announced && this.playedProduct === left) {
++				delete this.lastPlayStart;
++				delete this.playStartMono;
++				delete this.playedProduct;
++			}
+ 			hasScrobbledCurrent = false;
+ 		});
+ 

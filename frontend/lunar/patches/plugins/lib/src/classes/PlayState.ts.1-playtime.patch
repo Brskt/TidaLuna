@@ -1,0 +1,57 @@
+Global: the playtime is counted on the wall clock, which can step back, and a track reached without a pause is also
+counted the time of the one before it.
+
+--- a/plugins/lib/src/classes/PlayState.ts
++++ b/plugins/lib/src/classes/PlayState.ts
+@@ -28,6 +28,17 @@ export class PlayState {
+ 	 * The time the last track started playing epoch ms
+ 	 */
+ 	public static lastPlayStart?: number;
++	// Where the open play is counted from. `lastPlayStart` is the epoch plugins read, and the wall clock can
++	// step back: this one is monotonic.
++	private static playStartMono?: number;
++
++	/** Counts what the open play lasted, and starts counting again from now */
++	private static countOpenPlay(): void {
++		if (this.playStartMono === undefined) return;
++		const now = performance.now();
++		this.cumulativePlaytime += now - this.playStartMono;
++		this.playStartMono = now;
++	}
+ 
+ 	private static readonly trace: Tracer = libTrace.withSource(".PlayState").trace;
+ 	private static playerModule: { activePlayer: { currentTime: number } } | VoidLike;
+@@ -173,11 +184,13 @@ export class PlayState {
+ 			switch (state) {
+ 				case "PLAYING": {
+ 					this.lastPlayStart = Date.now();
++					this.playStartMono = performance.now();
+ 					break;
+ 				}
+ 				default: {
+-					if (this.lastPlayStart !== undefined) this.cumulativePlaytime += Date.now() - this.lastPlayStart;
++					this.countOpenPlay();
+ 					delete this.lastPlayStart;
++					delete this.playStartMono;
+ 				}
+ 			}
+ 		});
+@@ -196,10 +209,6 @@ export class PlayState {
+ 			if (hasScrobbledCurrent) return false;
+ 			if (mediaItem.duration === undefined) return false;
+ 
+-			if (this.lastPlayStart !== undefined) {
+-				this.cumulativePlaytime += Date.now() - this.lastPlayStart;
+-			}
+-
+ 			const longerThan4min = this.cumulativePlaytime >= this.MIN_SCROBBLE_DURATION;
+ 			const minPlayTime = mediaItem.duration * this.MIN_SCROBBLE_PERCENTAGE * 1000;
+ 			const moreThan50Percent = this.cumulativePlaytime >= minPlayTime;
+@@ -213,6 +222,7 @@ export class PlayState {
+ 		};
+ 
+ 		MediaItem.onMediaTransition(unloads, (mediaItem) => {
++			this.countOpenPlay();
+ 			// Scrobble the track we just finished (works for normal transitions AND repeat mode)
+ 			if (this.currentMediaItem !== undefined) {
+ 				checkAndScrobble(this.currentMediaItem);

@@ -10,7 +10,7 @@
 //! the user answered a save or folder dialog for it; otherwise this channel is a general file-write
 //! primitive.
 
-use super::{IpcCallback, ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
+use super::{IpcCallback, ipc_callback_err, ipc_callback_json, park_query, take_ipc_callback};
 use crate::app_state::IpcMessage;
 use crate::audio::flac_tags::NewBlocks;
 use crate::audio::mp4_tags;
@@ -145,7 +145,7 @@ pub(super) fn handle_download(msg: &IpcMessage, query_id: i64, callback: IpcCall
             return;
         };
         match outcome {
-            Ok(()) => ipc_callback_ok(&callback, "true"),
+            Ok(written) => ipc_callback_json(&callback, &written),
             Err(e) => ipc_callback_err(&callback, status_for(&e), &format!("{e:#}")),
         }
     });
@@ -177,10 +177,11 @@ const INTO_THE_HOME: &str = "destination is inside the home folder, reached by a
 /// What a plugin hears when it names a download for something other than audio.
 const NOT_AUDIO_NAME: &str = "destination must end in .flac or .m4a";
 
+/// Answers the path of the file, whose name `sanitized_destination` may have changed.
 async fn run(
     req: Request,
     guard: Option<&'static crate::platform::install_guard::Protected>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<std::path::PathBuf> {
     let dest = sanitized_destination(&req.path)?;
     // Auth and identity are matched, not spent; a failed fetch must not cost the user their answer.
     // A symlink swap of an ancestor between here and the rename is an accepted window: closing it
@@ -235,7 +236,7 @@ async fn run(
             // album finish instead of failing track by track.
             OnExisting::Skip => {
                 crate::vprintln!("[DOWNLOAD] Already present, keeping it: {}", dest.display());
-                return Ok(());
+                return Ok(dest);
             }
             // The OS prompts only for the name it was handed: a sanitised rename means the
             // answer confirmed nothing about the path actually being written.
@@ -318,7 +319,7 @@ async fn run(
     let shown = dest.display().to_string();
     let outcome = commit(
         staged.file,
-        dest,
+        dest.clone(),
         OnExisting::for_authorisation(&auth),
         before,
         guard,
@@ -336,7 +337,7 @@ async fn run(
             crate::vprintln!("[DOWNLOAD] Appeared during the download, keeping it: {shown}")
         }
     }
-    Ok(())
+    Ok(dest)
 }
 
 /// Enough to tell "still the file this run was authorised against" from "something else now": consent
