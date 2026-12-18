@@ -5,3 +5,5 @@ tests/unit/platform/sdk_storage/leveldb_*/** -text
 frontend/luna/** -text
 # Our patches name lines of those files, and our files are hashed beside them: kept as written.
 frontend/lunar/** -text
+# Dependency patches carry the hash of the lines they change: kept as written.
+frontend/patches/** -text

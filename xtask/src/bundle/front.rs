@@ -35,14 +35,17 @@ fn resolve_bun() -> Result<PathBuf, String> {
 }
 
 pub(super) fn build_front(project_root: &Path) -> Result<(), String> {
+    build_front_with(&resolve_bun()?, project_root)
+}
+
+fn build_front_with(bun: &Path, project_root: &Path) -> Result<(), String> {
     let front = project_root.join("frontend");
-    let bun = resolve_bun()?;
-    if !front.join("node_modules").exists() {
-        println!("Installing front dependencies...");
-        run_in(&bun, &["install"], &front)?;
-    }
+    // Also over an existing node_modules: one restored from a cache misses what the lock adds since,
+    // a dependency patch included. Bun downloads nothing a complete one already holds.
+    println!("Installing front dependencies...");
+    run_in(bun, &["install", "--frozen-lockfile"], &front)?;
     println!("Building the front...");
-    run_in(&bun, &["esbuild.config.ts"], &front)
+    run_in(bun, &["esbuild.config.ts"], &front)
 }
 
 /// Emptied first, then filled by allowlist. A missing file fails the bundle (the app would

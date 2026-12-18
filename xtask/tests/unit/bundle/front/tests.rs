@@ -42,3 +42,24 @@ fn copy_front_takes_every_early_runtime_script_the_build_produced() {
     assert!(new_one && known && bundle);
     assert!(!stale, "only the allowlist ships");
 }
+
+/// A `node_modules` restored from a cache misses a dependency patch the lock added since: without
+/// an install over it, the front builds without the patch and nothing fails.
+#[cfg(unix)]
+#[test]
+fn build_front_installs_over_an_existing_node_modules_before_building() {
+    let root = scratch("front-build");
+    std::fs::create_dir_all(root.join("frontend/node_modules")).unwrap();
+    let bun =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unit/bundle/front/fake-bun");
+
+    let built = super::build_front_with(&bun, &root);
+    let calls = std::fs::read_to_string(root.join("frontend/calls.log"));
+    let _ = std::fs::remove_dir_all(&root);
+
+    built.expect("builds");
+    assert_eq!(
+        calls.expect("bun ran in frontend/"),
+        "install --frozen-lockfile\nesbuild.config.ts\n"
+    );
+}

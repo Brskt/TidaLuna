@@ -32,5 +32,8 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "spitroast": "^2.2.0"
+  },
+  "patchedDependencies": {
+    "@inrixia/helpers@3.22.0": "patches/@inrixia%2Fhelpers@3.22.0.patch"
   }
 }

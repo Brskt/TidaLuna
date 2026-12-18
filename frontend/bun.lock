@@ -33,6 +33,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@inrixia/helpers@3.22.0": "patches/@inrixia%2Fhelpers@3.22.0.patch",
+  },
   "packages": {
     "@babel/code-frame": ["@babel/code-frame@7.29.17", "", { "dependencies": { "@babel/helper-validator-identifier": "^7.29.17", "js-tokens": "^4.0.0", "picocolors": "^1.1.1" } }, "sha512-IdlVpcDeoDATtN2cfmnVk0A4XJKhu7SlpGuSaiOFdko09YC1MD07WokWUSEdw5R2o4o8VObX2LzViQW6VXnzkA=="],
 

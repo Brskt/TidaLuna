@@ -1,0 +1,27 @@
+diff --git a/dist/class/Memo.js b/dist/class/Memo.js
+index d875d5ad4972dd48114b90689f6187a66a308e9e..e4c711f5aab26cd8f58619fcf49ede03a02fdf53 100644
+--- a/dist/class/Memo.js
++++ b/dist/class/Memo.js
+@@ -18,9 +18,8 @@ export const withCache = (generator, cache) => {
+         cache.set(args, newValue);
+         // Dont cache errored promises!
+         if (newValue instanceof Promise) {
+-            newValue?.catch((e) => {
++            newValue.catch(() => {
+                 cache.delete(args);
+-                throw e;
+             });
+         }
+         return newValue;
+@@ -48,10 +47,9 @@ export const memoizeArgless = (generator) => {
+         cacheSet = true;
+         // Dont cache errored promises!
+         if (cache instanceof Promise) {
+-            cache?.catch((e) => {
++            cache.catch(() => {
+                 cache = undefined;
+                 cacheSet = false;
+-                throw e;
+             });
+         }
+         return cache;

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for bun in build_front's test: records each call in the folder it runs in.
+echo "$*" >> calls.log
