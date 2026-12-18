@@ -1,0 +1,16 @@
+Global: a keyboard shortcut on Ctrl+Shift+T stopped the emergency switch-off of themes before it ran. It now listens in capture.
+
+--- a/plugins/ui/src/SettingsPage/Storage.tsx
++++ b/plugins/ui/src/SettingsPage/Storage.tsx
+@@ -59,8 +59,9 @@ const onEmergencyDisable = (event: KeyboardEvent) => {
+ 		if (disabled > 0) console.log(`[Themes] Emergency disable: disabled ${disabled} theme(s)`);
+ 	}
+ };
+-document.addEventListener("keydown", onEmergencyDisable);
+-unloads.add(() => document.removeEventListener("keydown", onEmergencyDisable));
++// In capture: a shortcut on the same keys stops the event there, before a bubbling listener could run
++document.addEventListener("keydown", onEmergencyDisable, true);
++unloads.add(() => document.removeEventListener("keydown", onEmergencyDisable, true));
+ 
+ const successSx = {
+ 	"& .MuiOutlinedInput-root:hover:not(.Mui-focused) .MuiOutlinedInput-notchedOutline": {

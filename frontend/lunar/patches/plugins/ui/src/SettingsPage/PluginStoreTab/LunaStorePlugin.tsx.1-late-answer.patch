@@ -1,0 +1,20 @@
+Global: a card keeps its instance when a search changes its url, and the answer for the url it showed before can
+come last and replace the right one.
+
+--- a/plugins/ui/src/SettingsPage/PluginStoreTab/LunaStorePlugin.tsx
++++ b/plugins/ui/src/SettingsPage/PluginStoreTab/LunaStorePlugin.tsx
+@@ -13,7 +13,13 @@ export const LunaStorePlugin = React.memo(({ url }: { url: string }) => {
+ 	const [isHovered, setIsHovered] = useState(false);
+ 
+ 	useEffect(() => {
+-		LunaPlugin.fromStorage({ url }).then(setPlugin).catch(setLoadError);
++		let current = true;
++		LunaPlugin.fromStorage({ url })
++			.then((found) => current && setPlugin(found))
++			.catch((err) => current && setLoadError(err));
++		return () => {
++			current = false;
++		};
+ 	}, [url]);
+ 
+ 	if (!plugin) return null;

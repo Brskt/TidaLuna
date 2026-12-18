@@ -1,0 +1,18 @@
+Global: opening the page it is already on pushes it again, one more history entry each time.
+
+--- a/plugins/ui/src/classes/Page.ts
++++ b/plugins/ui/src/classes/Page.ts
+@@ -97,10 +97,8 @@ export class Page {
+ 	}
+ 
+ 	open() {
+-		redux.actions["router/PUSH"]({
+-			pathname: "/not-found",
+-			search: this.name,
+-			replace: true,
+-		});
++		// Already on this page: another push would only stack a duplicate history entry
++		if (Page.openPage === this) return;
++		redux.actions["router/PUSH"]({ pathname: "/not-found", search: `?${this.name}` });
+ 	}
+ }

@@ -1,0 +1,59 @@
+Global: every track, album and artist met stays in memory for the whole session, and callers that ask for the same one while it loads each load it.
+Bounded to the 512 last used; one somebody listens to is pinned.
+
+--- a/plugins/lib/src/classes/ContentBase.ts
++++ b/plugins/lib/src/classes/ContentBase.ts
+@@ -1,6 +1,8 @@
+ import type { MaybePromise } from "@inrixia/helpers";
+ import type { IArtistCredit } from "musicbrainz-api";
+ 
++import { BoundedCache, SingleFlight } from "@luna/core";
++
+ import * as redux from "../redux";
+ import type { Artist } from "./Artist";
+ 
+@@ -18,7 +20,20 @@ export type TCoverOpts = {
+ };
+ 
+ export class ContentBase {
+-	private static readonly _instances: Record<string, Record<redux.ItemId, ContentClass<ContentType>>> = {};
++	// By `<content type>:<id>`. Dropping one only drops what it memoized, the next caller makes another
++	private static readonly _instances = new BoundedCache<string, ContentBase>(512);
++	private static readonly _loading = new SingleFlight<ContentBase | undefined>();
++	private static instanceKey(contentType: ContentType, itemId: redux.ItemId): string {
++		return `${contentType}:${itemId}`;
++	}
++
++	/** Keep an instance cached while someone listens to it, `unpinInstance` as many times as it was pinned */
++	public static pinInstance(contentType: ContentType, itemId: redux.ItemId): void {
++		this._instances.pin(this.instanceKey(contentType, itemId));
++	}
++	public static unpinInstance(contentType: ContentType, itemId: redux.ItemId): void {
++		this._instances.unpin(this.instanceKey(contentType, itemId));
++	}
+ 
+ 	/**
+ 	 * Ensure instances of ContentClass's are properly cached and abstracts fetching from the store.
+@@ -28,13 +43,15 @@ export class ContentBase {
+ 		contentType: K,
+ 		generator: (contentItem?: ContentItem<K>) => MaybePromise<I | undefined>,
+ 	): Promise<I | undefined> {
+-		if (this._instances[contentType]?.[itemId] !== undefined) return this._instances[contentType][itemId] as I;
+-
+-		const contentClass = await generator(this.getItemFromStore(contentType, itemId));
+-		if (contentClass === undefined) return;
+-
+-		this._instances[contentType] ??= {};
+-		return (this._instances[contentType][itemId] = contentClass);
++		const key = this.instanceKey(contentType, itemId);
++		const existing = this._instances.get(key);
++		if (existing !== undefined) return existing as I;
++
++		return (await this._loading.run(key, async () => {
++			const contentClass = await generator(this.getItemFromStore(contentType, itemId));
++			if (contentClass !== undefined) this._instances.set(key, contentClass);
++			return contentClass;
++		})) as I | undefined;
+ 	}
+ 
+ 	/**

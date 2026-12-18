@@ -1,0 +1,12 @@
+Global: an observation already stopped stays in its caller's unloads for the whole session, one per observePromise.
+
+--- a/plugins/lib/src/helpers/observable.ts
++++ b/plugins/lib/src/helpers/observable.ts
+@@ -60,6 +60,7 @@ export const observe = <T extends Element = Element>(unloads: LunaUnloads, selec
+ 	const unload = () => {
+ 		observables.delete(entry);
+ 		if (observables.size === 0) observer.disconnect();
++		unloads.delete(unload);
+ 	};
+ 	unloads.add(unload);
+ 	return unload;

@@ -1,0 +1,16 @@
+Global: a bare `@keyframes spin` is global: TIDAL defines its own `spin` (a translate(-50%,-50%) spinner), loaded
+later, and the icon drifts while it spins.
+
+--- a/plugins/ui/src/components/SpinningButton.tsx
++++ b/plugins/ui/src/components/SpinningButton.tsx
+@@ -28,8 +28,8 @@ export const SpinningButton = ({ spin, ...props }: SpinningButtonProps) => {
+ 	const animationSx = {
+ 		...props.sx,
+ 		color: props.disabled ? undefined : props.sxColor,
+-		animation: isSpinning ? "spin 0.5s linear infinite" : "none",
+-		"@keyframes spin": {
++		animation: isSpinning ? "luna-spin 0.5s linear infinite" : "none",
++		"@keyframes luna-spin": {
+ 			"0%": { transform: "rotate(0deg)" },
+ 			"100%": { transform: "rotate(360deg)" },
+ 		},

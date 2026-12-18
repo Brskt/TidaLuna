@@ -1,0 +1,16 @@
+Global: a bare `@keyframes spin` is global: TIDAL defines its own `spin` (a translate(-50%,-50%) spinner), loaded
+later, and the icon drifts while it spins.
+
+--- a/plugins/ui/src/SettingsPage/PluginsTab/ReloadAllPlugins.tsx
++++ b/plugins/ui/src/SettingsPage/PluginsTab/ReloadAllPlugins.tsx
+@@ -34,8 +34,8 @@ export const ReloadAllPlugins = React.memo(() => {
+ 					startIcon={
+ 						<CachedIcon
+ 							sx={{
+-								animation: reloading ? "spin 0.5s linear infinite" : "none",
+-								"@keyframes spin": { "0%": { transform: "rotate(0deg)" }, "100%": { transform: "rotate(360deg)" } },
++								animation: reloading ? "luna-spin 0.5s linear infinite" : "none",
++								"@keyframes luna-spin": { "0%": { transform: "rotate(0deg)" }, "100%": { transform: "rotate(360deg)" } },
+ 							}}
+ 						/>
+ 					}
