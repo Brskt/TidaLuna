@@ -18,8 +18,34 @@ Object.defineProperty(globalThis, '__lunaFetchTapInstall', {
     configurable: false,
     enumerable: false
 });
+// Every write (anything but GET) the page sends is handed to this one-shot slot as (url, settled):
+// `settled` resolves once the page has its answer, which the observer never gets to read. What it
+// throws is logged and changes nothing.
+var _writeObserver = null;
+Object.defineProperty(globalThis, '__lunaFetchWriteTapInstall', {
+    value: function(h) {
+        if (_writeObserver !== null || typeof h !== 'function') return false;
+        _writeObserver = h;
+        return true;
+    },
+    writable: false,
+    configurable: false,
+    enumerable: false
+});
 var _lunaFetch = function(input, init) {
     var answer = nativeFetch(input, init);
+    if (_writeObserver !== null) {
+        try {
+            var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+            if (method !== 'GET') {
+                var written = typeof input === 'string' ? input : (input && input.url) || String(input);
+                var none = function() {};
+                _writeObserver(written, answer.then(none, none));
+            }
+        } catch (e) {
+            console.warn('[luna:fetch] write observer failed:', e);
+        }
+    }
     if (_fetchObserver !== null) {
         try {
             var seen = _fetchObserver(input, answer);

@@ -1,0 +1,13 @@
+Host: writes go through Rust, out of sight of the page's write tap: the cache is told of them here.
+
+--- a/plugins/lib/src/classes/TidalApi/index.ts
++++ b/plugins/lib/src/classes/TidalApi/index.ts
+@@ -45,7 +45,7 @@ export class TidalApi {
+ 		status: { maxRetries: 1, baseDelayMs: 500 },
+ 		network: { maxRetries: 1, baseDelayMs: 500 },
+ 		timeout: { maxRetries: 1, baseDelayMs: 500 },
+-	}));
++	}), requestCache.write);
+ 	/** The `data` of an `openApi` response, `undefined` on 403/404 like `fetch`, throws on other errors */
+ 	private static openApiData<T>({ data, response }: { data?: T; response: Response }): T | undefined {
+ 		if (response.ok) return data;
