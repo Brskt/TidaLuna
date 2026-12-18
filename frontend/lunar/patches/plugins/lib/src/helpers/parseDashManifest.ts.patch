@@ -1,0 +1,22 @@
+Host: the page cannot read the stream for its sample rate, which leaves the manifest's, dropped here, and TIDAL does not always repeat it beside the manifest.
+
+--- a/plugins/lib/src/helpers/parseDashManifest.ts
++++ b/plugins/lib/src/helpers/parseDashManifest.ts
+@@ -3,6 +3,7 @@ export type DashAudioTrack = {
+ 	/** Normalised codec name, eg `FLAC` or `AAC` */
+ 	codec: string;
+ 	bitrate: { bps: number };
++	sampleRate?: number;
+ 	/** Estimated in bits: bandwidth (bits/s) times duration, as dasha computed it */
+ 	size: { b: number };
+ 	/** The init segment first, then the media segments in order */
+@@ -107,7 +108,8 @@ export const parseDashManifest = (text: string, manifestUrl: string): DashManife
+ 				if (segmentCount + count > maxSegments) throw new Error("DASH manifest has too many segments");
+ 				for (const end = number + count; number < end; number++) push(media, { Number: number, Time: number });
+ 			}
+-			audios.push({ codec, bitrate: { bps: bandwidth }, size: { b: bandwidth * duration }, segments });
++			const sampleRate = Number(attr("audioSamplingRate")) || undefined;
++			audios.push({ codec, bitrate: { bps: bandwidth }, sampleRate, size: { b: bandwidth * duration }, segments });
+ 		}
+ 	}
+ 	if (audios.length === 0) throw new Error("DASH manifest has no audio track");

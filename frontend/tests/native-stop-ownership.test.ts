@@ -35,8 +35,8 @@ mock.module("../plugins/lib/src/redux/store", () => ({
 }));
 mock.module("../render/src/modules", () => ({ storeReady: Promise.resolve() }));
 // The page's own request for a DASH track: what makes it load the track into Rust itself.
-mock.module("../plugins/lib/src/helpers/getPlaybackInfo", () => ({
-	getPlaybackInfo: async (id: string) => ({
+mock.module("../src/stream-info", () => ({
+	getStreamInfo: async (id: string) => ({
 		manifestMimeType: "application/dash+xml",
 		manifest: { initUrl: `http://cdn/${id}/init.mp4`, segmentUrls: [`http://cdn/${id}/1.m4s`], codec: "mp4a.40.2" },
 		audioQuality: "HIGH",

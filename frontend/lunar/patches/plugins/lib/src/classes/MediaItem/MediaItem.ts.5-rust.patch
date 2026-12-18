@@ -1,0 +1,101 @@
+Host: an item is read out of the store under its own key, and what TIDAL does not say of a stream is asked of Rust, which plays it.
+
+--- a/plugins/lib/src/classes/MediaItem/MediaItem.ts
++++ b/plugins/lib/src/classes/MediaItem/MediaItem.ts
+@@ -16,7 +16,9 @@ import { Quality } from "../Quality";
+ import { TidalApi } from "../TidalApi";
+ import { download, downloadProgress } from "./MediaItem.download.native";
+ import { availableTags, makeTags, MetaTags } from "./MediaItem.tags";
++import { loadMediaItem } from "./loadMediaItem";
+ import { getStreamBytes, parseStreamFormat } from "./parseStreamFormat.native";
++import { isSettled, rustBytes, rustFormat } from "./rustFormat";
+ 
+ export type MediaFormat = {
+ 	bitDepth?: number;
+@@ -42,29 +44,6 @@ export class MediaItem extends ContentBase {
+ 		return MediaItem._supportsSpatialAudio;
+ 	}
+ 
+-	private static async fetchMediaItem(itemId: redux.ItemId, contentType: redux.ContentType) {
+-		// Supress missing content warning when programatically loading mediaItems
+-		const clearWarnCatch = redux.intercept("message/MESSAGE_WARN", unloads, (message) => {
+-			if (message?.message === "The content is no longer available") return true;
+-		});
+-		try {
+-			const { mediaItem } = await redux.interceptActionResp(
+-				() => redux.actions["content/LOAD_SINGLE_MEDIA_ITEM"]({ id: itemId, itemType: contentType }),
+-				unloads,
+-				["content/LOAD_SINGLE_MEDIA_ITEM_SUCCESS"],
+-				["content/LOAD_SINGLE_MEDIA_ITEM_FAIL"],
+-			);
+-			return mediaItem;
+-		} catch {
+-			// TIDAL's FAIL action and the timeout reject now: an item that failed to load is what callers already handle
+-			// as missing, not an error to throw at them
+-			return undefined;
+-		} finally {
+-			// Also when the load fails or times out, or TIDAL's own warnings stay suppressed
+-			clearWarnCatch();
+-		}
+-	}
+-
+ 	// #region Static Construction
+ 	// Calls for the same item share one lookup. Items that are not in the redux store are loaded through
+ 	// interceptActionResp, which runs one LOAD_SINGLE_MEDIA_ITEM at a time, so repeated calls (e.g. a tracklist row
+@@ -73,7 +52,7 @@ export class MediaItem extends ContentBase {
+ 		async (itemId?: redux.ItemId, contentType: redux.ContentType = "track") => {
+ 			if (itemId === undefined) return;
+ 			const item = await super.fromStore(itemId, "mediaItems", async (mediaItem) => {
+-				mediaItem = mediaItem ??= await this.fetchMediaItem(itemId, contentType);
++				mediaItem = mediaItem ??= await loadMediaItem(itemId, contentType);
+ 				if (mediaItem === undefined) return;
+ 				// Only now that the item is known to exist
+ 				const cache = await MediaItem.cache.getReactive<MediaItemCache>(String(itemId), { format: {} });
+@@ -551,23 +530,38 @@ export class MediaItem extends ContentBase {
+ 		const cacheKey = audioQuality ?? this.cache.actualAudioQuality;
+ 		const cachedFormat = cacheKey !== undefined ? this.cache.format?.[cacheKey] : undefined;
+ 		if (cachedFormat !== undefined) listener(cachedFormat);
++		// Completed when Rust has played the track
++		if (cachedFormat?.bitrate === undefined) this.updateFormat(audioQuality).catch(() => {});
+ 		return () => {
+ 			stop();
+ 			unpin();
+ 		};
+ 	}
+ 	public updateFormat: (audioQuality?: redux.AudioQuality, force?: true) => Promise<MediaFormat | undefined> = asyncDebounce(async (audioQuality, force) => {
++		if (this.contentType !== "track") return undefined;
+ 		this.cache.format ??= {};
+ 		const requestedQuality = audioQuality;
+ 		audioQuality ??= Quality.Max.audioQuality;
+ 		let format = (this.cache.format[audioQuality] ??= {});
+ 
+ 		if (format.bitrate !== undefined && format.sampleRate !== undefined && force !== true) return format;
++		if (force !== true && isSettled(format, this)) return format;
+ 
+ 		const playbackInfo = await this.formatInfo(audioQuality);
+-		if (!playbackInfo) return undefined;
+ 		// formatInfo put another object there
+ 		format = this.cache.format[audioQuality] ??= {};
++		if (!playbackInfo) {
++			const played = await rustFormat(this);
++			if (played === undefined) return undefined;
++			Object.assign(format, played, { duration: this.duration });
++			if (format.bytes && format.duration) format.bitrate = (format.bytes / format.duration) * 8;
++			// Rust does not name the quality it plays: every listener is told
++			for (const [quality, [, emit]] of Object.entries(this.formatEmitters)) {
++				emit(format, listenerError("MediaItem.withFormat", this.trace.err.withContext("updateFormat.rustFormat")));
++				this.cache.format[quality as redux.AudioQuality] = format;
++			}
++			return format;
++		}
+ 		format.duration = this.duration;
+ 
+ 		if (format.bitDepth === undefined || format.sampleRate === undefined || format.duration === undefined || format.bytes === undefined) {
+@@ -586,6 +580,7 @@ export class MediaItem extends ContentBase {
+ 			format.bytes = (await getStreamBytes(playbackInfo)) ?? format.bytes;
+ 		}
+ 
++		format.bytes ??= await rustBytes(this);
+ 		format.bitrate ??= !!format.bytes && !!format.duration ? (format.bytes / format.duration) * 8 : undefined;
+ 
+ 		// Also store format under actual audio quality for cache lookup (handles Atmos/Sony360 fallback)

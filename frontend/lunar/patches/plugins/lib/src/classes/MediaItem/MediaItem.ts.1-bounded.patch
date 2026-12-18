@@ -1,0 +1,56 @@
+Global: the format cache keeps every track met for the whole session, even one that does not exist.
+Goes with the ContentBase and ReactiveStore patches.
+
+--- a/plugins/lib/src/classes/MediaItem/MediaItem.ts
++++ b/plugins/lib/src/classes/MediaItem/MediaItem.ts
+@@ -34,7 +34,7 @@ export class MediaItem extends ContentBase {
+ 	public static readonly trace: Tracer = libTrace.withSource(".MediaItem").trace;
+ 	public static readonly availableTags = availableTags;
+ 
+-	private static cache = ReactiveStore.getStore("@luna/MediaItemCache");
++	private static cache = ReactiveStore.getStore("@luna/MediaItemCache", 512);
+ 
+ 	private static _supportsSpatialAudio: boolean | undefined;
+ 	public static get supportsSpatialAudio(): boolean | undefined {
+@@ -71,12 +71,11 @@ export class MediaItem extends ContentBase {
+ 	public static fromId: (itemId?: redux.ItemId, contentType?: redux.ContentType) => Promise<MediaItem | undefined> = asyncDebounce(
+ 		async (itemId?: redux.ItemId, contentType: redux.ContentType = "track") => {
+ 			if (itemId === undefined) return;
+-			// Prefetch mediaItemCache while constructing
+-			const mediaItemCache = MediaItem.cache.getReactive<MediaItemCache>(String(itemId), { format: {} });
+ 			const item = await super.fromStore(itemId, "mediaItems", async (mediaItem) => {
+ 				mediaItem = mediaItem ??= await this.fetchMediaItem(itemId, contentType);
+ 				if (mediaItem === undefined) return;
+-				const cache = await mediaItemCache;
++				// Only now that the item is known to exist
++				const cache = await MediaItem.cache.getReactive<MediaItemCache>(String(itemId), { format: {} });
+ 				// Prefer the type Tidal stored the item with, callers often default to "track" for videos
+ 				return new MediaItem(itemId, mediaItem, mediaItem.type ?? contentType, cache);
+ 			});
+@@ -518,12 +517,24 @@ export class MediaItem extends ContentBase {
+ 	private readonly formatEmitters: { [K in redux.AudioQuality]?: [onEvent: AddReceiver<MediaFormat>, emitEvent: Emit<MediaFormat>] } = {};
+ 	public withFormat(unloads: LunaUnloads, audioQuality: redux.AudioQuality, listener: (format: MediaFormat) => void): LunaUnload {
+ 		const [onFormat] = (this.formatEmitters[audioQuality] ??= registerEmitter<MediaFormat>());
+-		const unload = onFormat(unloads, listener);
++		// The listeners belong to this instance: dropped from the cache, the next one made would not have them
++		MediaItem.pinInstance("mediaItems", this.id);
++		const stop = onFormat(unloads, listener);
++		let pinned = true;
++		const unpin: LunaUnload = () => {
++			unloads.delete(unpin);
++			if (pinned) MediaItem.unpinInstance("mediaItems", this.id);
++			pinned = false;
++		};
++		unloads.add(unpin);
+ 		// Use actualAudioQuality as fallback key for cache lookup (handles Atmos/Sony360 fallback quality)
+ 		const cacheKey = audioQuality ?? this.cache.actualAudioQuality;
+ 		const cachedFormat = cacheKey !== undefined ? this.cache.format?.[cacheKey] : undefined;
+ 		if (cachedFormat !== undefined) listener(cachedFormat);
+-		return unload;
++		return () => {
++			stop();
++			unpin();
++		};
+ 	}
+ 	public updateFormat: (audioQuality?: redux.AudioQuality, force?: true) => Promise<MediaFormat | undefined> = asyncDebounce(async (audioQuality, force) => {
+ 		this.cache.format ??= {};

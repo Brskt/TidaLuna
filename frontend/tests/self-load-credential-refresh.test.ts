@@ -12,7 +12,7 @@ const state: any = {
 	content: { mediaItems: {}, tracks: {} },
 };
 
-// What `getPlaybackInfo` is asked, and how it answers: a stream url that names the ask.
+// What `getStreamInfo` is asked, and how it answers: a stream url that names the ask.
 let asked: string[] = [];
 let kind: Record<string, "bts" | "dash" | "fails"> = {};
 let hold: Promise<void> | null = null;
@@ -22,8 +22,8 @@ mock.module("../render/src/exposeTidalInternals.patchAction", () => ({ intercept
 mock.module("../plugins/lib/src/redux/store", () => ({
 	store: { getState: () => state, dispatch: () => {}, subscribe: () => () => {} },
 }));
-mock.module("../plugins/lib/src/helpers/getPlaybackInfo", () => ({
-	getPlaybackInfo: async (id: string) => {
+mock.module("../src/stream-info", () => ({
+	getStreamInfo: async (id: string) => {
 		asked.push(id);
 		const nth = asked.length;
 		await hold;

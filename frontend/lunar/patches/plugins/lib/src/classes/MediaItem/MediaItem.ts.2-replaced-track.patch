@@ -1,0 +1,58 @@
+Global: a track TIDAL replaced in its catalogue keeps its row and its id, and every request made with that id is refused (403).
+
+--- a/plugins/lib/src/classes/MediaItem/MediaItem.ts
++++ b/plugins/lib/src/classes/MediaItem/MediaItem.ts
+@@ -5,6 +5,7 @@ import { ReactiveStore, type LunaUnload, type LunaUnloads, type Tracer } from "@
+ 
+ import { getPlaybackInfo, getVideoPlaybackInfo, listenerError, parseDate, type PlaybackInfo } from "../../helpers";
+ import { brainzJson } from "../../helpers/brainzJson";
++import { sameItemId } from "../../helpers/sameItemId";
+ import { libTrace, unloads } from "../../index.safe";
+ import * as redux from "../../redux";
+ import { Album } from "../Album";
+@@ -191,6 +192,18 @@ export class MediaItem extends ContentBase {
+ 		this.trace = MediaItem.trace.withSource(`[${this.tidalItem.title ?? id}]`).trace;
+ 	}
+ 
++	/**
++	 * The id to ask TIDAL's API with. `id` names the row (the playlist, the caches and the DOM hold it) and never
++	 * changes, but TIDAL serves a replaced track under another one, the id of the item it gave.
++	 */
++	public get servedId(): redux.ItemId {
++		return this.tidalItem.id ?? this.id;
++	}
++	/** True for `id` and for the id TIDAL serves under it */
++	public answersTo(itemId: redux.ItemId | undefined): boolean {
++		return sameItemId(itemId, this.id) || sameItemId(itemId, this.servedId);
++	}
++
+ 	public play() {
+ 		return PlayState.play(this.id);
+ 	}
+@@ -200,7 +213,7 @@ export class MediaItem extends ContentBase {
+ 	 * Is idempotent so can be called multiple times without causing re-fetch.
+ 	 */
+ 	public fetchTidalMediaItem: () => Promise<void> = memoizeArgless(async () => {
+-		const tidalItem = await TidalApi.track(this.id);
++		const tidalItem = await TidalApi.track(this.servedId);
+ 		if (tidalItem !== undefined) (<redux.Track>this.tidalItem) = tidalItem;
+ 	});
+ 
+@@ -328,7 +341,7 @@ export class MediaItem extends ContentBase {
+ 		for await (const isrc of this.isrcs()) return isrc;
+ 	});
+ 
+-	public lyrics: () => Promise<redux.Lyrics | undefined> = memoize(() => TidalApi.lyrics(this.id));
++	public lyrics: () => Promise<redux.Lyrics | undefined> = memoize(() => TidalApi.lyrics(this.servedId));
+ 
+ 	public title: () => Promise<string> = memoize(async () => {
+ 		const brainzItem = await this.brainzItem();
+@@ -463,7 +476,7 @@ export class MediaItem extends ContentBase {
+ 	public playbackInfo: (audioQuality?: redux.AudioQuality) => Promise<PlaybackInfo | undefined> = memoize(
+ 		async (audioQuality?: redux.AudioQuality) => {
+ 			audioQuality ??= Quality.Max.audioQuality;
+-			const playbackInfo = await getPlaybackInfo(this.id, audioQuality);
++			const playbackInfo = await getPlaybackInfo(this.servedId, audioQuality);
+ 			if (!playbackInfo) return undefined;
+ 			const [_, emitFormat] = this.formatEmitters[audioQuality] ?? [];
+ 			this.cache.format ??= {};

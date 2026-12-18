@@ -2,7 +2,7 @@
 // itself, as far as the stream url it hands Rust: a track replayed hours after it first played must
 // be loaded from a url TIDAL signed for the replay, not the one that answered the first load.
 //
-// The real `getPlaybackInfo` and `TidalApi` run; TIDAL's answer, the store and the modules around
+// The real `getStreamInfo` and `TidalApi` run; TIDAL's answer, the store and the modules around
 // them are stood in for.
 
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";

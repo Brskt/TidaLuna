@@ -132,9 +132,9 @@ export const createPlaybackController = () => {
     // A fresh answer is asked for and handed over, keeping the position (no restart, no play intent).
     const askForCredential = async (productId: string) => {
         try {
-            const { getPlaybackInfo } = require("../../plugins/lib/src/helpers/getPlaybackInfo");
+            const { getStreamInfo } = require("../stream-info");
             const { store } = require("../../plugins/lib/src/redux/store");
-            const answer = await getPlaybackInfo(productId, store.getState().settings?.quality?.streaming);
+            const answer = await getStreamInfo(productId, store.getState().settings?.quality?.streaming);
             const fresh = btsSelfLoad(answer);
             // Left behind during the request: the listener moved on, or the SDK loaded something itself.
             if (!fresh || loadedId !== productId || lastTransitionId !== productId || !isSelfLoad()) return;
@@ -246,7 +246,7 @@ export const createPlaybackController = () => {
                             // Get actual audio quality from playbackInfo API (same as TIDAL's SDK)
                             let pbi: any;
                             try {
-                                const { getPlaybackInfo } = require("../../plugins/lib/src/helpers/getPlaybackInfo");
+                                const { getStreamInfo } = require("../stream-info");
                                 const state = store.getState();
                                 const streamingQuality = state.settings?.quality?.streaming;
 
@@ -254,7 +254,7 @@ export const createPlaybackController = () => {
                                     // TIDAL's own player sends this setting unchanged for every track, on
                                     // this same endpoint: a track below it is not refused for its quality,
                                     // and another quality has nothing to recover.
-                                    pbi = await getPlaybackInfo(productId, streamingQuality);
+                                    pbi = await getStreamInfo(productId, streamingQuality);
                                 }
                                 if (lastTransitionId !== productId) return; // stale after async
 

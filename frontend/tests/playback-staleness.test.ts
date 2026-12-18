@@ -41,8 +41,8 @@ mock.module("../plugins/lib/src/redux/store", () => ({
 		},
 	},
 }));
-mock.module("../plugins/lib/src/helpers/getPlaybackInfo", () => ({
-	getPlaybackInfo: (id: string) => {
+mock.module("../src/stream-info", () => ({
+	getStreamInfo: (id: string) => {
 		pbiCalls.push(id);
 		return new Promise((resolve, reject) => {
 			resolvePbi = resolve;

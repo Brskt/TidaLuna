@@ -1,0 +1,13 @@
+Global: the size of a DASH stream is given in bits and kept as bytes.
+
+--- a/plugins/lib/src/classes/MediaItem/MediaItem.ts
++++ b/plugins/lib/src/classes/MediaItem/MediaItem.ts
+@@ -580,7 +580,7 @@ export class MediaItem extends ContentBase {
+ 			// Complement with DASH manifest data if available
+ 			if (playbackInfo.manifestMimeType === "application/dash+xml") {
+ 				format.bitrate = playbackInfo.manifest.tracks.audios[0].bitrate.bps ?? format.bitrate;
+-				format.bytes = playbackInfo.manifest.tracks.audios[0].size?.b ?? format.bytes;
++				format.bytes = playbackInfo.manifest.tracks.audios[0].size.b / 8 || format.bytes;
+ 			}
+ 		} else {
+ 			format.bytes = (await getStreamBytes(playbackInfo)) ?? format.bytes;

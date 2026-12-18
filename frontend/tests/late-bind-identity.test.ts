@@ -21,8 +21,8 @@ mock.module("../render/src/exposeTidalInternals.patchAction", () => ({ intercept
 mock.module("../plugins/lib/src/redux/store", () => ({
 	store: { getState: () => state, dispatch: () => {}, subscribe: () => () => {} },
 }));
-mock.module("../plugins/lib/src/helpers/getPlaybackInfo", () => ({
-	getPlaybackInfo: async (id: string) => {
+mock.module("../src/stream-info", () => ({
+	getStreamInfo: async (id: string) => {
 		asked.push(id);
 		await hold[id];
 		return {
