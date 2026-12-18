@@ -1,0 +1,24 @@
+Global: every call leaves its intercepts and its timeout in its caller's unloads for the whole session.
+
+--- a/plugins/lib/src/redux/interceptActionResp.ts
++++ b/plugins/lib/src/redux/interceptActionResp.ts
+@@ -50,11 +50,14 @@ export const interceptActionResp = async <RESAT extends ActionType, REJAT extend
+ 	const rejTimeout = new Promise<never>((_, rej) =>
+ 		safeTimeout(_unloads, () => rej(`[interceptActionResp.TIMEOUT] ${JSON.stringify([resActionTypes, rejActionTypes])}`), timeoutMs),
+ 	);
+-	// We dont worry about removing from _unloads as all unloads here are idempotent
+-	if (unloads !== null) {
+-		for (const unload of _unloads) unloads.add(unload);
+-	}
+-	const promise = Promise.race([...resPromises, ...rejPromises, rejTimeout]).finally(() => unloadSet(_unloads));
++	// For a plugin unloading before the answer. All unloads here are idempotent
++	// A copy: the intercept that answers leaves _unloads before the race settles
++	const lent = [..._unloads];
++	for (const unload of lent) unloads?.add(unload);
++	const promise = Promise.race([...resPromises, ...rejPromises, rejTimeout]).finally(() => {
++		for (const unload of lent) unloads?.delete(unload);
++		return unloadSet(_unloads);
++	});
+ 	// Queue our action to the eventLoop
+ 	setTimeout(trigger);
+ 	return promise as Promise<RES>;

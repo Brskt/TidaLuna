@@ -1,0 +1,13 @@
+Host: exports of ours.
+
+--- a/plugins/lib/src/redux/index.ts
++++ b/plugins/lib/src/redux/index.ts
+@@ -1,5 +1,8 @@
+ export * from "./actions";
++export * from "./awaitStoreValue";
++export * from "./committedOutput";
+ export * from "./intercept";
+ export * from "./interceptActionResp";
++export * from "./replacementTrackId";
+ export * from "./store";
+ export * from "./types";

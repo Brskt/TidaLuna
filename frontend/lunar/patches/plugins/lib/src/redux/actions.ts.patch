@@ -1,0 +1,19 @@
+Host: our bundle gives no action creators to copy (buildActions has no entries): actions answers for any type and dispatches the raw action.
+
+--- a/plugins/lib/src/redux/actions.ts
++++ b/plugins/lib/src/redux/actions.ts
+@@ -8,7 +8,10 @@ export type LunaActions = {
+ 	[K in ActionType]: (payload: ActionPayloads[K]) => MaybePromise<VoidLike>;
+ };
+ 
+-export const actions: LunaActions = <LunaActions>{};
+-for (const [name, buildAction] of Object.entries(buildActions)) {
+-	actions[name as keyof LunaActions] = (...args: any[]) => reduxStore.dispatch(buildAction(...args));
+-}
++// The original copies `buildActions` entry by entry; ours answers for any type and has no entries.
++export const actions: LunaActions = new Proxy(<LunaActions>{}, {
++	get:
++		(_, type: string) =>
++		(...args: [unknown?]) =>
++			reduxStore.dispatch(buildActions[type]!(...args)),
++});

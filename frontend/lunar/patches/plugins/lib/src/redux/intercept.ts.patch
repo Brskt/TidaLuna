@@ -1,0 +1,13 @@
+Global: an intercept already removed stays in its caller's unloads for the whole session, one per call.
+
+--- a/plugins/lib/src/redux/intercept.ts
++++ b/plugins/lib/src/redux/intercept.ts
+@@ -48,6 +48,8 @@ export function intercept<T extends ActionType | ActionType[]>(
+ 			interceptors[actionType]?.delete(intercept);
+ 			if (interceptors[actionType]?.size === 0) delete interceptors[actionType];
+ 		}
++		// Nothing is left to undo: a caller that lives for the whole session would keep one per call
++		unloads?.delete(unIntercept);
+ 	};
+ 	unIntercept.source = `intercept${JSON.stringify(actionTypeArray)}`;
+ 
