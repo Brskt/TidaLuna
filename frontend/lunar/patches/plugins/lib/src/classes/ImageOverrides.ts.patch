@@ -1,0 +1,174 @@
+Global: removing the last override wrote back the functions saved when the lib loaded, which dropped any hook added since (ours, a plugin's).
+The wrappers now go over what each prototype holds at the first override and only undo what is still theirs.
+
+--- a/plugins/lib/src/classes/ImageOverrides.ts
++++ b/plugins/lib/src/classes/ImageOverrides.ts
+@@ -11,9 +11,8 @@
+ const coverAttributes = ["src", "srcset"];
+ const isCoverElement = (elem: Element) => elem instanceof HTMLImageElement || elem instanceof HTMLSourceElement;
+ 
+-const nativeSetAttribute = Element.prototype.setAttribute;
+-const nativeSetProperty = CSSStyleDeclaration.prototype.setProperty;
+-const mediaSessionMetadata = Object.getOwnPropertyDescriptor(MediaSession.prototype, "metadata")!;
++/** A prototype property we replaced: what it held before, and what we put there */
++type Hook = { owner: object; key: string; previous: PropertyDescriptor; ours: PropertyDescriptor };
+ 
+ /**
+  * Show your own image wherever Tidal shows one of its images (album covers, playlist images, artist pictures etc).
+@@ -35,7 +34,7 @@
+ 	private static replacements: Map<string, string> = new Map();
+ 	/** Values Tidal set before they were replaced, keyed by the element (src/srcset), its style declaration (css properties) or MediaMetadata */
+ 	private static originals: WeakMap<object, Record<string, any>> = new WeakMap();
+-	private static patchedProps: [object, string, PropertyDescriptor][] = [];
++	private static hooks: Hook[] = [];
+ 
+ 	/**
+ 	 * Show `url` instead of the Tidal images with the given ids until the returned function is called or `unloads` are run.
+@@ -94,7 +93,7 @@
+ 				const current = elem.getAttribute(name);
+ 				if (current === null) continue;
+ 				const replaced = this.rewrite(elem, name, this.originals.get(elem)?.[name] ?? current);
+-				if (replaced !== current) nativeSetAttribute.call(elem, name, replaced);
++				if (replaced !== current) this.below(Element.prototype, "setAttribute").call(elem, name, replaced);
+ 			}
+ 		}
+ 		for (const elem of document.querySelectorAll<HTMLElement>("[style]")) {
+@@ -104,64 +103,98 @@
+ 			for (const name of names) {
+ 				const current = style.getPropertyValue(name);
+ 				const replaced = this.rewrite(style, name, this.originals.get(style)?.[name] ?? current);
+-				if (replaced !== current) nativeSetProperty.call(style, name, replaced, style.getPropertyPriority(name));
++				if (replaced !== current) this.below(CSSStyleDeclaration.prototype, "setProperty").call(style, name, replaced, style.getPropertyPriority(name));
+ 			}
+ 		}
+ 	}
+ 
+ 	/** Setting the metadata again runs it through the patched setter */
+ 	private static updateMediaSession() {
+-		const metadata = navigator.mediaSession.metadata;
+-		if (metadata !== null) navigator.mediaSession.metadata = metadata;
++		const metadata = navigator.mediaSession?.metadata;
++		if (metadata) navigator.mediaSession.metadata = metadata;
++	}
++
++	/** What `owner[key]` held before we wrapped it: the function to call to write without our rewrite */
++	private static below(owner: object, key: string): (...args: any[]) => any {
++		return this.hooks.find((hook) => hook.owner === owner && hook.key === key)?.previous.value ?? (owner as any)[key];
+ 	}
+ 
+ 	private static patch() {
+-		if (this.patchedProps.length !== 0) return;
+ 		const self = this;
+-		Element.prototype.setAttribute = function (this: Element, name: string, value: string) {
+-			if (isCoverElement(this) && coverAttributes.includes(name.toLowerCase())) value = self.rewrite(this, name.toLowerCase(), String(value));
+-			return nativeSetAttribute.call(this, name, value);
+-		};
+-		CSSStyleDeclaration.prototype.setProperty = function (this: CSSStyleDeclaration, name: string, value: string | null, priority?: string) {
+-			if (typeof value === "string" && value.includes("url(")) value = self.rewrite(this, name, value);
+-			return nativeSetProperty.call(this, name, value, priority);
+-		};
+-		Object.defineProperty(MediaSession.prototype, "metadata", {
+-			...mediaSessionMetadata,
+-			set(this: MediaSession, metadata: MediaMetadata | null) {
+-				if (metadata !== null) {
+-					// Use the artwork Tidal set unless Tidal changed it since it was replaced
+-					const previous = self.originals.get(metadata);
+-					const unchanged = previous !== undefined && metadata.artwork.every((image, i) => image.src === previous.replaced[i]?.src);
+-					const artwork: readonly MediaImage[] = unchanged ? previous.artwork : metadata.artwork;
+-					const replaced = artwork.map((image) => ({ ...image, src: self.replaceUrls(image.src) }));
+-					self.originals.set(metadata, { artwork, replaced });
+-					metadata.artwork = replaced;
+-				}
+-				mediaSessionMetadata.set!.call(this, metadata);
+-			},
+-		});
++		// Each wrapper goes over what the prototype holds now, not over what it held when this module loaded
++		const wraps: [object, string, (prior: PropertyDescriptor) => PropertyDescriptor][] = [
++			[
++				Element.prototype,
++				"setAttribute",
++				({ value: next }) => ({
++					value(this: Element, name: string, value: string) {
++						if (self.replacements.size !== 0 && isCoverElement(this) && coverAttributes.includes(name.toLowerCase())) value = self.rewrite(this, name.toLowerCase(), String(value));
++						return next.call(this, name, value);
++					},
++				}),
++			],
++			[
++				CSSStyleDeclaration.prototype,
++				"setProperty",
++				({ value: next }) => ({
++					value(this: CSSStyleDeclaration, name: string, value: string | null, priority?: string) {
++						if (self.replacements.size !== 0 && typeof value === "string" && value.includes("url(")) value = self.rewrite(this, name, value);
++						return next.call(this, name, value, priority);
++					},
++				}),
++			],
++		];
++		if (typeof MediaSession !== "undefined") {
++			wraps.push([
++				MediaSession.prototype,
++				"metadata",
++				({ set: next }) => ({
++					set(this: MediaSession, metadata: MediaMetadata | null) {
++						if (metadata !== null && (self.replacements.size !== 0 || self.originals.has(metadata))) {
++							// Use the artwork Tidal set unless Tidal changed it since it was replaced
++							const previous = self.originals.get(metadata);
++							const unchanged = previous !== undefined && metadata.artwork.every((image, i) => image.src === previous.replaced[i]?.src);
++							const artwork: readonly MediaImage[] = unchanged ? previous.artwork : metadata.artwork;
++							const replaced = artwork.map((image) => ({ ...image, src: self.replaceUrls(image.src) }));
++							self.originals.set(metadata, { artwork, replaced });
++							metadata.artwork = replaced;
++						}
++						next!.call(this, metadata);
++					},
++				}),
++			]);
++		}
+ 		for (const proto of [HTMLImageElement.prototype, HTMLSourceElement.prototype]) {
+ 			for (const name of coverAttributes) {
+-				const descriptor = Object.getOwnPropertyDescriptor(proto, name)!;
+-				this.patchedProps.push([proto, name, descriptor]);
+-				Object.defineProperty(proto, name, {
+-					...descriptor,
+-					set(this: Element, value: string) {
+-						descriptor.set!.call(this, self.rewrite(this, name, String(value)));
+-					},
+-				});
++				wraps.push([
++					proto,
++					name,
++					({ set: next }) => ({
++						set(this: Element, value: string) {
++							next!.call(this, self.replacements.size !== 0 ? self.rewrite(this, name, String(value)) : value);
++						},
++					}),
++				]);
+ 			}
+ 		}
++		for (const [owner, key, wrap] of wraps) {
++			if (this.hooks.some((hook) => hook.owner === owner && hook.key === key)) continue;
++			const previous = Object.getOwnPropertyDescriptor(owner, key)!;
++			const ours = { ...previous, ...wrap(previous) };
++			Object.defineProperty(owner, key, ours);
++			this.hooks.push({ owner, key, previous, ours });
++		}
+ 	}
+ 
+ 	private static unpatch() {
+-		if (this.patchedProps.length === 0) return;
+-		Element.prototype.setAttribute = nativeSetAttribute;
+-		CSSStyleDeclaration.prototype.setProperty = nativeSetProperty;
+-		Object.defineProperty(MediaSession.prototype, "metadata", mediaSessionMetadata);
+-		for (const [proto, name, descriptor] of this.patchedProps.splice(0)) Object.defineProperty(proto, name, descriptor);
+ 		this.originals = new WeakMap();
++		// Put back only what is still ours. A hook layered on top of ours stays, and ours keeps passing through
++		this.hooks = this.hooks.filter(({ owner, key, previous, ours }) => {
++			const current = Object.getOwnPropertyDescriptor(owner, key);
++			if (current?.value !== ours.value || current?.set !== ours.set) return true;
++			Object.defineProperty(owner, key, previous);
++			return false;
++		});
+ 	}
+ 
+ 	static {
