@@ -14,6 +14,7 @@ let requests: string[] = [];
 const btsAnswer = (nth: number) => ({
 	status: 200,
 	statusText: "OK",
+	headers: new Headers(),
 	json: async () => ({
 		manifestMimeType: "application/vnd.tidal.bts",
 		manifest: btoa(JSON.stringify({ mimeType: "audio/mp4", codecs: "mp4a.40.2", keyId: "", urls: [`https://cdn/stream-${nth}.mp4`] })),
@@ -28,12 +29,16 @@ mock.module("../src/ipc", () => ({
 		return btsAnswer(requests.length);
 	},
 }));
+const { requestCache } = await import("../render/src/requestCache");
+mock.module("@luna/core", () => ({ requestCache }));
 mock.module("../plugins/lib/src/index.safe", () => ({
+	unloads: new Set(),
 	libTrace: { withSource: () => ({ trace: { err: { withContext: () => ({ throw: (m: string) => Promise.reject(new Error(m)) }) } } }) },
 }));
 
 const state = {
 	session: { clientId: "cid", countryCode: "NZ" },
+	locale: { currentBundleName: "en-us" },
 	playbackControls: { playbackContext: {}, mediaProduct: {} },
 	settings: { language: "en_US", quality: { streaming: "LOW" } },
 };

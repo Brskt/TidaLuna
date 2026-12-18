@@ -11,14 +11,14 @@
 
 import { beforeEach, expect, mock, test } from "bun:test";
 
-type Reply = { status: number; statusText: string; json: () => Promise<unknown> };
+type Reply = { status: number; statusText: string; json: () => Promise<unknown>; headers: Headers };
 
 // Every request `tidalFetch` was asked for, and what answers it.
 let requests: string[] = [];
 let answer: (url: string, nth: number) => Promise<Reply> | Reply = () => ok({});
 
-const ok = (body: unknown): Reply => ({ status: 200, statusText: "OK", json: async () => body });
-const status = (code: number): Reply => ({ status: code, statusText: `status ${code}`, json: async () => ({}) });
+const ok = (body: unknown): Reply => ({ status: 200, statusText: "OK", json: async () => body, headers: new Headers() });
+const status = (code: number): Reply => ({ status: code, statusText: `status ${code}`, json: async () => ({}), headers: new Headers() });
 
 const realIpc = await import("../src/ipc");
 mock.module("../src/ipc", () => ({
@@ -28,7 +28,10 @@ mock.module("../src/ipc", () => ({
 		return answer(url, requests.filter((u) => u === url).length);
 	},
 }));
+const { requestCache } = await import("../render/src/requestCache");
+mock.module("@luna/core", () => ({ requestCache }));
 mock.module("../plugins/lib/src/index.safe", () => ({
+	unloads: new Set(),
 	libTrace: {
 		withSource: () => ({
 			trace: { err: { withContext: (context: string) => ({ throw: (message: string) => Promise.reject(new Error(`${context}: ${message}`)) }) } },
@@ -36,7 +39,7 @@ mock.module("../plugins/lib/src/index.safe", () => ({
 	},
 }));
 mock.module("../plugins/lib/src/redux", () => ({
-	store: { getState: () => ({ session: { clientId: "cid", countryCode: "NZ" }, settings: { language: "en_US" } }) },
+	store: { getState: () => ({ session: { clientId: "cid", countryCode: "NZ" }, locale: { currentBundleName: "en-us" }, playbackControls: {} }) },
 }));
 
 const { TidalApi } = await import("../plugins/lib/src/classes/TidalApi");

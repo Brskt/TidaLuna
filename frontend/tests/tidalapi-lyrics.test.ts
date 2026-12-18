@@ -4,13 +4,13 @@
 
 import { beforeEach, expect, mock, test } from "bun:test";
 
-type Reply = { status: number; statusText: string; json: () => Promise<unknown> };
+type Reply = { status: number; statusText: string; json: () => Promise<unknown>; text: () => Promise<string>; headers: Headers };
 
 let requests: string[] = [];
 let answer: (url: string) => Reply = () => notFound;
 
-const ok = (body: unknown): Reply => ({ status: 200, statusText: "OK", json: async () => body });
-const notFound: Reply = { status: 404, statusText: "Not Found", json: async () => ({}) };
+const ok = (body: unknown): Reply => ({ status: 200, statusText: "OK", json: async () => body, text: async () => JSON.stringify(body), headers: new Headers() });
+const notFound: Reply = { status: 404, statusText: "Not Found", json: async () => ({}), text: async () => "{}", headers: new Headers() };
 
 const realIpc = await import("../src/ipc");
 mock.module("../src/ipc", () => ({
@@ -20,7 +20,10 @@ mock.module("../src/ipc", () => ({
 		return answer(url);
 	},
 }));
+const { requestCache } = await import("../render/src/requestCache");
+mock.module("@luna/core", () => ({ requestCache }));
 mock.module("../plugins/lib/src/index.safe", () => ({
+	unloads: new Set(),
 	libTrace: {
 		withSource: () => ({
 			// `throw` throws where it is called, as createLogger's does (render/src/trace/createLogger.ts)
@@ -37,7 +40,7 @@ mock.module("../plugins/lib/src/index.safe", () => ({
 	},
 }));
 mock.module("../plugins/lib/src/redux", () => ({
-	store: { getState: () => ({ session: { clientId: "cid", countryCode: "NZ" }, settings: { language: "en_US" } }) },
+	store: { getState: () => ({ session: { clientId: "cid", countryCode: "NZ" }, locale: { currentBundleName: "en-us" }, playbackControls: {} }) },
 }));
 
 const { TidalApi } = await import("../plugins/lib/src/classes/TidalApi");
@@ -108,7 +111,7 @@ test("a track with lyrics on neither API has none", async () => {
 
 test("an OpenAPI failure reaches the caller instead of reading as no lyrics", async () => {
 	const id = freshTrack();
-	answer = (url) => (isOpenApi(url) ? { status: 500, statusText: "Server Error", json: async () => ({}) } : notFound);
+	answer = (url) => (isOpenApi(url) ? { ...notFound, status: 500, statusText: "Server Error" } : notFound);
 
 	await expect(TidalApi.lyrics(id)).rejects.toThrow("500 Server Error");
 

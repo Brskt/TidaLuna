@@ -1,0 +1,72 @@
+Host: the page holds no token. Requests go out through Rust, which adds the session's, and those of `TidalApi.fetch` share one pace.
+
+--- a/plugins/lib/src/classes/TidalApi/index.ts
++++ b/plugins/lib/src/classes/TidalApi/index.ts
+@@ -8,12 +8,14 @@ import type { TApiLyrics } from "./types/Lyrics";
+ import type { TApiPlaylistItemRef } from "./types/Playlist";
+ import type { TApiTrack, TApiTracks } from "./types/Tracks";
+ 
+-import { getCredentials } from "../../helpers";
++import { tidalFetch } from "../../../../../src/ipc";
++import { RateGate } from "../../helpers/RateGate";
+ import { libTrace, unloads } from "../../index.safe";
+ import * as redux from "../../redux";
+ 
+ import type { AlbumPage } from "./types/AlbumPage";
+ import { PlaybackInfoResponse, VideoPlaybackInfoResponse, type VideoQuality } from "./types/PlaybackInfo";
++import { noCredentials, viaRust } from "./viaRust";
+ 
+ export type * from "./types";
+ /** TIDAL's OpenAPI types from `@tidal-music/api`, e.g. `TApiComponents["schemas"]["Tracks_Attributes"]` */
+@@ -25,24 +27,25 @@ export class TidalApi {
+ 	private static unavailableTracks = new Set<redux.ItemId>();
+ 
+ 	public static async getAuthHeaders() {
+-		const { clientId, token } = await getCredentials();
+-		return {
+-			Authorization: `Bearer ${token}`,
+-			"x-tidal-token": clientId,
+-		};
++		const clientId = redux.store.getState().session?.clientId;
++		if (!clientId) throw new Error("TidalApi used before the session is ready (no clientId)");
++		return { "x-tidal-token": clientId };
+ 	}
++	// A list asks for dozens of rows at once, each a load, a fallback and a playbackinfo: evenly spaced
++	// instead of a burst. The gate serves the newest first, what is on screen never waits for the rest.
++	public static readonly rateGate = new RateGate(12);
+ 	/**
+ 	 * TIDAL's own typed client for its OpenAPI (https://openapi.tidal.com/v2) from `@tidal-music/api`, signed in as the
+ 	 * logged in user. Paths, parameters, bodies and responses are typed from TIDAL's spec, see https://tidal-music.github.io/tidal-api-reference/
+ 	 * @example const { data, response } = await TidalApi.openApi.GET("/tracks/{id}", { params: { path: { id }, query: { countryCode } } });
+ 	 */
+-	public static readonly openApi = createAPIClient(<CredentialsProvider>{ bus: () => {}, getCredentials }, undefined, {
++	public static readonly openApi = viaRust(createAPIClient(<CredentialsProvider>noCredentials, undefined, {
+ 		// The client retries failed GETs on its own, by default up to 3 times on 429/5xx and 10 times on network errors,
+ 		// without looking at Retry-After. Retry once after ~500ms (the client's default delay for 429/5xx) so a rate limit isn't hammered
+ 		status: { maxRetries: 1, baseDelayMs: 500 },
+ 		network: { maxRetries: 1, baseDelayMs: 500 },
+ 		timeout: { maxRetries: 1, baseDelayMs: 500 },
+-	});
++	}));
+ 	/** The `data` of an `openApi` response, `undefined` on 403/404 like `fetch`, throws on other errors */
+ 	private static openApiData<T>({ data, response }: { data?: T; response: Response }): T | undefined {
+ 		if (response.ok) return data;
+@@ -82,7 +85,8 @@ export class TidalApi {
+ 			// Retry a failed request once with a 1s delay
+ 			let retry = true;
+ 			while (true) {
+-				const res = await fetch(url, {
++				await this.rateGate.pass();
++				const res = await tidalFetch(url, {
+ 					headers: await this.getAuthHeaders(),
+ 				});
+ 				if (statusOK(res.status)) return res.json();
+@@ -207,7 +211,7 @@ export class TidalApi {
+ 	public static async playlistItemIds(playlistUUID: redux.ItemId): Promise<string[]> {
+ 		// The server caches this list by URL for a while after changes, a unique URL gets the current one
+ 		const url = `https://desktop.tidal.com/v1/playlists/${playlistUUID}/items?${this.queryArgs()}&limit=-1&_=${Date.now()}`;
+-		const res = await fetch(url, { headers: await this.getAuthHeaders() });
++		const res = await tidalFetch(url, { headers: await this.getAuthHeaders() });
+ 		if (!statusOK(res.status)) this.trace.err.withContext(url).throw(`${res.status} ${res.statusText}`);
+ 		const body: { items: { item: { itemUuid: string } }[] } = await res.json();
+ 		return body.items.map(({ item }) => item.itemUuid);

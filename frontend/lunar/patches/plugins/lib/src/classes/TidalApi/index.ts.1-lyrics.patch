@@ -1,0 +1,20 @@
+Global: a failed request for a track's lyrics is kept as "no lyrics" for the whole session.
+
+--- a/plugins/lib/src/classes/TidalApi/index.ts
++++ b/plugins/lib/src/classes/TidalApi/index.ts
+@@ -132,13 +132,12 @@ export class TidalApi {
+ 		return lyrics ?? this.openApiLyrics(trackId);
+ 	}
+ 	/** Lyrics from the OpenAPI, in the shape of the v1 API's lyrics */
+-	private static openApiLyrics = memoize(async (trackId: redux.ItemId): Promise<redux.Lyrics | undefined> => {
++	private static openApiLyrics = (trackId: redux.ItemId) => requestCache.get<redux.Lyrics>(`https://openapi.tidal.com/v2/tracks/${trackId}?include=lyrics`, async () => {
+ 		const resp = await this.openApi
+ 			.GET("/tracks/{id}", {
+ 				params: { path: { id: String(trackId) }, query: { countryCode: redux.store.getState().session.countryCode, include: ["lyrics"] } },
+ 			})
+-			.then((res) => this.openApiData(res))
+-			.catch(() => undefined);
++			.then((res) => this.openApiData(res));
+ 		const lyrics = resp?.included?.find((item): item is TApiLyrics => item.type === "lyrics")?.attributes;
+ 		if (!lyrics?.text) return undefined;
+ 		const provider = lyrics.provider;
