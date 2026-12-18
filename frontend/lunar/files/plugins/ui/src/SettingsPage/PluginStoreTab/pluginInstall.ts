@@ -7,7 +7,7 @@
 import { LunaPlugin, Tracer } from "@luna/core";
 import type { LunaPackageDependency } from "@luna/core";
 import { confirm } from "../../helpers/confirm";
-import { addToStores, storeUrls } from "./storeState";
+import { addToStores, storeUrls } from ".";
 
 type StorePackage = { plugins: string[] };
 

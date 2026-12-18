@@ -1,7 +1,7 @@
 /**
  * Centralized esbuild configuration - single entry point for all frontend builds.
  *
- * Built one at a time, in this order:
+ * render/ and plugins/ are assembled first (build/compose.ts), then built one at a time, in this order:
  *   Phase 1: Luna's plugins (luna-ui, luna-dev) as .mjs, served by luna_modules.rs
  *   Phase 2: Main bundle (bundle.js)
  *   Phase 3: Standalone ESM modules (luna-core, luna-lib, oby, helpers)
@@ -14,12 +14,15 @@ import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { build, defaultBuildOptions, RUNTIME_EXTERNALS, TYPE_ONLY_PACKAGES, getLunaDependencyExternals } from "./build";
+import { compose } from "./build/compose";
 import { dynamicExternalsPlugin } from "./build/plugins/dynamicExternals";
 import { typeOnlyPlugin } from "./build/plugins/typeOnly";
 import { coreSelfResolvePlugin } from "./build/plugins/coreSelfResolve";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = __dirname;
+
+compose(root);
 
 // Read version from Cargo.toml (single source of truth)
 const cargoToml = readFileSync(resolve(root, "../Cargo.toml"), "utf-8");

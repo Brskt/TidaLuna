@@ -1,10 +1,11 @@
 // Runtime discovery of Redux store via React Fiber tree walk.
 // TIDAL uses Vite/Rollup - no webpack runtime, no module cache accessible.
 
-import { interceptors, putInterceptors, runInterceptors } from "./exposeTidalInternals.patchAction";
+import { intercepted } from "./exposeTidalInternals.patchAction";
+import { tidalModules } from "./tidalModules";
 
-// Best-effort module registry. Empty under Vite/Rollup - no module cache accessible.
-export const tidalModules: Record<string, object> = {};
+// Empty under Vite/Rollup (no module cache accessible) until `seedTidalConfig` fills what it can.
+export { tidalModules };
 
 const POLL_INTERVAL = 100;
 const POLL_TIMEOUT = 30_000;
@@ -83,38 +84,29 @@ function findStoreViaReactFiber(): any | null {
 
 function patchDispatch(store: any): void {
 	const originalDispatch = store.dispatch.bind(store);
-	// Unintercepted re-dispatch channel for redux.actions[type], so a plugin's
-	// cancel-then-redispatch can't re-enter and loop; mirrors upstream's unwrapped creator.
+	// The page's own way past every hook, for an action it held back and sends again.
 	store.__lunaRawDispatch = originalDispatch;
-	store.dispatch = (action: any) => {
-		if (action && action.type && runInterceptors(interceptors[action.type], action)) return { type: "NOOP" };
-		return originalDispatch(action);
-	};
+	store.dispatch = (action: any) => (intercepted(action, "dispatch") ? { type: "NOOP" } : originalDispatch(action));
 }
 
 // A saga's `put` reaches the store through the closure `applyMiddleware` hands each middleware,
 // never through the `dispatch` `patchDispatch` wraps. The Rust filter routes redux-saga's PUT
 // runner through a slot the early runtime pinned (`saga_put.js`); this installs the handler
-// behind it. It runs its own registry, `putInterceptors`: TIDAL's sagas put types its components
-// also dispatch, and some bridge `interceptors` send to Rust unguarded (SEEK, a self-load's PLAY).
-// A cancelled put answers `NOOP` and stays out of the store and every other saga's `take`, which
-// then never resumes.
+// behind it. A cancelled put answers `NOOP` and stays out of the store and every other saga's
+// `take`, which then never resumes.
 function installSagaPutTap(): void {
 	const install = (globalThis as any).__lunaSagaPutInstall;
 	if (typeof install !== "function") {
-		console.warn("[luna:redux] no saga put slot: the early runtime did not run here; saga-put interceptors are inert");
+		console.warn("[luna:redux] no saga put slot: the early runtime did not run here; hooks miss every action a saga puts");
 		return;
 	}
-	const taken = install((action: any, dispatch: (action: any) => any) => {
-		if (action && action.type && runInterceptors(putInterceptors[action.type], action)) return { type: "NOOP" };
-		return dispatch(action);
-	});
+	const taken = install((action: any, dispatch: (action: any) => any) => (intercepted(action, "put") ? { type: "NOOP" } : dispatch(action)));
 	if (!taken) {
-		console.warn("[luna:redux] saga put slot already taken; saga-put interceptors are inert");
+		console.warn("[luna:redux] saga put slot already taken; hooks miss every action a saga puts");
 		return;
 	}
 	if (!(globalThis as any).__lunaSagaPutSeen()) {
-		console.warn("[luna:redux] no saga put has reached the tap: its rewrite did not match; saga-put interceptors are inert");
+		console.warn("[luna:redux] no saga put has reached the tap: its rewrite did not match; hooks miss every action a saga puts");
 	}
 }
 

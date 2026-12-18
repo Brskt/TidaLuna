@@ -22,6 +22,11 @@ export class BoundedCache<K, V> {
 		return this.map.size;
 	}
 
+	/** The keys, least recently used first. */
+	public keys(): K[] {
+		return [...this.map.keys()];
+	}
+
 	public has(key: K): boolean {
 		return this.map.has(key);
 	}

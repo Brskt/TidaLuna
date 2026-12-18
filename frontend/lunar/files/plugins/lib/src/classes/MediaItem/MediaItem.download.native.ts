@@ -1,4 +1,4 @@
-import type { PlaybackInfo } from "../../helpers";
+import type { PlaybackInfo, VideoPlaybackInfo } from "../../helpers";
 import type { MetaTags } from "./MediaItem.tags";
 import { invokeIpc } from "../../../../../src/ipc";
 
@@ -13,7 +13,10 @@ export const downloadProgress = async (_trackId: any) => undefined;
 // Both manifests reduce to a url list Rust fetches in order and concatenates. BTS gives one; DASH
 // gives its init segment followed by its media segments, which concatenate into a fragmented MP4
 // that Rust remuxes to a progressive one before tagging it.
-export const download = async (playbackInfo: PlaybackInfo, path: string | string[], tags?: MetaTags): Promise<void> => {
+//
+// Answers the path Rust wrote: the name in it is cleaned of what a file name cannot hold.
+export const download = async (playbackInfo: PlaybackInfo | VideoPlaybackInfo, path: string | string[], tags?: MetaTags): Promise<string> => {
+	if ("videoId" in playbackInfo) throw new Error("Videos cannot be downloaded, only tracks");
 	const dest = Array.isArray(path) ? path.join("/") : path;
 	let payload: Record<string, unknown>;
 	switch (playbackInfo.manifestMimeType) {
@@ -26,12 +29,12 @@ export const download = async (playbackInfo: PlaybackInfo, path: string | string
 			};
 			break;
 		case "application/dash+xml":
-			payload = { urls: [playbackInfo.manifest.initUrl, ...playbackInfo.manifest.segmentUrls], tags };
+			payload = { urls: playbackInfo.manifest.tracks.audios[0].segments.map(({ url }) => url), tags };
 			break;
 		default:
 			throw new Error(`Downloads of ${(playbackInfo as PlaybackInfo).manifestMimeType} are not supported`);
 	}
-	await invokeIpc(
+	return invokeIpc(
 		"plugin.download",
 		JSON.stringify({ manifestMimeType: playbackInfo.manifestMimeType, path: dest, ...payload }),
 	);

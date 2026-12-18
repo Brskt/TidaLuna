@@ -27,6 +27,9 @@ const waiting = new Map<string, Array<() => void>>();
 
 (globalThis as any).__LUNAR_TEST_IPC__ = sent;
 
+// `src/bootstrap.ts` publishes it before any @luna module, and `LunaPlugin` listens on it as it loads.
+(globalThis as any).__ipcRenderer = { invoke: async () => undefined, send: () => {}, on: () => () => {}, once: () => () => {} };
+
 // What the app's init script publishes before the page runs; a test that needs one absent deletes
 // it, and `afterEach` puts it back.
 (window as any).__TIDALUNAR_FRAGMENT_DEADLINE_MS__ = 20_000;

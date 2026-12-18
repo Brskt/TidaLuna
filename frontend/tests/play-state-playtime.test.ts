@@ -9,7 +9,7 @@ import { expect, mock, test } from "bun:test";
 type Interceptor = (state: string) => void;
 const stateInterceptors: Interceptor[] = [];
 
-mock.module("@luna/core", () => ({ findModuleByProperty: () => undefined }));
+mock.module("@luna/core", () => ({ findModuleByProperty: () => undefined, LunaPlugin: {} }));
 mock.module("../plugins/lib/src/index.safe", () => ({
 	libTrace: { withSource: () => ({ trace: { err: { withContext: () => ({}) } } }) },
 	unloads: new Set(),

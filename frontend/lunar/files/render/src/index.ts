@@ -2,10 +2,12 @@
 // Re-exports all upstream APIs. Initialization is deferred via initCore().
 
 export { tidalModules, initTidalInternals, seedTidalConfig } from "./exposeTidalInternals";
-export { buildActions, interceptors, putInterceptors } from "./exposeTidalInternals.patchAction";
+export { buildActions, interceptors } from "./exposeTidalInternals.patchAction";
 
 export * as ftch from "./helpers/fetch";
 export { BoundedCache } from "./helpers/BoundedCache";
+export { SingleFlight } from "./helpers/SingleFlight";
+export { requestCache, type RequestCacheRule } from "./requestCache";
 export { findModuleByProperty, findModuleProperty, recursiveSearch } from "./helpers/findModule";
 export { unloadSet, type LunaUnload, type LunaUnloads, type NullishLunaUnloads } from "./helpers/unloadSet";
 
@@ -14,6 +16,7 @@ export { Messager, Tracer } from "./trace";
 export { modules, defineHostModule, reduxStore, initModules } from "./modules";
 
 export * from "./LunaPlugin";
+export * from "./LunaPlugin.host";
 export * from "./ReactiveStore";
 export * from "./SettingsTransfer";
 

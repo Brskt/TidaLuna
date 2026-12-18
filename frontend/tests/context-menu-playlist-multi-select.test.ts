@@ -17,7 +17,7 @@ mock.module("../plugins/lib/src/index.safe", () => ({
 mock.module("../plugins/lib/src/redux", () => ({
 	intercept: (type: string, _unloads: unknown, cb: (payload: unknown) => unknown) => void interceptors.set(type, cb),
 }));
-mock.module("../plugins/lib/src/helpers", () => ({ observePromise: async () => menu }));
+mock.module("../plugins/lib/src/helpers", () => ({ observePromise: async () => menu, listenerError: (_: string, fallback: unknown) => fallback }));
 mock.module("../plugins/lib/src/classes/Album", () => ({ Album: {} }));
 mock.module("../plugins/lib/src/classes/Playlist", () => ({ Playlist: {} }));
 mock.module("../plugins/lib/src/classes/MediaItem", () => ({

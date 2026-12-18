@@ -633,8 +633,8 @@ fn an_apply_is_refused_for_a_channel_the_user_left() {
 ///
 /// The match below has no wildcard on purpose. A variant added to `UpdaterPhase` will not
 /// compile here until someone names its wire tag, and that is the moment to add the matching
-/// branch to `hydrateUpdater` in `frontend/plugins/ui/src/updater/state.ts`. Nothing else
-/// links the two definitions: there is no codegen, the reply reaches the renderer untyped,
+/// branch to `hydrateUpdater` in `frontend/lunar/files/plugins/ui/src/updater/state.ts`. Nothing
+/// else links the two definitions: there is no codegen, the reply reaches the renderer untyped,
 /// and a tag no branch there listed used to fall through in silence, which is how `Applying`
 /// arrived at both surfaces painted as an offer.
 #[test]

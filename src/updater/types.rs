@@ -51,8 +51,8 @@ pub(crate) enum UpdaterPhase {
 ///
 /// Held beside the phase it carries rather than inside the handler, so a test can pin the shape
 /// that crosses the bridge. The renderer reads these tags with a hand-written union
-/// (`hydrateUpdater` in `frontend/plugins/ui/src/updater/state.ts`) and there is no codegen
-/// between the two: a variant added here and left unlisted there stops matching, which is how
+/// (`hydrateUpdater` in `frontend/lunar/files/plugins/ui/src/updater/state.ts`) and there is no
+/// codegen between the two: a variant added here and left unlisted there stops matching, which is how
 /// `Applying` reached both surfaces painted as an offer.
 #[derive(Serialize)]
 pub(super) struct StatusResponse<'a> {

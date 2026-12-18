@@ -31,6 +31,7 @@ shiguredo_mp4 = "2026.5.0"
 [workspace.metadata.typos.files]
 extend-exclude = [
   "frontend/luna/",
+  "frontend/lunar/patches/",
 ] # quoted byte for byte
 
 [workspace.metadata.typos.default]

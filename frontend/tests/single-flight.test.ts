@@ -1,4 +1,4 @@
-// Tests `plugins/lib/src/helpers/SingleFlight.ts`, which stops the same lookup being run more
+// Tests `render/src/helpers/SingleFlight.ts`, which stops the same lookup being run more
 // than once at a time.
 //
 // The window it closes: `ContentBase._instances` fills only when a lookup RESOLVES. Between
@@ -10,7 +10,7 @@
 
 import { expect, test } from "bun:test";
 
-import { SingleFlight } from "../plugins/lib/src/helpers/SingleFlight";
+import { SingleFlight } from "../render/src/helpers/SingleFlight";
 
 const deferred = <T>() => {
 	const { promise, resolve, reject } = Promise.withResolvers<T>();

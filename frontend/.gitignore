@@ -6,6 +6,11 @@ out
 dist
 *.tgz
 
+# assembled from luna/ and lunar/ by build/compose.ts
+/render
+/plugins
+/lunar/.generated.json
+
 # code coverage
 coverage
 *.lcov
