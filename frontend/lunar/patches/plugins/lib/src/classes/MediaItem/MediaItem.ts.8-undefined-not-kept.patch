@@ -1,0 +1,26 @@
+Global: formatInfo keeps a refused ask (403/404) as the answer, a track that answered before then reads as not available until the page reloads.
+
+--- a/plugins/lib/src/classes/MediaItem/MediaItem.ts
++++ b/plugins/lib/src/classes/MediaItem/MediaItem.ts
+@@ -457,14 +457,19 @@
+ 	// #region PlaybackInfo
+ 	/** When each `formatInfo` answer was asked for: the urls in it are signed for an hour, TIDAL gives no expiry */
+ 	private readonly askedAt = new WeakMap<PlaybackInfo, number>();
+-	/** For what does not expire (format, extension), asked once per quality. For a stream url use `playbackInfo` */
++	/** For what does not expire (format, extension), asked once per quality while TIDAL answers. For a stream url use `playbackInfo` */
+ 	private formatInfo: Memoized<(audioQuality?: redux.AudioQuality) => Promise<PlaybackInfo | undefined>> = memoize(
+ 		async (audioQuality?: redux.AudioQuality) => {
+ 			if (this.contentType !== "track") return undefined;
++			const requested = audioQuality;
+ 			audioQuality ??= Quality.Max.audioQuality;
+ 			const asked = Date.now();
+ 			const playbackInfo = await getPlaybackInfo(this.servedId, audioQuality);
+-			if (!playbackInfo) return undefined;
++			if (!playbackInfo) {
++				// A refused ask is not kept: the next question asks again, `TidalApi` answers at once for a track it knows is gone
++				this.formatInfo.clear(requested);
++				return undefined;
++			}
+ 			this.askedAt.set(playbackInfo, asked);
+ 			const [_, emitFormat] = this.formatEmitters[audioQuality] ?? [];
+ 			this.cache.format ??= {};

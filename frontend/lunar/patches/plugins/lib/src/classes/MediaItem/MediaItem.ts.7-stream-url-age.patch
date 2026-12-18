@@ -1,0 +1,55 @@
+Global: updateFormat reads the size of a stream with a HEAD on a url from formatInfo, which keeps its first answer for the life of the item and the urls in it expire after an hour.
+
+--- a/plugins/lib/src/classes/MediaItem/MediaItem.ts
++++ b/plugins/lib/src/classes/MediaItem/MediaItem.ts
+@@ -33,6 +33,9 @@
+ 	actualAudioQuality?: redux.AudioQuality;
+ };
+ 
++// The rule `TidalApi` registers for playbackinfo answers: their urls are signed for an hour
++const streamUrlMaxAgeMs = 45 * 60_000;
++
+ export class MediaItem extends ContentBase {
+ 	public static readonly trace: Tracer = libTrace.withSource(".MediaItem").trace;
+ 	public static readonly availableTags = availableTags;
+@@ -452,13 +455,17 @@
+ 	// #endregion
+ 
+ 	// #region PlaybackInfo
++	/** When each `formatInfo` answer was asked for: the urls in it are signed for an hour, TIDAL gives no expiry */
++	private readonly askedAt = new WeakMap<PlaybackInfo, number>();
+ 	/** For what does not expire (format, extension), asked once per quality. For a stream url use `playbackInfo` */
+ 	private formatInfo: Memoized<(audioQuality?: redux.AudioQuality) => Promise<PlaybackInfo | undefined>> = memoize(
+ 		async (audioQuality?: redux.AudioQuality) => {
+ 			if (this.contentType !== "track") return undefined;
+ 			audioQuality ??= Quality.Max.audioQuality;
++			const asked = Date.now();
+ 			const playbackInfo = await getPlaybackInfo(this.servedId, audioQuality);
+ 			if (!playbackInfo) return undefined;
++			this.askedAt.set(playbackInfo, asked);
+ 			const [_, emitFormat] = this.formatEmitters[audioQuality] ?? [];
+ 			this.cache.format ??= {};
+ 			this.cache.format[audioQuality] = {
+@@ -471,6 +478,13 @@
+ 			return playbackInfo;
+ 		},
+ 	);
++	/** `formatInfo` with urls TIDAL still honours: asked again once the answer is older than `TidalApi` keeps one */
++	private async streamInfo(audioQuality: redux.AudioQuality): Promise<PlaybackInfo | undefined> {
++		const playbackInfo = await this.formatInfo(audioQuality);
++		const asked = playbackInfo && this.askedAt.get(playbackInfo);
++		if (asked !== undefined && Date.now() - asked > streamUrlMaxAgeMs) return this.playbackInfo(audioQuality);
++		return playbackInfo;
++	}
+ 	/** Asked again on every call, concurrent ones share a request */
+ 	public playbackInfo(audioQuality?: redux.AudioQuality): Promise<PlaybackInfo | undefined> {
+ 		this.formatInfo.clear(audioQuality);
+@@ -546,7 +560,7 @@
+ 		if (format.bitrate !== undefined && format.sampleRate !== undefined && force !== true) return format;
+ 		if (force !== true && isSettled(format, this)) return format;
+ 
+-		const playbackInfo = await this.formatInfo(audioQuality);
++		const playbackInfo = await this.streamInfo(audioQuality);
+ 		// formatInfo put another object there
+ 		format = this.cache.format[audioQuality] ??= {};
+ 		if (!playbackInfo) {

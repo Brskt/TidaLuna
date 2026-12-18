@@ -1,0 +1,30 @@
+Global: playbackInfo marks a track unavailable for the life of the page on any 403/404, also one TIDAL answered for before, and the track is never asked again.
+
+--- a/plugins/lib/src/classes/TidalApi/index.ts
++++ b/plugins/lib/src/classes/TidalApi/index.ts
+@@ -25,6 +25,9 @@
+ export class TidalApi {
+ 	public static trace: Tracer = libTrace.withSource("TidalApi").trace;
+ 	private static unavailableTracks = new Set<redux.ItemId>();
++	// A 403 on a track TIDAL answered for before is no verdict on it, only one it never answered for stays marked.
++	// Both sets are keyed by `String(id)`: callers pass the id as a number (MediaItem) and as a string (stream-info, AudioCache)
++	private static answeredTracks = new Set<string>();
+ 
+ 	public static async getAuthHeaders() {
+ 		const clientId = redux.store.getState().session?.clientId;
+@@ -115,1 +116,2 @@
+-		if (this.unavailableTracks.has(trackId)) return undefined;
++		const key = String(trackId);
++		if (this.unavailableTracks.has(key)) return undefined;
+@@ -118,7 +121,11 @@
+ 				`https://desktop.tidal.com/v1/tracks/${trackId}/playbackinfo?audioquality=${audioQuality}&playbackmode=STREAM&assetpresentation=FULL`,
+ 			),
+ 		);
+-		if (result === undefined) this.unavailableTracks.add(trackId);
++		if (result !== undefined) {
++			this.answeredTracks.add(key);
++			this.unavailableTracks.delete(key);
++		} else if (!this.answeredTracks.has(key)) this.unavailableTracks.add(key);
+ 		return result;
+ 	}
+ 
