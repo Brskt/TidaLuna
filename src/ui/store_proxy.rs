@@ -89,9 +89,8 @@ async fn fetch_store(url: &str) -> Option<Vec<u8>> {
     is_store_manifest(&body).then_some(body)
 }
 
-/// How many stores load at once: six, the page's own `MAX_CONCURRENT_STORE_FETCHES` (a page that
-/// keeps to it never queues here). Kept apart from the permits of `plugin.fetch`, which a
-/// plugin can hold; 64 waiting still takes every default store at once.
+/// Six stores load at once, the page asking for its 28 defaults together. Kept apart from the
+/// permits of `plugin.fetch`, which a plugin can hold; 64 waiting still takes every default store.
 static STORE_FETCHES: LazyLock<Pool> = LazyLock::new(|| Pool::with_queue_cap(6, 64));
 
 /// A JSON object carrying a `plugins` array, judged without building the tree the byte cap does

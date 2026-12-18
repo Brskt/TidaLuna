@@ -111,6 +111,8 @@ function stopRefusedNote(pulled: Pulled, why: string): string {
 export type ReloadAllResult = {
     reloaded: string[];
     notReloaded: { name: string; reason: string }[];
+    // The plugins of `notReloaded`: what the original's `reloadAll` answers.
+    failed: LunaPlugin[];
 };
 
 const CHANGED_DURING_RELOAD = "Turned off or removed while reloading";
@@ -137,9 +139,15 @@ export class LunaPlugin {
     // Reactive state (Signal-backed)
     loading = new Signal<boolean>(false);
     fetching = new Signal<boolean>(false);
-    loadError = new Signal<string | undefined>(undefined);
+    // Why the plugin is not running: a dependant must not load against it.
+    startError = new Signal<string | undefined>(undefined);
     // A listener of the running plugin threw: shown on its card, the plugin runs on.
     runtimeError = new Signal<string | undefined>(undefined);
+    // What the card shows: why the plugin is not running, else what a listener threw.
+    loadError = new Signal<string | undefined>(undefined);
+    // The version the Update button offers, from Rust: the launch set to only look found it, or a
+    // version that failed to start is offered again. One object per version, for the button's reads.
+    readonly pendingUpdate = new Signal<PluginPackage | undefined>(undefined);
 
     // Private
     private reloadTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -163,6 +171,9 @@ export class LunaPlugin {
         this.store = obyStore(store);
         this.name = this.store.package.name;
         this.url = this.store.url;
+        const show = () => (this.loadError._ = this.startError._ ?? this.runtimeError._);
+        this.startError.onValue(show);
+        this.runtimeError.onValue(show);
     }
 
     get enabled(): boolean {
@@ -188,7 +199,7 @@ export class LunaPlugin {
     // On and not stopped by a failure: a plugin left on after this machine failed to start it
     // carries the reason, and a dependant must not load against it.
     get running(): boolean {
-        return this.enabled && this.loadError._ === undefined;
+        return this.enabled && this.startError._ === undefined;
     }
 
     get liveReload(): boolean {
@@ -235,19 +246,20 @@ export class LunaPlugin {
         return LunaPlugin.getInstalled().filter(p => p.dependsOn(pluginName));
     }
 
-    onSetEnabled(callback: (enabled: boolean) => void): () => void {
+    // Bound: the original's settings card hands them to React on their own.
+    onSetEnabled = (callback: (enabled: boolean) => void): (() => void) => {
         this.enabledListeners.add(callback);
         return () => {
             this.enabledListeners.delete(callback);
         };
-    }
+    };
 
-    onSetLiveReload(callback: (liveReload: boolean) => void): () => void {
+    onSetLiveReload = (callback: (liveReload: boolean) => void): (() => void) => {
         this.liveReloadListeners.add(callback);
         return () => {
             this.liveReloadListeners.delete(callback);
         };
-    }
+    };
 
     // `undefined` hides the note shown.
     onUpdateNote(callback: (note: string | undefined) => void): () => void {
@@ -261,6 +273,11 @@ export class LunaPlugin {
     reportListenerError(registrar: string, err: unknown): void {
         this.runtimeError._ = `${registrar}: ${describeError(err)}`;
         console.error(`[${this.name}] Listener error in ${registrar}:`, err);
+    }
+
+    /** The original's name for the same thing, called by its `listenerError`. */
+    setLoadError(message: string): void {
+        this.runtimeError._ = message;
     }
 
     private note(text: string | undefined): void {
@@ -313,7 +330,7 @@ export class LunaPlugin {
                     // Installed and visible, off until its row says otherwise
                     this.store.enabled = false;
                     this.enabled = false;
-                    this.loadError._ = enableErr instanceof Error ? enableErr.message : String(enableErr);
+                    this.startError._ = enableErr instanceof Error ? enableErr.message : String(enableErr);
                     void this.followRow();
                     syncUpstream(this.url, this);
                 }
@@ -356,7 +373,7 @@ export class LunaPlugin {
         this.acted = true;
         this.rowEpoch++;
         this.loading._ = true;
-        this.loadError._ = undefined; // Clear any previous error (e.g., timeout from last attempt)
+        this.startError._ = undefined; // Clear any previous error (e.g., timeout from last attempt)
         this.runtimeError._ = undefined;
         try {
             // Auto-activate disabled dependencies (recursive)
@@ -364,14 +381,14 @@ export class LunaPlugin {
                 const depPlugin = LunaPlugin.getByName(dep.name);
                 if (!depPlugin || !depPlugin.store.installed) {
                     console.error(`[luna:plugin] Missing dependency '${dep.name}' for '${this.name}'`);
-                    this.loadError._ = `Dependency '${dep.name}' is not installed`;
+                    this.startError._ = `Dependency '${dep.name}' is not installed`;
                     return;
                 }
                 if (!depPlugin.running) {
                     await depPlugin.enable(visited);
                     if (!depPlugin.running) {
                         console.error(`[luna:plugin] Dependency '${dep.name}' failed to enable`);
-                        this.loadError._ = `Dependency '${dep.name}' is not running`;
+                        this.startError._ = `Dependency '${dep.name}' is not running`;
                         return;
                     }
                 }
@@ -388,7 +405,7 @@ export class LunaPlugin {
             // machine's, and only a plugin that failed by itself is turned off.
             this.enabled = false;
             // On the card, not only in the console: the switch falling back to off says nothing.
-            this.loadError._ = e instanceof Error ? e.message : String(e);
+            this.startError._ = e instanceof Error ? e.message : String(e);
             console.error(`[luna:plugin] Failed to enable '${this.name}':`, e);
             void this.followRow();
         } finally {
@@ -429,7 +446,8 @@ export class LunaPlugin {
 
     // A restart's stop: Rust unloads the plugin and leaves its flag as the user set it. A start
     // refused next keeps the switch on with its reason, and the next load retries it.
-    private async unload(): Promise<void> {
+    // Never named `unload`: the original class calls that on every plugin of its registry.
+    private async unloadInHost(): Promise<void> {
         this.acted = true;
         this.rowEpoch++;
         this.loading._ = true;
@@ -445,7 +463,7 @@ export class LunaPlugin {
     // What a stopped load leaves behind. Stopped on purpose: a failure reason must not outlive the
     // attempt it explains.
     private dropLoad(): void {
-        this.loadError._ = undefined;
+        this.startError._ = undefined;
         this.runtimeError._ = undefined;
         this.exports = undefined;
         if ((window as any).__pluginExports) {
@@ -493,7 +511,7 @@ export class LunaPlugin {
     // unload while plugins depending on this one run, and it then runs as it was.
     private async restart(pulled: Pulled | undefined): Promise<void> {
         try {
-            await this.unload();
+            await this.unloadInHost();
         } catch (e) {
             if (pulled === undefined) {
                 console.error(`[luna:plugin] Failed to reload '${this.name}':`, e);
@@ -512,10 +530,6 @@ export class LunaPlugin {
         LunaPlugin.reloadingAll ??= LunaPlugin.runReloadAll().finally(() => {
             LunaPlugin.reloadingAll = undefined;
         });
-        return LunaPlugin.reloadingAll;
-    }
-
-    static get reloadAllInFlight(): Promise<ReloadAllResult> | undefined {
         return LunaPlugin.reloadingAll;
     }
 
@@ -559,11 +573,14 @@ export class LunaPlugin {
             }
         }
         // Read from the final state: a dependant's enable() can start a dependency once more.
-        const result: ReloadAllResult = { reloaded: [], notReloaded: [] };
+        const result: ReloadAllResult = { reloaded: [], notReloaded: [], failed: [] };
         for (const p of set) {
-            const reason = left.get(p) ?? (p.running ? undefined : p.loadError._ ?? "Not running");
+            const reason = left.get(p) ?? (p.running ? undefined : p.startError._ ?? "Not running");
             if (reason === undefined) result.reloaded.push(p.name);
-            else result.notReloaded.push({ name: p.name, reason });
+            else {
+                result.notReloaded.push({ name: p.name, reason });
+                result.failed.push(p);
+            }
         }
         return result;
     }
@@ -582,7 +599,7 @@ export class LunaPlugin {
                     continue;
                 }
                 try {
-                    await p.unload();
+                    await p.unloadInHost();
                 } catch (e) {
                     const note = stopRefusedNote(pulledOf.get(p)!, e instanceof Error ? e.message : String(e));
                     p.note(note);
@@ -774,7 +791,7 @@ export class LunaPlugin {
         const plugin = new LunaPlugin(store);
         // Why Rust will not load this plugin, carried by its row: the startup pass that disables it
         // runs before this page listens; the row is the one channel that reaches the card.
-        if (info.loadError) plugin.loadError._ = info.loadError;
+        if (info.loadError) plugin.startError._ = info.loadError;
         LunaPlugin.plugins[info.url] = plugin;
         return plugin;
     }

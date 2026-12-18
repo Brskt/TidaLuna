@@ -1,0 +1,12 @@
+Host: a library is a kind of plugin here, and @luna/ui is one.
+
+--- a/plugins/ui/package.json
++++ b/plugins/ui/package.json
+@@ -1,6 +1,7 @@
+ {
+ 	"name": "@luna/ui",
+ 	"description": "Luna UI providing components and settings page",
++	"luna": { "type": "library" },
+ 	"author": {
+ 		"name": "Inrixia",
+ 		"url": "https://github.com/Inrixia",

@@ -128,7 +128,7 @@ test("a dependant is not started while its dependency is not running", async () 
 	listed = { rows: [{ url: DEP_URL, enabled: true }] };
 	// Left on by a start this machine could not finish, as the load pass reports it.
 	LunaPlugin.fromPluginInfo({ url: DEP_URL, name: "DepStopped", manifest: "{}", enabled: true, installed: true });
-	LunaPlugin.getByUrl(DEP_URL)!.loadError._ = undelivered;
+	LunaPlugin.getByUrl(DEP_URL)!.startError._ = undelivered;
 	const dependant = listedPlugin(DEPENDANT_URL, "Dependant", {
 		name: "Dependant",
 		luna: { dependencies: [{ name: "DepStopped", storeUrl: "https://x" }] },
@@ -137,4 +137,30 @@ test("a dependant is not started while its dependency is not running", async () 
 	await settle();
 	expect(enableCalls).toEqual([DEP_URL]);
 	expect(dependant.loadError._).toContain("DepStopped");
+});
+
+// The original's card reads `loadError` alone: a listener's error shows there, and the plugin it came
+// from still counts as running for its dependants.
+test("a listener's error shows on the card and leaves the plugin running", () => {
+	const plugin = LunaPlugin.fromPluginInfo({ url: "https://x/listener-threw", name: "Threw", manifest: "{}", enabled: true, installed: true });
+	plugin.setLoadError("MediaItem.onPreload: bad");
+	expect(plugin.loadError._).toBe("MediaItem.onPreload: bad");
+	expect(plugin.running).toBe(true);
+
+	plugin.startError._ = "stopped";
+	expect(plugin.loadError._).toBe("stopped");
+	plugin.startError._ = undefined;
+	expect(plugin.loadError._).toBe("MediaItem.onPreload: bad");
+});
+
+// The original's card hands `onSetEnabled` to React on its own, away from its plugin.
+test("onSetEnabled works handed on alone", () => {
+	const plugin = listedPlugin("https://x/detached", "Detached");
+	const { onSetEnabled } = plugin;
+	const seen: boolean[] = [];
+	const stop = onSetEnabled((enabled) => seen.push(enabled));
+	plugin.enabled = true;
+	stop();
+	plugin.enabled = false;
+	expect(seen).toEqual([true]);
 });

@@ -164,13 +164,11 @@ test("a second call joins the run in flight", async () => {
 	const first = LunaPlugin.reloadAll();
 	const second = LunaPlugin.reloadAll();
 	expect(second).toBe(first);
-	expect(LunaPlugin.reloadAllInFlight).toBe(first);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	release();
 	await first;
 
 	expect(calls).toEqual(["unload only", "enable only"]);
-	expect(LunaPlugin.reloadAllInFlight).toBeUndefined();
 });
 
 test("a new version that declares a dependency is ordered by it", async () => {

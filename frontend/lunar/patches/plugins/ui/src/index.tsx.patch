@@ -1,0 +1,54 @@
+Host: the app's own settings, notices and device dialog, and no offer of Luna's client updates.
+
+--- a/plugins/ui/src/index.tsx
++++ b/plugins/ui/src/index.tsx
+@@ -1,9 +1,7 @@
+ import { ConfirmProvider } from "material-ui-confirm";
+ import React from "react";
+-import semverGt from "semver/functions/gt";
+-import semverRcompare from "semver/functions/rcompare";
+ 
+-import { ContextMenu, ipcRenderer, safeTimeout } from "@luna/lib";
++import { ContextMenu, ipcRenderer } from "@luna/lib";
+ 
+ import { Page } from "./classes/Page";
+ 
+@@ -14,11 +12,10 @@ import { currentSettingsTab, LunaPage } from "./SettingsPage";
+ export { currentSettingsTab, SettingsTabs } from "./SettingsPage";
+ export type { SettingsTabContent, SettingsTabDefinition, SettingsTabOverride, SettingsTabProps } from "./SettingsPage";
+ import { addToStores, normalizeStoreUrl, storeUrls } from "./SettingsPage/PluginStoreTab";
+-import { fetchReleases } from "./SettingsPage/SettingsTab/LunaClientUpdate";
+ 
+-import { pkg } from "../../lib.native/src/index.native";
+ import { unloads } from "./index.safe";
+ import "./logoutConfirm";
++import "./host";
+ 
+ export * from "./classes";
+ export * from "./components";
+@@ -83,25 +80,3 @@ ipcRenderer.onOpenUrl(unloads, async (reqUrl) => {
+ 	}
+ 	if (route.startsWith("settings")) settingsPage.open();
+ });
+-
+-safeTimeout(unloads, async () => {
+-	const latestReleaseTag = (await fetchReleases())
+-		.filter((release) => !release.prerelease)
+-		.map((rel) => rel.tag_name)
+-		.sort(semverRcompare)[0];
+-	if (semverGt(latestReleaseTag, (await pkg()).version!, true)) {
+-		const res = await confirm({
+-			title: (
+-				<>
+-					New version available! <b>{latestReleaseTag}</b>
+-				</>
+-			),
+-			description: "There is a new TidaLuna client version available. Open settings to update?",
+-			confirmationText: "Open Settings",
+-			cancellationText: "Close",
+-		});
+-		if (!res.confirmed) return;
+-		currentSettingsTab._ = "Settings";
+-		settingsPage.open();
+-	}
+-});

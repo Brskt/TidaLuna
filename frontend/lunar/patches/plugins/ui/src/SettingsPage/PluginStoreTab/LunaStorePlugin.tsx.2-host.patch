@@ -1,0 +1,42 @@
+Host: a plugin installs with the libraries it depends on, and the card follows the object the registry holds for
+its url.
+
+--- a/plugins/ui/src/SettingsPage/PluginStoreTab/LunaStorePlugin.tsx
++++ b/plugins/ui/src/SettingsPage/PluginStoreTab/LunaStorePlugin.tsx
+@@ -2,7 +2,9 @@ import { LunaPlugin } from "@luna/core";
+ 
+ import React, { useEffect, useState } from "react";
+ 
++import { useFollowRegistry, useHostDesc } from "../../host/pluginCard";
+ import { LunaPluginHeader } from "../PluginsTab/LunaPluginHeader";
++import { installPluginWithLibraries, uninstallPluginWithDependenciesCheck } from "./pluginInstall";
+ 
+ import ButtonBase from "@mui/material/ButtonBase";
+ import Typography from "@mui/material/Typography";
+@@ -21,6 +23,8 @@ export const LunaStorePlugin = React.memo(({ url }: { url: string }) => {
+ 			current = false;
+ 		};
+ 	}, [url]);
++	useFollowRegistry(setPlugin);
++	const desc = useHostDesc(plugin, plugin?.package?.description);
+ 
+ 	if (!plugin) return null;
+ 
+@@ -44,7 +48,7 @@ export const LunaStorePlugin = React.memo(({ url }: { url: string }) => {
+ 				width: "100%",
+ 			}}
+ 			style={{ textAlign: "left" }}
+-			onClick={() => (plugin.installed ? plugin.uninstall() : plugin.install())}
++			onClick={() => (plugin.installed ? uninstallPluginWithDependenciesCheck(plugin) : installPluginWithLibraries(plugin))}
+ 		>
+ 			<LunaPluginHeader
+ 				sx={{ transition: "opacity 0.3s ease-in-out", opacity: isHovered ? 0.2 : 1, width: "100%" }}
+@@ -52,7 +56,7 @@ export const LunaStorePlugin = React.memo(({ url }: { url: string }) => {
+ 				version={version}
+ 				loadError={loadError}
+ 				author={plugin.package?.author}
+-				desc={plugin.package?.description}
++				desc={desc}
+ 			/>
+ 			<Typography
+ 				sx={{

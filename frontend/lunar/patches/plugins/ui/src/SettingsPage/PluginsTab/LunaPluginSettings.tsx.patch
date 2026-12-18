@@ -1,0 +1,50 @@
+Host: the plugin's Settings come after its card, and the card also says what a Reload found and which libraries the
+plugin is or needs. An uninstall says why it was refused.
+
+--- a/plugins/ui/src/SettingsPage/PluginsTab/LunaPluginSettings.tsx
++++ b/plugins/ui/src/SettingsPage/PluginsTab/LunaPluginSettings.tsx
+@@ -16,6 +16,8 @@ import { LunaSwitch, LunaTrashButton, SpinningButton } from "../../components";
+ import { LiveReloadToggle } from "./LiveReloadToggle";
+ import { LunaPluginHeader } from "./LunaPluginHeader";
+ import { PluginUpdateButton } from "./update/PluginUpdateButton";
++import { useHostDesc, usePluginSettings } from "../../host/pluginCard";
++import { uninstallPluginWithDependenciesCheck } from "../PluginStoreTab/pluginInstall";
+ 
+ import SettingsIcon from "@mui/icons-material/Settings";
+ import { grey, red } from "@mui/material/colors";
+@@ -83,7 +85,9 @@ export const LunaPluginSettings = React.memo(({ plugin }: { plugin: LunaPlugin }
+ 	// Memoize callbacks
+ 	const handleReload = React.useCallback(plugin.reload.bind(plugin), [plugin]);
+ 	const toggleEnabled = React.useCallback((_: unknown, checked: boolean) => (checked ? plugin.enable() : plugin.disable()), [plugin]);
+-	const uninstall = React.useCallback(plugin.uninstall.bind(plugin), [plugin]);
++	const uninstall = React.useCallback(() => uninstallPluginWithDependenciesCheck(plugin), [plugin]);
++	const Settings = usePluginSettings(plugin);
++	const hostDesc = useHostDesc(plugin, pkg.description);
+ 
+ 	if (!installed) return null;
+ 
+@@ -92,7 +96,6 @@ export const LunaPluginSettings = React.memo(({ plugin }: { plugin: LunaPlugin }
+ 	const isDev = plugin.store.url.startsWith("http://127.0.0.1");
+ 
+ 	const author = pkg.author;
+-	const desc = pkg.description;
+ 	const name = pkg.name;
+ 	const link = pkg.homepage ?? pkg.repository?.url;
+ 	let version = isDev ? `${pkg.version ?? ""} [DEV]` : pkg.version;
+@@ -100,7 +103,6 @@ export const LunaPluginSettings = React.memo(({ plugin }: { plugin: LunaPlugin }
+ 	// Dont allow disabling core plugins
+ 	const isCore = LunaPlugin.corePlugins.has(name);
+ 
+-	const Settings = plugin.exports?.Settings;
+ 	const hasSettings = Settings !== undefined && Settings !== null;
+ 
+ 	return (
+@@ -121,7 +123,7 @@ export const LunaPluginSettings = React.memo(({ plugin }: { plugin: LunaPlugin }
+ 				link={link}
+ 				loadError={loadError}
+ 				author={collapsed ? undefined : author}
+-				desc={collapsed ? undefined : desc}
++				desc={collapsed ? undefined : hostDesc}
+ 				children={
+ 					<>
+ 						<IconButton

@@ -42,9 +42,18 @@ CoreLunaPlugin.prototype.reload = async function () {
     if (ours) await ours.reload();
 };
 
-// Reload all for @luna/ui: the upstream class has no such static, the UI reaches these by a cast.
-(CoreLunaPlugin as any).reloadAll = () => LunaPlugin.reloadAll();
-(CoreLunaPlugin as any).reloadAllInFlight = () => LunaPlugin.reloadAllInFlight;
+(CoreLunaPlugin as any).reloadAll = async () => (await LunaPlugin.reloadAll()).failed;
+
+// Rust moves the installed plugins of a store that moved, and asks the user first. A failure must not
+// keep @luna/ui from loading: its store list moves all the same.
+CoreLunaPlugin.migrateBaseUrl = async (fromBaseUrl: string, toBaseUrl: string) => {
+    await invokeIpc("plugin.migrate_base_url", fromBaseUrl, toBaseUrl).catch((e) => {
+        // Once a plugin has run in this process, as after a reload, Rust refuses the question with a
+        // 403: this launch asked it at its first page, and what was left open is asked at the next launch.
+        if (e?.code === 403) console.log("[@luna/ui] store move not asked:", e.message);
+        else console.error("[@luna/ui] store move failed:", e);
+    });
+};
 
 // Upstream imports plugin code into the page, past every check Rust makes; no instance may do that.
 (CoreLunaPlugin.prototype as any).loadExports = async function () {
@@ -134,7 +143,7 @@ function registerLifecycleEvents() {
             // Its code is unloaded: the Settings it registered must not stay on the card.
             plugin.exports = undefined;
             plugin.runtimeError._ = undefined;
-            plugin.loadError._ = reason;
+            plugin.startError._ = reason;
             window.dispatchEvent(new Event("luna:plugins-updated"));
         }
     });
@@ -144,7 +153,7 @@ function registerLifecycleEvents() {
         if (!plugin) return;
         plugin.exports = undefined;
         plugin.runtimeError._ = undefined;
-        plugin.loadError._ = typeof reason === "string" ? reason : "Plugin stopped";
+        plugin.startError._ = typeof reason === "string" ? reason : "Plugin stopped";
         window.dispatchEvent(new Event("luna:plugins-updated"));
     });
     onPluginEvent("jsrt.plugin_ready_confirmed", (url: string) => {
@@ -155,8 +164,8 @@ function registerLifecycleEvents() {
         // A restarted version without Settings must not keep showing its predecessor's.
         const dropped = !found && plugin.exports !== undefined;
         if (dropped) plugin.exports = undefined;
-        if (found || dropped || plugin.loadError._) {
-            plugin.loadError._ = undefined;
+        if (found || dropped || plugin.startError._) {
+            plugin.startError._ = undefined;
             window.dispatchEvent(new Event("luna:plugins-updated"));
         }
     });
@@ -214,7 +223,7 @@ function reconcile(plugins: any[]) {
         if (existing && !existing.acted && !existing.loading._) {
             existing.store.installed = !!p.installed;
             existing.enabled = !!p.enabled;
-            if (p.loadError) existing.loadError._ = p.loadError;
+            if (p.loadError) existing.startError._ = p.loadError;
             existing.applyUpdate(p);
         } else if (existing?.installed) {
             (CoreLunaPlugin.plugins as any)[p.url] = existing;
