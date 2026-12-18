@@ -236,7 +236,25 @@ async fn diag_short_path_in_a_container() {
         std::env::temp_dir()
     );
     report += &diag_run(&data, &short, &long).await;
-    report += &diag_run(std::path::Path::new(&long), &short, &long).await;
+    // Round 2: ALL APPLICATION PACKAGES on each ancestor (this object only), one right at a time.
+    for rights in ["(X)", "(X,RA)", "(X,RA,RD)"] {
+        for ancestor in std::path::Path::new(&long).ancestors().skip(1) {
+            let out = std::process::Command::new("icacls")
+                .arg(ancestor)
+                .arg("/grant")
+                .arg(format!("*S-1-15-2-1:{rights}"))
+                .output()
+                .unwrap();
+            report += &format!(
+                "grant {rights} on {ancestor:?}: {:?} {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            report += "\n";
+        }
+        report += &format!("== after {rights} on every ancestor\n");
+        report += &diag_run(&data, &short, &long).await;
+    }
     let _ = forget(&data);
     panic!("DIAG REPORT\n{report}");
 }

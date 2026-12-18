@@ -47,6 +47,7 @@ jobs:
           "TEMP=$env:TEMP"
           "USERPROFILE=$env:USERPROFILE"
           cmd /c dir /x C:\Users
+          icacls C:\
           icacls C:\Users
           icacls $env:USERPROFILE
           icacls "$env:USERPROFILE\AppData"
