@@ -1,0 +1,82 @@
+Host: our main bundle is run as a plain script, which cannot hold a top level await. The stored keys and switches load without one,
+keys are ignored until they are in, and a change made before is replayed on them.
+
+--- a/plugins/lib/src/classes/Shortcut.ts
++++ b/plugins/lib/src/classes/Shortcut.ts
+@@ -33,8 +33,14 @@
+ 
+ // Keys the user rebound and shortcuts they turned on or off in Luna Settings, by shortcut id
+ const store = ReactiveStore.getStore("@luna/shortcuts");
+-const userKeys = await store.getReactive<Record<string, string[]>>("keys", {});
+-const userEnabled = await store.getReactive<Record<string, boolean>>("enabled", {});
++// Empty until the stored ones load (a top level await cannot go in our bundle), changes made meanwhile are replayed on them
++let userKeys: Record<string, string[]> = {};
++let userEnabled: Record<string, boolean> = {};
++let early: (() => void)[] | undefined = [];
++const edit = (change: () => void) => {
++	change();
++	early?.push(change);
++};
+ 
+ export class Shortcut {
+ 	public static readonly trace: Tracer = libTrace.withSource(".Shortcut").trace;
+@@ -69,7 +75,8 @@
+ 	}
+ 	/** Turn the shortcut on or off, saved across restarts */
+ 	public setEnabled(enabled: boolean) {
+-		userEnabled[this.id] = enabled;
++		const id = this.id;
++		edit(() => (userEnabled[id] = enabled));
+ 		Shortcut.changed();
+ 		this.warnConflicts();
+ 	}
+@@ -77,8 +84,9 @@
+ 	 * Rebind this shortcut, `undefined` restores the default keys. Saved across restarts.
+ 	 */
+ 	public setKeys(keys?: string[]) {
+-		if (keys === undefined) delete userKeys[this.id];
+-		else userKeys[this.id] = keys.map(Shortcut.normalize);
++		const id = this.id;
++		const bound = keys?.map(Shortcut.normalize);
++		edit(() => (bound === undefined ? delete userKeys[id] : (userKeys[id] = bound)));
+ 		Shortcut.changed();
+ 		this.warnConflicts();
+ 	}
+@@ -90,6 +98,8 @@
+ 		);
+ 	}
+ 	private warnConflicts() {
++		// Before the user's keys are in, the conflicts are those of the defaults. They are warned about once loaded
++		if (early !== undefined) return;
+ 		for (const other of this.conflicts) {
+ 			const keys = other.keys.filter((keys) => this.keys.includes(keys)).join(", ");
+ 			Shortcut.trace.msg.warn(
+@@ -174,10 +184,27 @@
+ 		if (hasOpenDialog(document)) return true;
+ 		return event.composedPath().some((target) => target instanceof HTMLElement && popupRoles.has(target.getAttribute("role") ?? ""));
+ 	}
++
++	// `userKeys` and `userEnabled` hold them for good: the store dropping them cannot lose a rebind or a switch
++	static {
++		Promise.all([store.getReactive<Record<string, string[]>>("keys", {}), store.getReactive<Record<string, boolean>>("enabled", {})])
++			.then(([keys, enabled]) => {
++				userKeys = keys;
++				userEnabled = enabled;
++				for (const change of early!) change();
++			})
++			.catch(this.trace.msg.err.withContext("Failed to load the keys and switches of shortcuts, changes to them are not saved"))
++			.finally(() => {
++				early = undefined;
++				this.changed();
++				for (const shortcut of this.shortcuts.values()) shortcut.warnConflicts();
++			});
++	}
+ }
+ 
+ const onKeyDown = (event: KeyboardEvent) => {
+-	if (event.defaultPrevented || event.repeat) return;
++	// Not before the stored keys and switches are in: a key the user rebound or turned off must not run its default
++	if (event.defaultPrevented || event.repeat || early !== undefined) return;
+ 	const keys = Shortcut.fromEvent(event);
+ 	if (keys === undefined) return;
+ 	const matching = [...Shortcut.shortcuts.values()].filter((shortcut) => shortcut.enabled && shortcut.keys.includes(keys));
