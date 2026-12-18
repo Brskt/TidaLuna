@@ -39,6 +39,9 @@ export type PluginPackage = {
     repository?: { type?: string; url?: string };
     description?: string;
     version?: string;
+    // Written by the original's build; the Update dialog links them when present.
+    commit?: string;
+    codeSha256?: string;
     dependencies?: string[];
     devDependencies?: string[];
     luna?: LunaPackageMeta;
@@ -87,6 +90,7 @@ type Pulled =
     | { outcome: "upToDate"; hash: string }
     | { outcome: "refused"; hash: string; reason: string }
     | { outcome: "blocked" | "unavailable"; reason: string }
+    | { outcome: "superseded"; hash: string; manifest: string; token: string }
     | { outcome: "busy" | "gone" };
 
 function pullNote(pulled: Pulled): string {
@@ -96,6 +100,7 @@ function pullNote(pulled: Pulled): string {
         case "refused": return `The source's version is refused: ${pulled.reason}`;
         case "blocked": return pulled.reason;
         case "unavailable": return `Not updated, the installed version runs: ${pulled.reason}`;
+        case "superseded": return "Not updated: the source now serves another version, review it first";
         case "busy": return "An update of this plugin is already running";
         case "gone": return "This plugin is no longer installed";
     }
@@ -267,6 +272,23 @@ export class LunaPlugin {
             this.liveReloadListeners.delete(callback);
         };
     };
+
+    // The Update button. `beforeLoad` throwing applies nothing, as in the original. A plugin that is
+    // off is only updated: an update does not turn it on.
+    async acceptUpdate(update?: PluginPackage, beforeLoad?: () => unknown): Promise<void> {
+        if ((update ?? this.pendingUpdate._) === undefined) return;
+        await beforeLoad?.();
+        const token = this.offeredToken;
+        if (this.enabled) return this.reload(token);
+        this.acted = true;
+        this.loading._ = true;
+        this.note(undefined);
+        try {
+            this.note(pullNote(await this.pullUpdate(token)));
+        } finally {
+            this.loading._ = false;
+        }
+    }
 
     // Takes Rust's offer for this plugin, or its absence. The same version keeps its object.
     takeOffer(offer: Omit<Offer, "url"> | undefined): void {
@@ -513,18 +535,19 @@ export class LunaPlugin {
 
     // Stores the version the plugin's url serves now, then restarts the plugin from what is
     // stored, unless another run holds it or it is gone. Core plugins have no url to fetch from.
-    async reload(): Promise<void> {
+    // `expected`: the Update button's version, the only one to store.
+    async reload(expected?: string): Promise<void> {
         this.acted = true;
         this.loading._ = true;
         this.note(undefined);
         try {
             let pulled: Pulled | undefined;
             if (!LunaPlugin.corePlugins.has(this.name)) {
-                pulled = await this.pullUpdate();
+                pulled = await this.pullUpdate(expected);
                 this.note(pullNote(pulled));
                 // Busy: the launch check, the live-reload poll or another Reload holds the plugin's
-                // turn, and a restart now would run alongside theirs.
-                if (pulled.outcome === "busy" || pulled.outcome === "gone") return;
+                // turn, and a restart now would run alongside theirs. Superseded: nothing was stored.
+                if (pulled.outcome === "busy" || pulled.outcome === "gone" || pulled.outcome === "superseded") return;
             }
             await this.restart(pulled);
         } finally {
@@ -534,14 +557,17 @@ export class LunaPlugin {
 
     // Stores the source's version. Its hash and manifest are applied here rather than on
     // `jsrt.plugin_updated`: the poll compares against them on its next tick.
-    private async pullUpdate(): Promise<Pulled> {
+    private async pullUpdate(expected?: string): Promise<Pulled> {
         let pulled: Pulled;
         try {
-            pulled = (await invokeIpc("plugin.update", this.url)) ?? { outcome: "unavailable", reason: "no answer" };
+            pulled = (await invokeIpc("plugin.update", this.url, expected ?? "")) ?? { outcome: "unavailable", reason: "no answer" };
         } catch (e) {
             pulled = { outcome: "unavailable", reason: e instanceof Error ? e.message : String(e) };
         }
         if (pulled.outcome === "updated") this.applyUpdate(pulled);
+        // The stored version is the served one: nothing is left to offer. Rust offers the newer one.
+        if (pulled.outcome === "updated" || pulled.outcome === "upToDate") this.takeOffer(undefined);
+        if (pulled.outcome === "superseded") this.takeOffer(pulled);
         return pulled;
     }
 

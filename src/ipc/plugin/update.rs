@@ -1,14 +1,15 @@
 //! Bringing an installed plugin to the version its url serves now: `plugin.update` stores it for
-//! the Reload button and the live-reload poll, which restart the plugin themselves;
-//! `plugin.update_all` stores and restarts once per launch, behind its setting.
+//! the Reload and Update buttons and the live-reload poll, which restart the plugin themselves;
+//! `plugin.update_all` runs once per launch and, by its setting, stores and restarts or only offers.
 
 use super::inject::{Injected, PassDuty};
 use super::ipc_callback_ok;
 use super::jsrt::PassGuard;
+use super::offers::{OFFERS, Offered};
 use super::source::{Manifest, PluginData};
 use crate::app_state::{IpcCallback, IpcMessage, with_state};
 use crate::db::DbActor;
-use crate::plugins::store::{StoredPlugin, UpdateOutcome};
+use crate::plugins::store::{StoredPlugin, UpdateOutcome, content_hash, version_token};
 use futures_util::StreamExt as _;
 use rusqlite::Connection;
 use std::collections::HashSet;
@@ -39,6 +40,78 @@ impl Drop for Turn {
 /// Set once the launch check has run; a later page reload does not run it again.
 static LAUNCH_CHECK_RAN: AtomicBool = AtomicBool::new(false);
 
+/// What the source serves, against the stored version.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    Same,
+    Differs,
+    /// A version that failed to start here and was rolled back.
+    KnownBad,
+}
+
+impl Verdict {
+    /// Compared as text, not by hash.
+    fn of(stored: &StoredPlugin, manifest: &str, code: &str, token: &str) -> Self {
+        if manifest == stored.manifest && code == stored.code {
+            Self::Same
+        } else if stored.refused.as_deref() == Some(token) {
+            Self::KnownBad
+        } else {
+            Self::Differs
+        }
+    }
+}
+
+/// Who asks for a version to be stored.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pull {
+    /// The user, by Reload, Reload all or Update, or the live-reload poll they turned on.
+    Requested,
+    /// The launch, by its setting.
+    Automatic,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Store,
+    UpToDate,
+    /// A version that failed to start is not pulled again by a launch, which would only fail it
+    /// again and leave the plugin stopped at every start.
+    Skip,
+}
+
+impl Pull {
+    fn step(self, verdict: Verdict) -> Step {
+        match (self, verdict) {
+            (_, Verdict::Same) => Step::UpToDate,
+            (Self::Automatic, Verdict::KnownBad) => Step::Skip,
+            (Self::Requested, _) | (Self::Automatic, Verdict::Differs) => Step::Store,
+        }
+    }
+}
+
+/// What the launch check does, by `plugins.update_at_boot`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Launch {
+    /// Store and restart what the source serves.
+    Install,
+    /// Only offer it on the plugin's card, a failed version included: the user decides.
+    Report,
+}
+
+impl Launch {
+    fn of(update_at_boot: bool) -> Self {
+        if update_at_boot {
+            Self::Install
+        } else {
+            Self::Report
+        }
+    }
+}
+
+/// Why a launch leaves a version it already rolled back.
+const ROLLED_BACK: &str = "it failed to start earlier and was rolled back";
+
 /// What `plugin.update` found at the source and did with it. Named, not coded: the poll restarts,
 /// retries or gives up on the kind, and one error code stood for kinds that need opposite answers.
 /// `hash` is the code's, the one `plugin.check_hash` reports.
@@ -66,6 +139,13 @@ enum Pulled {
     Unavailable {
         reason: String,
     },
+    /// The source serves another version than the one the user agreed to: nothing is stored, and
+    /// this one is offered instead.
+    Superseded {
+        hash: String,
+        manifest: String,
+        token: String,
+    },
     /// Another update of this plugin is running.
     Busy,
     Gone,
@@ -89,11 +169,16 @@ enum Restarted {
     SessionEnded,
 }
 
+/// `plugin.update(url, token?)`: the token, from the Update button, is the version its dialog showed.
 pub(super) fn handle_plugin_update(msg: &IpcMessage, callback: IpcCallback) {
     let url = msg.arg(0).to_string();
+    let expected = Some(msg.arg(1))
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
     crate::state::rt_handle().spawn(async move {
+        let lane = DbLane::Admitted(super::plugin_db::PAGE);
         let pulled = match Turn::take(&url) {
-            Some(_turn) => pull(&url, DbLane::Admitted(super::plugin_db::PAGE)).await,
+            Some(_turn) => pull(&url, lane, Pull::Requested, expected.as_deref()).await,
             None => Pulled::Busy,
         };
         let json = serde_json::to_string(&pulled).unwrap_or_else(|_| "null".to_string());
@@ -102,8 +187,8 @@ pub(super) fn handle_plugin_update(msg: &IpcMessage, callback: IpcCallback) {
 }
 
 /// Answers at once: the check runs on its own, as many plugins at once as their fetch lane has
-/// permits, and what changes reaches the page as `jsrt.plugin_updated`. Without a session nothing
-/// runs and the launch keeps its check for the page that follows the login.
+/// permits, and reaches the page as `jsrt.plugin_updated` or `jsrt.plugin_update_found`. Without a
+/// session nothing runs and the launch keeps its check for the page that follows the login.
 pub(super) fn handle_plugin_update_all(callback: IpcCallback) {
     ipc_callback_ok(&callback, "true");
     if !super::jsrt::session_for_plugins() || LAUNCH_CHECK_RAN.swap(true, Ordering::SeqCst) {
@@ -112,21 +197,74 @@ pub(super) fn handle_plugin_update_all(callback: IpcCallback) {
     crate::state::rt_handle().spawn(async {
         let read = tokio::task::spawn_blocking(|| {
             crate::state::db().call(|pc, sc| {
-                if !crate::settings::load_plugin_update_at_boot(sc) {
-                    return Vec::new();
-                }
-                crate::plugins::store::enabled_urls(pc)
+                let launch = Launch::of(crate::settings::load_plugin_update_at_boot(sc));
+                (launch, crate::plugins::store::enabled_urls(pc))
             })
         })
         .await;
-        let urls: Vec<String> = read.unwrap_or_default();
+        let Ok((launch, urls)) = read else {
+            return;
+        };
         // A plugin served from this machine is one being written: replacing it at each launch
         // would undo the developer's own reloads. Only as many checks as the lane has permits hold
         // a stored version at once, though a manual update's permit can keep one waiting with it.
         futures_util::stream::iter(urls.into_iter().filter(|url| !is_loopback(url)))
-            .for_each_concurrent(super::source::INSTALLED_FETCHES_AT_ONCE, launch_check)
+            .for_each_concurrent(super::source::INSTALLED_FETCHES_AT_ONCE, |url| async move {
+                match launch {
+                    Launch::Install => launch_check(url).await,
+                    Launch::Report => peek(url).await,
+                }
+            })
             .await;
     });
+}
+
+/// One plugin of the launch check set to only look: what the source serves is offered on the
+/// plugin's card, never stored. Under the plugin's turn, which a Reload clicked meanwhile finds taken.
+async fn peek(url: String) {
+    let Some(_turn) = Turn::take(&url) else {
+        return;
+    };
+    let stored = match DbLane::Call.stored(crate::state::db(), &url).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return,
+        Err(why) => {
+            crate::vprintln!("[PLUGIN] '{url}' not checked: {why}");
+            return;
+        }
+    };
+    let PluginData {
+        name,
+        manifest,
+        code,
+        hash,
+    } = match fetch(&url, &stored).await {
+        Ok(fetched) => fetched,
+        Err(why) => {
+            crate::vprintln!("[PLUGIN] '{url}' not checked: {why}");
+            return;
+        }
+    };
+    let manifest = manifest.into_string();
+    let token = version_token(&manifest, &content_hash(&code));
+    if Verdict::of(&stored, &manifest, &code, &token) == Verdict::Same {
+        OFFERS.withdraw(&url);
+        return;
+    }
+    // What the button would have refused is not offered.
+    if let Err(why) = admissible(&name, &manifest) {
+        crate::vprintln!("[PLUGIN] '{url}' new version not offered: {why}");
+        return;
+    }
+    OFFERS.offer(
+        &url,
+        Offered {
+            hash,
+            manifest,
+            token,
+        },
+    );
+    crate::app_state::emit_ipc_event_with_args("jsrt.plugin_update_found", &[&url]);
 }
 
 /// One plugin of the launch check. The restart runs under the same turn as the store: a Reload
@@ -135,7 +273,7 @@ async fn launch_check(url: String) {
     let Some(_turn) = Turn::take(&url) else {
         return;
     };
-    match pull(&url, DbLane::Call).await {
+    match pull(&url, DbLane::Call, Pull::Automatic, None).await {
         Pulled::Updated { .. } => match restart_live(&url).await {
             Restarted::Yes | Restarted::NotLive => {}
             Restarted::Deferred(why) => {
@@ -153,8 +291,14 @@ async fn launch_check(url: String) {
         | Pulled::Unavailable { reason } => {
             crate::vprintln!("[PLUGIN] '{url}' not updated: {reason}");
         }
-        Pulled::UpToDate { .. } | Pulled::Busy | Pulled::Gone => {}
+        Pulled::UpToDate { .. } | Pulled::Superseded { .. } | Pulled::Busy | Pulled::Gone => {}
     }
+}
+
+/// What the store and the load would refuse of a version, checked before it is stored or offered.
+fn admissible(name: &str, manifest: &str) -> Result<(), String> {
+    crate::plugins::name::PluginName::parse(name).map_err(|refused| refused.to_string())?;
+    super::install::check_luna_type(manifest)
 }
 
 /// Every way a url names this machine: `localhost` and its subdomains (RFC 6761), loopback and
@@ -245,9 +389,9 @@ impl DbLane {
     }
 }
 
-/// Stores the version the source serves if it may replace the stored one. Restarts nothing: the
-/// caller holds the plugin's turn and decides.
-async fn pull(url: &str, lane: DbLane) -> Pulled {
+/// Stores the version the source serves if it may replace the stored one, and only the `expected`
+/// one when given. Restarts nothing: the caller holds the plugin's turn and decides.
+async fn pull(url: &str, lane: DbLane, asker: Pull, expected: Option<&str>) -> Pulled {
     let db = crate::state::db();
     let stored = match lane.stored(db, url).await {
         Ok(Some(stored)) => stored,
@@ -264,13 +408,29 @@ async fn pull(url: &str, lane: DbLane) -> Pulled {
         Err(why) => return unavailable(why),
     };
     let manifest = manifest.into_string();
-    if manifest == stored.manifest && code == stored.code {
-        return Pulled::UpToDate { hash };
+    let token = version_token(&manifest, &content_hash(&code));
+    match asker.step(Verdict::of(&stored, &manifest, &code, &token)) {
+        Step::Store => {}
+        Step::UpToDate => {
+            OFFERS.withdraw(url);
+            return Pulled::UpToDate { hash };
+        }
+        Step::Skip => return refused_as(hash, ROLLED_BACK.to_string()),
     }
-    if let Err(refused) = crate::plugins::name::PluginName::parse(&name) {
-        return refused_as(hash, refused.to_string());
+    if expected.is_some_and(|expected| expected != token) {
+        let offered = Offered {
+            hash: hash.clone(),
+            manifest: manifest.clone(),
+            token: token.clone(),
+        };
+        OFFERS.offer(url, offered);
+        return Pulled::Superseded {
+            hash,
+            manifest,
+            token,
+        };
     }
-    if let Err(why) = super::install::check_luna_type(&manifest) {
+    if let Err(why) = admissible(&name, &manifest) {
         return refused_as(hash, why);
     }
     let filename = crate::plugins::transpiled::source_name(url);
@@ -300,17 +460,24 @@ async fn pull(url: &str, lane: DbLane) -> Pulled {
         .await;
     match outcome {
         Ok(UpdateOutcome::Updated) => {
+            OFFERS.withdraw(url);
             keep_transpile(filename, code, js).await;
             crate::vprintln!("[PLUGIN] Updated '{name}' from its source");
             crate::app_state::emit_ipc_event_with_args("jsrt.plugin_updated", &[url]);
             Pulled::Updated { hash, manifest }
         }
-        Ok(UpdateOutcome::UpToDate) => Pulled::UpToDate { hash },
+        Ok(UpdateOutcome::UpToDate) => {
+            OFFERS.withdraw(url);
+            Pulled::UpToDate { hash }
+        }
         Ok(UpdateOutcome::Renamed { stored }) => refused_as(
             hash,
             format!("The source renamed '{stored}' to '{name}': reinstall it"),
         ),
-        Ok(UpdateOutcome::Gone) => Pulled::Gone,
+        Ok(UpdateOutcome::Gone) => {
+            OFFERS.withdraw(url);
+            Pulled::Gone
+        }
         Ok(UpdateOutcome::MissingDependencies(missing)) => Pulled::Blocked {
             reason: format!("The new version needs: {}", missing.join(", ")),
         },

@@ -225,8 +225,8 @@ export const LunaUpdateSettings = React.memo(() => {
 				onChange={handleAutoCheckToggle}
 			/>
 			<LunaSwitchSetting
-				title="Check plugin updates on startup"
-				desc="Update installed plugins from their source when the app starts"
+				title="Update plugins on startup"
+				desc="On: installed plugins update themselves when the app starts. Off: the app only checks, and an Update button appears on the card of each plugin with a new version."
 				checked={pluginCheck}
 				onChange={handlePluginCheckToggle}
 			/>

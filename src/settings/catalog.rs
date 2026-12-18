@@ -150,7 +150,7 @@ pub(super) const UPDATER_AUTO_CHECK: Setting<bool> = Setting {
     unreadable: true,
 };
 // On by default, off when unknown: a refusal the store lost must not read as consent to code
-// replaced from its source without a click.
+// replaced from its source without a click. Off, the launch only offers what the source serves.
 pub(super) const PLUGINS_UPDATE_AT_BOOT: Setting<bool> = Setting {
     key: "plugins.update_at_boot",
     absent: true,
