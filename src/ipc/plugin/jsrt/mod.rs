@@ -597,15 +597,22 @@ pub(crate) fn handle_jsrt_fire_and_forget(msg: &IpcMessage) {
             let load_id: u64 = msg.arg(1).parse().unwrap_or(0);
             let nonce: u64 = msg.arg(2).parse().unwrap_or(0);
             if !url.is_empty() {
-                let accepted =
-                    with_state(|state| state.plugin_manager.mark_ready(url, load_id, nonce))
-                        .unwrap_or(false);
-                if accepted {
+                let accepted = with_state(|state| {
+                    let manager = &mut state.plugin_manager;
+                    manager
+                        .mark_ready(url, load_id, nonce)
+                        .then(|| manager.take_ran(url, load_id))
+                })
+                .flatten();
+                if let Some(ran) = accepted {
                     crate::vprintln!("[PLUGIN] Ready: {} (gen={})", url, load_id);
                     crate::app_state::emit_ipc_event_with_args(
                         "jsrt.plugin_ready_confirmed",
                         &[url],
                     );
+                    if let Some(ran) = ran {
+                        clear_previous(url.to_string(), ran);
+                    }
                 } else {
                     crate::vprintln!(
                         "[PLUGIN] Stale ready ack ignored: {} (gen={})",
@@ -615,10 +622,54 @@ pub(crate) fn handle_jsrt_fire_and_forget(msg: &IpcMessage) {
                 }
             }
         }
+        "jsrt.plugin_start_failed" => {
+            let url = msg.arg(0);
+            let load_id: u64 = msg.arg(1).parse().unwrap_or(0);
+            let nonce: u64 = msg.arg(2).parse().unwrap_or(0);
+            if url.is_empty() {
+                return;
+            }
+            let failed = with_state(|state| {
+                let ticket = state.ticket();
+                state
+                    .plugin_manager
+                    .fail_loading(url, load_id, nonce)
+                    .map(|failed| (ticket, failed))
+            })
+            .flatten();
+            match failed {
+                Some((ticket, failed)) => {
+                    let reason = super::start_failed::bounded_reason(msg.arg(3));
+                    crate::vprintln!("[PLUGIN] Failed to start: {url} (gen={load_id}): {reason}");
+                    crate::state::rt_handle().spawn(super::start_failed::run(
+                        url.to_string(),
+                        load_id,
+                        ticket,
+                        failed.ran,
+                        reason,
+                    ));
+                }
+                None => {
+                    crate::vprintln!("[PLUGIN] Stale failure ack ignored: {url} (gen={load_id})")
+                }
+            }
+        }
         _ => {
             crate::vprintln!("[JSRT] Unknown fire-and-forget channel: {}", msg.channel);
         }
     }
+}
+
+/// A version that started is proven: the one it replaced is kept no longer. Off the UI thread,
+/// which this ack arrives on; a failed delete only leaves a spare copy of a version that ran.
+fn clear_previous(url: String, ran: String) {
+    crate::state::rt_handle().spawn_blocking(move || {
+        let cleared = crate::state::db()
+            .call_plugins(move |pc| crate::plugins::store::clear_previous(pc, &url, &ran));
+        if let Err(e) = cleared {
+            crate::vprintln!("[PLUGIN] Previous version still kept: DB error: {e}");
+        }
+    });
 }
 
 #[cfg(test)]

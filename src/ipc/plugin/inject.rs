@@ -148,13 +148,18 @@ pub(super) fn inject_plugin(
         return Err(InjectFailure::RngUnavailable);
     };
 
+    // Hashed off the lock: what this load runs, for a failed start to roll back.
+    let ran = crate::plugins::store::content_hash(code);
     // Checked with the mark, in one look: a reload sweeping the manager between the two would
     // leave this stale load registered, and over a newer load of the same url.
     let marked = with_state(|state| {
         (state.ticket() == ticket).then(|| {
-            state
-                .plugin_manager
-                .mark_loading(url, name, nonce, &capability, ticket.epoch)
+            let load_id =
+                state
+                    .plugin_manager
+                    .mark_loading(url, name, nonce, &capability, ticket.epoch);
+            state.plugin_manager.record_ran(url, load_id, ran);
+            load_id
         })
     })
     .flatten();

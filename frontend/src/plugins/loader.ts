@@ -188,6 +188,23 @@ function registerLifecycleEvents() {
         void LunaPlugin.syncOffers();
     });
 
+    // A new version failed to start and the previous one is the stored one again, not running. The
+    // row first, then the offers: the failed version is offered again, against the restored row.
+    onPluginEvent("jsrt.plugin_rolled_back", (url: string, note?: string) => {
+        const plugin = LunaPlugin.getByUrl(url);
+        if (!plugin) return;
+        plugin.exports = undefined;
+        plugin.runtimeError._ = undefined;
+        // Turned off since: its card already shows it off.
+        if (plugin.enabled) plugin.startError._ = typeof note === "string" ? note : "The update failed to start";
+        window.dispatchEvent(new Event("luna:plugins-updated"));
+        invokeIpc("plugin.list").then((plugins: any[]) => {
+            const info = Array.isArray(plugins) ? plugins.find(p => p.url === url) : undefined;
+            if (info) plugin.applyUpdate(info);
+        }).catch((e) => warn("[luna:loader] plugin.list failed:", e))
+            .finally(() => void LunaPlugin.syncOffers());
+    });
+
     // Any page script can call the emitter: the move is taken once the rows show it, only for an
     // installed plugin (a Store placeholder is not one) and never onto one. Strings only: a registry
     // lookup coerces its key, the rows do not. A pair already being checked is not checked again.

@@ -393,3 +393,43 @@ fn forgetting_every_plugin_drops_its_loads_and_names() {
         assert!(mgr.name_for_url(url).is_none(), "{url}");
     }
 }
+
+/// A load marked with what it runs, as `inject_plugin` does.
+fn loading(mgr: &mut PluginManager, url: &str, nonce: u64, ran: &str) -> u64 {
+    let id = mgr.mark_loading(url, &named("A"), nonce, &format!("cap-{nonce}"), 0);
+    mgr.record_ran(url, id, ran.to_string());
+    id
+}
+
+/// A failure ack rolls a plugin back to its previous version: one that does not carry the load's own
+/// id and nonce, or names another plugin, is refused and the load stays as it was.
+#[test]
+fn a_failure_ack_needs_the_loads_own_id_and_nonce() {
+    let (a, b) = ("https://example.test/a.js", "https://example.test/b.js");
+    let mut mgr = PluginManager::new();
+    let id_a = loading(&mut mgr, a, 11, "ran-a");
+    let id_b = loading(&mut mgr, b, 22, "ran-b");
+    for (url, id, nonce) in [(b, id_b, 11), (a, id_a + 7, 11)] {
+        assert_eq!(mgr.fail_loading(url, id, nonce), None, "{url} {id} {nonce}");
+    }
+    assert_eq!(
+        mgr.fail_loading(a, id_a, 11),
+        Some(FailedLoad {
+            ran: Some("ran-a".into())
+        })
+    );
+}
+
+/// One ack per load: a failure after the success, or a success after the failure, is stale.
+#[test]
+fn a_load_is_either_ready_or_failed_never_both() {
+    let url = "https://example.test/a.js";
+    let mut mgr = PluginManager::new();
+    let id = loading(&mut mgr, url, 5, "ran");
+    assert!(mgr.mark_ready(url, id, 5));
+    assert_eq!(mgr.fail_loading(url, id, 5), None);
+
+    let id = loading(&mut mgr, url, 6, "ran");
+    assert!(mgr.fail_loading(url, id, 6).is_some());
+    assert!(!mgr.mark_ready(url, id, 6));
+}

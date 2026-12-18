@@ -178,7 +178,17 @@ pub struct PluginManager {
     /// The newest load ever marked for each url, kept past every retire: a load given up on knows
     /// from it whether one replaced it since, which `current_load_id` cannot say once it is gone.
     last_marked: std::collections::HashMap<String, u64>,
+    /// The code each live load runs, by its `content_hash`: what a failed start rolls back, or a
+    /// start proves. Recorded with the load, dropped with it.
+    ran: std::collections::HashMap<String, (u64, String)>,
     next_load_id: u64,
+}
+
+/// A load whose code threw before it was ready, from [`PluginManager::fail_loading`].
+#[derive(Debug, PartialEq)]
+pub(crate) struct FailedLoad {
+    /// What the load ran, when recorded: a rollback compares it with the stored code.
+    pub ran: Option<String>,
 }
 
 impl PluginManager {
@@ -297,6 +307,37 @@ impl PluginManager {
         self.url_to_name.get(plugin_id)
     }
 
+    /// What `load_id` runs, by the `content_hash` of its code.
+    pub(crate) fn record_ran(&mut self, plugin_id: &str, load_id: u64, ran: String) {
+        self.ran.insert(plugin_id.to_string(), (load_id, ran));
+    }
+
+    /// Removes and returns what `load_id` ran; only the ack that settles the load asks.
+    pub(crate) fn take_ran(&mut self, plugin_id: &str, load_id: u64) -> Option<String> {
+        match self.ran.get(plugin_id) {
+            Some((id, _)) if *id == load_id => self.ran.remove(plugin_id).map(|(_, ran)| ran),
+            _ => None,
+        }
+    }
+
+    /// The failure ack of a load, taken like [`Self::mark_ready`]: only the load still LOADING,
+    /// under its own id and nonce. Removes the load; `None` for a stale or forged ack.
+    pub(crate) fn fail_loading(
+        &mut self,
+        plugin_id: &str,
+        load_id: u64,
+        nonce: u64,
+    ) -> Option<FailedLoad> {
+        match self.states.get(plugin_id) {
+            Some(PluginState::Loading(id, n)) if *id == load_id && *n == nonce => {
+                let ran = self.take_ran(plugin_id, load_id);
+                self.forget_plugin(plugin_id);
+                Some(FailedLoad { ran })
+            }
+            _ => None,
+        }
+    }
+
     /// Transition Loading -> Ready if load_id AND nonce match. Returns true if accepted.
     pub fn mark_ready(&mut self, plugin_id: &str, load_id: u64, nonce: u64) -> bool {
         match self.states.get(plugin_id) {
@@ -360,6 +401,7 @@ impl PluginManager {
         self.states.remove(plugin_id);
         self.progress.remove(plugin_id);
         self.url_to_name.remove(plugin_id);
+        self.ran.remove(plugin_id);
     }
 
     /// [`Self::forget_plugin`] for every plugin at once, for `plugin.uninstall_all`.
@@ -367,6 +409,7 @@ impl PluginManager {
         self.states.clear();
         self.progress.clear();
         self.url_to_name.clear();
+        self.ran.clear();
     }
 
     /// The progress of `load_id` while it is still waiting on its ack.

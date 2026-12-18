@@ -14,6 +14,7 @@ mod plugin_db;
 mod proxy;
 mod scrub;
 mod source;
+mod start_failed;
 mod store_move;
 #[cfg(test)]
 pub(crate) mod testing;
