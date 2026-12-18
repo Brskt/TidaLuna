@@ -1,0 +1,29 @@
+{
+	"name": "@luna/ui",
+	"description": "Luna UI providing components and settings page",
+	"author": {
+		"name": "Inrixia",
+		"url": "https://github.com/Inrixia",
+		"avatarUrl": "https://2.gravatar.com/avatar/eeaffef9eb9b436dccc58c6c44c9fe8c3528e83e3bf64e1c736a68dbe8c097d3"
+	},
+	"exports": {
+		".": {
+			"types": "./src/index.tsx",
+			"default": "./src/index.tsx"
+		}
+	},
+	"types": "./src/index.tsx",
+	"dependencies": {
+		"@emotion/react": "^11.14.0",
+		"@emotion/styled": "^11.14.1",
+		"@mui/icons-material": "^9.5.0",
+		"@mui/material": "^9.5.0",
+		"material-ui-confirm": "^4.0.0",
+		"oby": "^15.1.2",
+		"semver": "^7.8.6"
+	},
+	"devDependencies": {
+		"@octokit/openapi-types": "^29.0.1",
+		"@types/semver": "^7.8.0"
+	}
+}

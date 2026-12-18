@@ -28,6 +28,11 @@ openh264 = { version = "0.9.10", default-features = false, features = [
 shiguredo_mp4 = "2026.5.0"
 
 # https://github.com/crate-ci/typos/blob/master/docs/reference.md
+[workspace.metadata.typos.files]
+extend-exclude = [
+  "frontend/luna/",
+] # quoted byte for byte
+
 [workspace.metadata.typos.default]
 extend-ignore-identifiers-re = [
   "Messager",       # intentional toast-system identifier
