@@ -174,6 +174,73 @@ async fn a_confined_process_reaches_only_its_folder_and_the_internet() {
     assert_eq!(reached(Some(Reach::Network)).await, its_own);
 }
 
+/// DIAG branch only: each path call the host makes on a data dir, and the error it gets.
+const DIAG: &str = r#"
+const fs = require("fs");
+const [short, long] = process.argv.slice(1);
+for (const [label, p] of [["short", short], ["long", long]]) {
+    for (const [what, call] of [
+        ["realpathSync.native", () => fs.realpathSync.native(p)],
+        ["realpathSync", () => fs.realpathSync(p)],
+        ["statSync", () => fs.statSync(p).isDirectory()],
+        ["readdirSync", () => fs.readdirSync(p).length],
+        ["mkdirSync", () => fs.mkdirSync(p, { recursive: true })],
+        ["writeFileSync", () => fs.writeFileSync(p + "\\w.txt", "x")],
+    ]) {
+        try { console.log(label, what, "OK", JSON.stringify(call())); }
+        catch (e) { console.log(label, what, "ERR", e.code, e.errno, e.syscall, e.message); }
+    }
+}
+"#;
+
+async fn diag_run(data_for_container: &std::path::Path, short: &str, long: &str) -> String {
+    let set_up = |cmd: &mut Command| {
+        cmd.args(["-e", DIAG])
+            .arg(short)
+            .arg(long)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+    };
+    let confined = spawn_alone(&bun(), Reach::Nothing, data_for_container, set_up).unwrap();
+    let out = confined.wait_with_output().await.unwrap();
+    let mut free = Command::new(bun());
+    set_up(&mut free);
+    let free = free.spawn().unwrap().wait_with_output().await.unwrap();
+    format!(
+        "-- confined (container from {data_for_container:?}) status {:?}\n{}{}\n-- unconfined\n{}{}\n",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&free.stdout),
+        String::from_utf8_lossy(&free.stderr),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diag_short_path_in_a_container() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("Talks");
+    std::fs::create_dir_all(&data).unwrap();
+    let canonical = std::fs::canonicalize(&data).unwrap();
+    let long = canonical
+        .to_str()
+        .unwrap()
+        .strip_prefix(r"\\?\")
+        .unwrap()
+        .to_string();
+    let short = data.to_str().unwrap().to_string();
+    let mut report = format!(
+        "temp_dir={:?}\nshort={short}\nlong={long}\n",
+        std::env::temp_dir()
+    );
+    report += &diag_run(&data, &short, &long).await;
+    report += &diag_run(std::path::Path::new(&long), &short, &long).await;
+    let _ = forget(&data);
+    panic!("DIAG REPORT\n{report}");
+}
+
 /// Says it is up, then outlasts every wait below. It ends by itself: a test that fails cannot end
 /// while a Bun that got away holds its pipe.
 const STAYS_UP: &str = "console.log('up ' + process.pid); setTimeout(() => {}, 40_000)";

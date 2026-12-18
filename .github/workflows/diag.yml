@@ -1,0 +1,58 @@
+name: Diag short path
+
+on:
+  push:
+    branches: [diag/ci-win-short-path]
+
+jobs:
+  diag:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Ninja
+        shell: pwsh
+        run: |
+          $ver = '1.13.2'
+          $asset = 'ninja-win.zip'
+          $sha = '07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65'
+          $zip = Join-Path $env:RUNNER_TEMP 'ninja.zip'
+          Invoke-WebRequest -Uri "https://github.com/ninja-build/ninja/releases/download/v$ver/$asset" -OutFile $zip
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($actual -ne $sha) { throw "ninja $asset sha256 mismatch: got $actual" }
+          $dst = Join-Path $env:RUNNER_TEMP 'ninja'
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $dst | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          env-vars: ImageVersion
+
+      - name: Account and folders
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          whoami /user /groups /priv
+          "TEMP=$env:TEMP"
+          "USERPROFILE=$env:USERPROFILE"
+          cmd /c dir /x C:\Users
+          icacls C:\Users
+          icacls $env:USERPROFILE
+          icacls "$env:USERPROFILE\AppData"
+          icacls "$env:USERPROFILE\AppData\Local"
+          icacls $env:TEMP
+          fsutil 8dot3name query C:
+
+      - name: Diag test
+        run: cargo test -p tidalunar diag_short_path_in_a_container -- --nocapture
