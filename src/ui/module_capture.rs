@@ -10,6 +10,9 @@
 //! to the store; `route_volume_restore` hands the page-load choice between
 //! TIDAL's saved volume and Rust's level to the early runtime; `end_stall_watchdog` lets a STOP
 //! end TIDAL's stall watchdog. All three are no-ops on a miss too.
+//!
+//! `native_scroll`, `settle_drag_source` and `once_in_view` carry Inrixia's three fixes of the
+//! libraries TIDAL bundles, no-ops on a miss as well.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -82,6 +85,12 @@ pub(crate) enum ChunkRewrite {
     EndStallWatchdog,
     /// Make Shaka's MediaSource test answer no, whatever the global `MediaSource` holds.
     BlindShaka,
+    /// overlayscrollbars-react: the host scrolls natively through `globalThis.__lunaNativeScroll`.
+    NativeScroll,
+    /// react-dnd: a drag source's null ref reconnects after the commit, not inside it.
+    SettleDragSource,
+    /// react-intersection-observer: a `triggerOnce` element already seen is not observed again.
+    OnceInView,
     /// Append a capture of the chunk's exports under this module id.
     Capture(&'static str),
 }
@@ -119,6 +128,15 @@ pub(crate) fn chunk_rewrites(js: &str) -> Vec<ChunkRewrite> {
     }
     if js.contains(".ManagedMediaSource||") && js.contains(".isTypeSupported)}") {
         out.push(ChunkRewrite::BlindShaka);
+    }
+    if js.contains(OS_CONTENTS) && js.contains(OS_VALID) {
+        out.push(ChunkRewrite::NativeScroll);
+    }
+    if js.contains(DND_SOURCE) && js.contains(DND_RECONNECT) {
+        out.push(ChunkRewrite::SettleDragSource);
+    }
+    if js.contains(IO_VISIBILITY) && js.contains(IO_ONCE) {
+        out.push(ChunkRewrite::OnceInView);
     }
     for (carries, id) in [
         (js.contains(".useState="), "react"),
@@ -633,6 +651,161 @@ pub(crate) fn blind_shaka(js: &str) -> String {
     out
 }
 
+/// Library-only signals of the rewrites below (overlayscrollbars-react, react-dnd,
+/// react-intersection-observer): TIDAL's own `<main data-overlayscrollbars-initialize>` has no hook.
+const OS_CONTENTS: &str = "data-overlayscrollbars-contents";
+const OS_VALID: &str = ".valid(";
+const DND_SOURCE: &str = "dragSource:(";
+const DND_RECONNECT: &str = "this.reconnectDragSource()";
+const IO_VISIBILITY: &str = "trackVisibility:";
+const IO_ONCE: &str = "triggerOnce:";
+
+/// The slot `frontend/early-src/native_scroll.ts` pins, and the one the rewritten call reads.
+const NATIVE_SCROLL_SLOT: &str = "globalThis.__lunaNativeScroll";
+
+/// overlayscrollbars-react's init `let t=o.current;if(V.valid(t))return;let ..,u=()=>o.current=V(e,r,a);`:
+/// the minifier renames the locals, not `.current;if(` or `.valid(`. Only the `V(` factory call moves
+/// to the slot (`V` when it is absent). Every match; `js` comes back unchanged on none.
+pub(crate) fn native_scroll(js: &str) -> String {
+    const HEAD: &str = "=>{let ";
+    const INIT_REACH: usize = 160;
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(rel) = js[from..].find(HEAD) {
+        from += rel + HEAD.len();
+        let mut c = Cursor { js, at: from };
+        let Some((factory_at, factory)) = (|| {
+            let current = c.ident()?;
+            c.lit("=")?;
+            let holder = c.ident()?;
+            c.lit(".current;if(")?;
+            let factory = c.ident()?;
+            c.lit(".valid(")?;
+            c.same(current)?;
+            c.lit("))return;let ")?;
+            let init = format!("=()=>{holder}.current={factory}(");
+            let rest = &js[c.at..];
+            let statement = &rest[..rest.find(';').unwrap_or(rest.len())];
+            let at = statement.find(&init).filter(|at| *at <= INIT_REACH)?;
+            Some((c.at + at + init.len() - 1 - factory.len(), factory))
+        })() else {
+            continue;
+        };
+        out.push_str(&js[copied..factory_at]);
+        out.push_str(&format!("({NATIVE_SCROLL_SLOT}||{factory})"));
+        copied = factory_at + factory.len();
+        from = copied;
+    }
+    if copied == 0 {
+        return js.to_string();
+    }
+    out.push_str(&js[copied..]);
+    out
+}
+
+/// react-dnd's `dragSource:(e,t)=>{this.clearDragSource(),..,this.reconnectDragSource()}` runs with null
+/// then the node in one commit: a null reconnects in a microtask, once the node is back.
+/// Every match; `js` comes back unchanged on none.
+pub(crate) fn settle_drag_source(js: &str) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(rel) = js[from..].find(DND_SOURCE) {
+        from += rel + DND_SOURCE.len();
+        let mut c = Cursor { js, at: from };
+        let Some((node, call_at)) = (|| {
+            let node = c.ident()?;
+            c.lit(",")?;
+            c.ident()?;
+            c.lit(")=>{this.clearDragSource(),")?;
+            // The first brace after the head must be the closing one, preceded by the call.
+            let body = &js[c.at..];
+            let close = body.find(['{', '}'])?;
+            (body.as_bytes()[close] == b'}').then_some(())?;
+            body[..close].strip_suffix(DND_RECONNECT)?;
+            Some((node, c.at + close - DND_RECONNECT.len()))
+        })() else {
+            continue;
+        };
+        out.push_str(&js[copied..call_at]);
+        out.push_str(&format!(
+            "{node}?{DND_RECONNECT}:queueMicrotask(()=>{DND_RECONNECT})"
+        ));
+        copied = call_at + DND_RECONNECT.len();
+        from = copied;
+    }
+    if copied == 0 {
+        return js.to_string();
+    }
+    out.push_str(&js[copied..]);
+    out
+}
+
+/// useInView's `{threshold:..,triggerOnce:A,..}` then `.useEffect(()=>{if(P.current===void 0&&(..),X||!Y)return;`:
+/// with `triggerOnce` and an element already seen (`P.current`) the effect does not observe again.
+/// Every match; `js` comes back unchanged on none.
+pub(crate) fn once_in_view(js: &str) -> String {
+    const HEAD: &str = "{threshold:";
+    const EFFECT: &str = ".useEffect(()=>{if(";
+    const REACH: usize = 300;
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(rel) = js[from..].find(HEAD) {
+        from += rel + HEAD.len();
+        let mut c = Cursor { js, at: from };
+        let Some((insert_at, once, seen)) = (|| {
+            c.ident()?;
+            c.lit(",delay:")?;
+            c.ident()?;
+            c.lit(",trackVisibility:")?;
+            c.ident()?;
+            c.lit(",rootMargin:")?;
+            c.ident()?;
+            c.lit(",root:")?;
+            c.ident()?;
+            c.lit(",triggerOnce:")?;
+            let once = c.ident()?;
+            c.lit(",")?;
+            let body = c.at;
+            let mut end = (body + REACH + EFFECT.len()).min(js.len());
+            while !js.is_char_boundary(end) {
+                end -= 1;
+            }
+            js[body..end].match_indices(EFFECT).find_map(|(at, _)| {
+                let mut d = Cursor {
+                    js,
+                    at: body + at + EFFECT.len(),
+                };
+                let seen = d.ident()?;
+                d.lit(".current===void 0&&(")?;
+                d.same(seen)?;
+                d.lit(".current=")?;
+                d.ident()?;
+                d.lit("),")?;
+                d.ident()?;
+                d.lit("||!")?;
+                d.ident()?;
+                js[d.at..]
+                    .starts_with(")return;")
+                    .then_some((d.at, once, seen))
+            })
+        })() else {
+            continue;
+        };
+        out.push_str(&js[copied..insert_at]);
+        out.push_str(&format!("||{once}&&{seen}.current"));
+        copied = insert_at;
+        from = copied;
+    }
+    if copied == 0 {
+        return js.to_string();
+    }
+    out.push_str(&js[copied..]);
+    out
+}
+
 #[derive(Debug)]
 pub(crate) struct RewrittenChunk {
     pub(crate) js: String,
@@ -658,6 +831,9 @@ pub(crate) fn rewrite_chunk(js: &str) -> Option<RewrittenChunk> {
             ChunkRewrite::RouteVolumeRestore => route_volume_restore,
             ChunkRewrite::EndStallWatchdog => end_stall_watchdog,
             ChunkRewrite::BlindShaka => blind_shaka,
+            ChunkRewrite::NativeScroll => native_scroll,
+            ChunkRewrite::SettleDragSource => settle_drag_source,
+            ChunkRewrite::OnceInView => once_in_view,
             ChunkRewrite::Capture(id) => {
                 ids.push(id);
                 continue;

@@ -5,16 +5,17 @@
  *   Phase 1: Luna's plugins (luna-ui, luna-dev) as .mjs, served by luna_modules.rs
  *   Phase 2: Main bundle (bundle.js)
  *   Phase 3: Standalone ESM modules (luna-core, luna-lib, oby, helpers)
- * Then native-host.cjs, early-runtime/ (copied as is) and frontend.json are placed beside the
- * bundles: dist/ has the layout of the shipped frontend/ folder, which TIDALUNAR_FRONTEND_DIR
- * can point at.
+ * Then native-host.cjs, early-runtime/ (copied as is, early-src/ built beside it) and frontend.json
+ * are placed beside the bundles: dist/ has the layout of the shipped frontend/ folder, which
+ * TIDALUNAR_FRONTEND_DIR can point at.
  */
 import { type BuildOptions } from "esbuild";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { build, defaultBuildOptions, RUNTIME_EXTERNALS, TYPE_ONLY_PACKAGES, getLunaDependencyExternals } from "./build";
 import { compose } from "./build/compose";
+import { earlyScriptOptions, earlyScripts } from "./build/earlyScripts";
 import { dynamicExternalsPlugin } from "./build/plugins/dynamicExternals";
 import { typeOnlyPlugin } from "./build/plugins/typeOnly";
 import { coreSelfResolvePlugin } from "./build/plugins/coreSelfResolve";
@@ -162,6 +163,10 @@ mkdirSync(earlyOut);
 for (const name of readdirSync(resolve(root, "early-runtime"))) {
 	if (name.endsWith(".js")) copyFileSync(resolve(root, "early-runtime", name), resolve(earlyOut, name));
 }
+for (const name of earlyScripts(root)) {
+	if (existsSync(resolve(earlyOut, `${name}.js`))) throw new Error(`early-src/${name}.ts and early-runtime/${name}.js both exist`);
+}
+await build([{ ...earlyScriptOptions(root), outdir: earlyOut }]);
 copyFileSync(resolve(root, "scripts/native-host.cjs"), resolve(root, "dist/native-host.cjs"));
 // The binary refuses a shipped folder whose version differs from its own.
 writeFileSync(resolve(root, "dist/frontend.json"), JSON.stringify({ version: appVersion }) + "\n");

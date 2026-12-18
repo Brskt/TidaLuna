@@ -53,12 +53,19 @@ fn a_shipped_version_mismatch_refuses() {
 
 #[test]
 fn the_early_runtime_list_matches_the_source_folder() {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend/early-runtime");
-    let mut on_disk: Vec<String> = std::fs::read_dir(&source)
-        .expect("frontend/early-runtime exists")
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".js"))
-        .collect();
+    // Written as is in early-runtime/, or built from TypeScript in early-src/.
+    let scripts = |folder: &str, ext: &str| -> Vec<String> {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("frontend")
+            .join(folder);
+        std::fs::read_dir(&source)
+            .unwrap_or_else(|e| panic!("frontend/{folder}: {e}"))
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter_map(|name| Some(format!("{}.js", name.strip_suffix(ext)?)))
+            .collect()
+    };
+    let mut on_disk = scripts("early-runtime", ".js");
+    on_disk.extend(scripts("early-src", ".ts"));
     on_disk.sort();
     let mut listed: Vec<String> = EARLY_RUNTIME_FILES.iter().map(|s| s.to_string()).collect();
     listed.sort();

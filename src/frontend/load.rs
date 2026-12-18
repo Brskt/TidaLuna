@@ -11,8 +11,8 @@ use super::dir::{DirOrigin, FrontendDir, OVERRIDE_ENV};
 use super::files::{BUNDLE, LUNA_DEV, LUNA_UI, MANIFEST, NATIVE_HOST};
 
 /// Declares the early-runtime scripts from one list of names: each field holds `<field>.js`, never
-/// another script's file. Tests also get `EARLY_RUNTIME_FILES`; a script left off the list fails
-/// `the_early_runtime_list_matches_the_source_folder`.
+/// another's, as is or built from `early-src/<field>.ts`. Tests also get `EARLY_RUNTIME_FILES`; a
+/// script left off the list fails `the_early_runtime_list_matches_the_source_folder`.
 macro_rules! early_runtime {
     ($($field:ident),* $(,)?) => {
         #[cfg(test)]
@@ -38,6 +38,7 @@ early_runtime! {
     saga_put,
     ipc,
     volume_restore,
+    native_scroll,
     xhr_pin,
     fetch_proxy,
     window_open,

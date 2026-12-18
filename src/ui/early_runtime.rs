@@ -38,6 +38,7 @@ pub(crate) fn payload_from_frontend(f: &Frontend) -> EarlyRuntimePayload {
         &e.saga_put,
         &e.ipc,
         &e.volume_restore,
+        &e.native_scroll,
         &e.xhr_pin,
         &e.fetch_proxy,
         &e.window_open,
