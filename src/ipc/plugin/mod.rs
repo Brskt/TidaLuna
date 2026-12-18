@@ -8,6 +8,7 @@ mod install_consent;
 mod jsrt;
 mod lib_native;
 mod native;
+mod offers;
 mod path_probe;
 mod plugin_db;
 mod proxy;
@@ -181,6 +182,9 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
         }
         "plugin.update_all" => {
             update::handle_plugin_update_all(callback);
+        }
+        "plugin.pending_updates" => {
+            offers::handle_plugin_pending_updates(callback);
         }
         "plugin.enable" => {
             activation::handle_plugin_enable(&msg, callback);

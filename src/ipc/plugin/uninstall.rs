@@ -62,11 +62,13 @@ fn uninstall_in_section(pass: &PassGuard, all: bool, target: &str) -> Result<(),
         }
     })?;
     if all {
+        super::offers::OFFERS.withdraw_all();
         let loads = with_state(|state| state.plugin_manager.loaded_loads()).unwrap_or_default();
         for (url, load_id) in loads {
             super::inject::undo_injection(&url, load_id);
         }
     } else {
+        super::offers::OFFERS.withdraw(target);
         super::inject::unload_current(pass, target);
     }
     // Every clear matches on the scope: no name or url stands for every plugin. The uninstall is

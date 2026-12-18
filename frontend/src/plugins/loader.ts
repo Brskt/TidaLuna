@@ -183,6 +183,11 @@ function registerLifecycleEvents() {
         }).catch((e) => console.warn("[luna:loader] plugin.list failed:", e));
     });
 
+    // The launch found new versions it only offers: they are read from Rust, never from the event.
+    onIpcEvent("jsrt.plugin_update_found", () => {
+        void LunaPlugin.syncOffers();
+    });
+
     // Any page script can call the emitter: the move is taken once the rows show it, only for an
     // installed plugin (a Store placeholder is not one) and never onto one. Strings only: a registry
     // lookup coerces its key, the rows do not. A pair already being checked is not checked again.
@@ -308,7 +313,8 @@ export function exposeLoaderApi(): Promise<void> | undefined {
         console.log("[luna:loader] LunaPlugin.plugins:", Object.keys(LunaPlugin.plugins).length, "total");
         window.dispatchEvent(new Event("luna:plugins-updated"));
         // After the listeners and the registry: an update landing earlier would reach neither.
-        // Rust runs it once per launch, if its setting allows.
+        // Rust runs it once per launch, by its setting; the offers it kept outlive a page reload.
         invokeIpc("plugin.update_all").catch((e) => console.warn("[luna:loader] plugin.update_all failed:", e));
+        void LunaPlugin.syncOffers();
     }).catch((e) => console.warn("[luna:loader] plugin.list failed:", e));
 }

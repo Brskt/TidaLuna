@@ -86,6 +86,8 @@ async fn do_plugin_install(url: String) -> Result<crate::plugins::PluginInfo, In
             );
             db.call(move |pc, sc| commit_install(pc, sc, &url, &name, &manifest, &code, &hash))?;
         }
+        // A reinstall starts over: an offer of the version replaced here no longer applies.
+        super::offers::OFFERS.withdraw(&url);
         // The old load first; it asks and registers nothing after its trust and channels go. The
         // name installed is reset again: its load could still ask after `commit_install`. A name the
         // source no longer gives is reset too, or a later plugin under it would inherit its trust.

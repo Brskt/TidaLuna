@@ -44,6 +44,9 @@ export type PluginPackage = {
     luna?: LunaPackageMeta;
 };
 
+// A version Rust offers for a plugin's Update button (`plugin.pending_updates`).
+type Offer = { url: string; hash: string; manifest: string; token: string };
+
 export type LunaPluginStore = {
     url: string;
     package: PluginPackage;
@@ -148,6 +151,10 @@ export class LunaPlugin {
     // The version the Update button offers, from Rust: the launch set to only look found it, or a
     // version that failed to start is offered again. One object per version, for the button's reads.
     readonly pendingUpdate = new Signal<PluginPackage | undefined>(undefined);
+    // Rust's name of the offered version: an update stores that one and no other.
+    private offeredToken: string | undefined;
+    // Bumped by each read of the offers: an older answer arriving last does not undo a newer one.
+    private static offersRead = 0;
 
     // Private
     private reloadTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -260,6 +267,38 @@ export class LunaPlugin {
             this.liveReloadListeners.delete(callback);
         };
     };
+
+    // Takes Rust's offer for this plugin, or its absence. The same version keeps its object.
+    takeOffer(offer: Omit<Offer, "url"> | undefined): void {
+        if (offer === undefined) {
+            this.offeredToken = undefined;
+            this.pendingUpdate._ = undefined;
+            return;
+        }
+        if (offer.token === this.offeredToken && this.pendingUpdate._ !== undefined) return;
+        let pkg: Partial<PluginPackage> = {};
+        try {
+            pkg = JSON.parse(offer.manifest) ?? {};
+        } catch {}
+        this.offeredToken = offer.token;
+        this.pendingUpdate._ = { ...pkg, name: typeof pkg.name === "string" ? pkg.name : this.name, hash: offer.hash };
+    }
+
+    // Every plugin's offer, read from Rust: its events name a url and carry nothing to trust.
+    static async syncOffers(): Promise<void> {
+        const read = ++LunaPlugin.offersRead;
+        let offers: Offer[];
+        try {
+            const rows = await invokeIpc("plugin.pending_updates");
+            offers = Array.isArray(rows) ? rows : [];
+        } catch (e) {
+            console.warn("[luna:plugin] plugin.pending_updates failed:", e);
+            return;
+        }
+        if (read !== LunaPlugin.offersRead) return;
+        const byUrl = new Map(offers.map(offer => [offer.url, offer]));
+        for (const plugin of Object.values(LunaPlugin.plugins)) plugin.takeOffer(byUrl.get(plugin.url));
+    }
 
     // `undefined` hides the note shown.
     onUpdateNote(callback: (note: string | undefined) => void): () => void {
@@ -641,6 +680,7 @@ export class LunaPlugin {
         try {
             // Rust guard may reject - only mutate local state after success
             await invokeIpc("plugin.uninstall", this.url);
+            this.takeOffer(undefined);
             this.store.installed = false;
             delete LunaPlugin.plugins[this.url];
             syncUpstream(this.url, null);
