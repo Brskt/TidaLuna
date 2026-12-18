@@ -2,9 +2,9 @@
 //! string: an identity that arrived as an argument was only ever checked for naming something that
 //! exists, never for the caller being it.
 //!
-//! Not a hard boundary: all plugins share one V8 context; an earlier one can poison globals before
-//! a later one captures them (`crate::plugins::wrapper`). Closes ambient confusion, not an active
-//! attack.
+//! Not a hard boundary: all plugins share one V8 context; an earlier one can poison the globals a
+//! later one's shims read live (`crate::plugins::wrapper`), but not its acks, which the page's load
+//! registry sends with what it took at boot. Closes ambient confusion, not an active attack.
 
 use crate::app_state::IpcMessage;
 

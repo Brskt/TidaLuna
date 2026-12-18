@@ -6,7 +6,7 @@
 //!   - Provides a controlled `fetch()` that routes through Rust (token injection, audit)
 //!   - Provides a controlled `storage` API (per-plugin SQLite via IPC)
 //!   - Tracks unload callbacks for cleanup, and runs only if the page's load registry
-//!     (`early-runtime/plugin_loads.js`) grants its load id the url
+//!     (`early-runtime/plugin_loads.js`) grants its load id the url, which then sends its acks
 //!
 //! The real `window.cefQuery` is captured as a private `__cq` parameter -
 //! used internally by the controlled APIs but not exposed to plugin code.
@@ -75,29 +75,29 @@ pub fn wrap_plugin_code(
     }))
     .unwrap_or_default();
     let escaped_ack = escape_js(&ack_request);
+    // The failure ack's request less its last argument, the error's message, added in the page.
+    let fail_head = format!(
+        "{{\"channel\":\"jsrt.plugin_start_failed\",\"args\":[{},\"{load_id}\",\"{nonce}\"",
+        serde_json::to_string(plugin_id).unwrap_or_default()
+    );
+    let escaped_fail = escape_js(&fail_head);
 
     // Outer (sloppy mode): shadows `eval` and `Function` as parameters.
-    // Captures Promise.prototype.then + cefQuery + nonce BEFORE plugin code runs.
     js.push_str("(function(eval, Function) {\n");
-    // Capture primitives in outer scope - plugin code can't reach these (shadowed below)
-    js.push_str("var __pThen = Promise.prototype.then;\n");
-    js.push_str("var __ackCq = window.cefQuery;\n");
-    js.push_str("var __ackReq = '");
-    js.push_str(&escaped_ack);
-    js.push_str("';\n");
-    // Claims the url for this load before any plugin line, after the captures so the replaced
-    // instance's cleanup cannot patch them. No registry, or a newer load owns the url: no run.
-    js.push_str("var __plBind = window.__pluginLoads && window.__pluginLoads.claim('");
+    // Claims the url for this load before any plugin line. No registry, one without `settle` (a
+    // front older than this wrapper), or a newer load owns the url: no run.
+    js.push_str(
+        "var __plBind = window.__pluginLoads && window.__pluginLoads.settle && window.__pluginLoads.claim('",
+    );
     js.push_str(&escaped_id);
     js.push_str("', ");
     js.push_str(&load_id.to_string());
     js.push_str(");\nif (!__plBind) return;\n");
     // Inner IIFE is async to support top-level await (plugin .mjs files are ES modules).
-    // __pThen, __ackCq, __ackReq are shadowed to undefined in the inner scope.
-    js.push_str("__pThen.call(\n");
+    js.push_str("window.__pluginLoads.settle(\n");
     // Sensitive globals are shadowed as parameters (receive undefined at call site).
     // This only blocks bare identifiers - window.X still works (shared V8 context limitation).
-    js.push_str("(async function(__pid, __cq, __gen, __cap, __bind, localStorage, sessionStorage, XMLHttpRequest, indexedDB, caches, ServiceWorker, importScripts, __pThen, __ackCq, __ackReq, __LUNAR_CAPTURED_TOKEN__, __LUNAR_SEND_IPC__, __LUNAR_INVOKE_IPC__, __LUNAR_IPC_LISTENERS__, __LUNAR_IPC_ON__, __LUNAR_IPC_EMIT__, __LUNAR_CONFIG__, __LUNAR_SESSION_DELEGATE__, nativeInterface, cefQuery, __plBind) {\n");
+    js.push_str("(async function(__pid, __cq, __gen, __cap, __bind, localStorage, sessionStorage, XMLHttpRequest, indexedDB, caches, ServiceWorker, importScripts, __LUNAR_CAPTURED_TOKEN__, __LUNAR_SEND_IPC__, __LUNAR_INVOKE_IPC__, __LUNAR_IPC_LISTENERS__, __LUNAR_IPC_ON__, __LUNAR_IPC_EMIT__, __LUNAR_CONFIG__, __LUNAR_SESSION_DELEGATE__, nativeInterface, cefQuery, __plBind) {\n");
     js.push_str("'use strict';\n");
 
     // Routes all network requests through Rust via cefQuery.
@@ -288,7 +288,7 @@ if (typeof __exports !== 'undefined') {
 
     // Arguments: pluginId, cefQuery ref, load_id, capability, the registry's bind, then
     // undefined for all shadowed globals.
-    // 10 original shadows (localStorage..importScripts, __pThen, __ackCq, __ackReq)
+    // 7 original shadows (localStorage..importScripts)
     // + 11 security shadows (__LUNAR_CAPTURED_TOKEN__..__LUNAR_SESSION_DELEGATE__, nativeInterface, cefQuery, __plBind)
     js.push_str("})('");
     js.push_str(&escaped_id);
@@ -299,21 +299,18 @@ if (typeof __exports !== 'undefined') {
     js.push_str("', __plBind");
     js.push_str(
         ", undefined, undefined, undefined, undefined, undefined, undefined, undefined\
-         , undefined, undefined, undefined\
          , undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined\
          , undefined)",
     );
 
-    // Sent via .then() in the OUTER scope after the async IIFE fully resolves.
-    // Uses captured __pThen (original Promise.prototype.then), __ackCq (original cefQuery),
-    // and __ackReq (pre-serialized by Rust). All three are shadowed to undefined in the
-    // inner IIFE; plugin code cannot access or forge them.
-    // NOTE: This protects against self-spoofing by the current plugin. It does NOT protect
-    // against cross-plugin spoofing (a previously loaded plugin could have patched globals
-    // before this wrapper captured them). Full isolation would require separate V8 isolates.
-    js.push_str(",\nfunction() {\n");
-    js.push_str("__ackCq({ request: __ackReq, onSuccess: function(){}, onFailure: function(c,m){ console.error('[plugin:ready]',c,m); } });\n");
-    js.push_str("});\n");
+    // Settled by the page's registry with the primitives it took at boot, before any plugin ran:
+    // none can have patched them. Both requests carry this load's id and nonce, which plugin
+    // code never sees. A top level that threw is told at once, not after the watchdog's wait.
+    js.push_str(",\n'");
+    js.push_str(&escaped_ack);
+    js.push_str("', '");
+    js.push_str(&escaped_fail);
+    js.push_str("');\n");
 
     // Passes undefined for eval and Function
     js.push_str("})(undefined, undefined);\n");

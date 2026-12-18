@@ -65,7 +65,7 @@ fn test_wrap_shadows_dangerous_apis() {
 
 /// `__cq` is the real `window.cefQuery`, handed in by position, and the bare `cefQuery` a plugin can
 /// name is shadowed to `undefined`. Pairing each parameter with its argument is what pins both: a
-/// text search also finds `window.cefQuery` in the ack captured outside the IIFE.
+/// text search finds `window.cefQuery`, not which parameter receives it.
 #[test]
 fn test_wrap_cefquery_private() {
     let result = wrap_plugin_code("test", "", 0, 0, "cap");
@@ -216,6 +216,112 @@ fn a_plugin_reads_every_byte_and_every_header_line_of_a_reply() {
         serde_json::json!({
             "binary": bytes, "blob": bytes, "link": "<a>, <b>", "text": "é".as_bytes(),
         })
+    );
+}
+
+/// The acks a plugin's wrapper sends once its top level settled, run under Bun after the plugins
+/// in `earlier`, each request read by the host's own parser.
+fn acks_after(earlier: &[&str], body: &str) -> serde_json::Value {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_path = dir.path().join("p.js");
+    std::fs::write(&plugin_path, wrap_plugin_code(URL, body, 1, 7, "cap")).unwrap();
+    let earlier_paths: Vec<PathBuf> = earlier
+        .iter()
+        .enumerate()
+        .map(|(i, code)| {
+            let path = dir.path().join(format!("e{i}.js"));
+            let url = format!("https://example.test/earlier{i}.mjs");
+            std::fs::write(&path, wrap_plugin_code(&url, code, 1, 7, "cap")).unwrap();
+            path
+        })
+        .collect();
+    let out = Command::new(bun_path(&root))
+        .arg(root.join("tests/unit/plugins/start_acks.cjs"))
+        .arg(&plugin_path)
+        .arg(root.join("frontend/early-runtime/plugin_loads.js"))
+        .args(&earlier_paths)
+        .output()
+        .expect("cannot run Bun: build dist/ or put bun on PATH");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|raw| {
+            crate::app_state::IpcMessage::parse(raw)
+                .unwrap_or_else(|e| panic!("the host refuses {raw}: {e}"))
+        })
+        // An earlier plugin's own acks are not the ones under test.
+        .filter(|msg| msg.arg(0) == URL)
+        .map(|msg| serde_json::json!({ "channel": msg.channel, "args": msg.args }))
+        .collect()
+}
+
+fn failed(message: &str) -> serde_json::Value {
+    serde_json::json!([{
+        "channel": "jsrt.plugin_start_failed",
+        "args": [URL, "1", "7", message],
+    }])
+}
+
+fn ready() -> serde_json::Value {
+    serde_json::json!([{ "channel": "jsrt.plugin_ready", "args": [URL, "1", "7"] }])
+}
+
+/// A top level that throws rolls the plugin back to its previous version: the wrapper reports it
+/// with the load's own id and nonce. A plugin that starts sends the ready ack only.
+#[test]
+fn a_plugin_that_throws_sends_its_failure_ack_and_no_other() {
+    let cases = [
+        ("throw new Error('boom\\nat x');", failed("boom\nat x")),
+        ("throw 'plain';", failed("plain")),
+        ("globalThis.ok = 1;", ready()),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(acks_after(&[], body), expected, "{body}");
+    }
+}
+
+/// The reason is cut to 300 units and made well formed: a lone surrogate, or a pair the cut splits,
+/// would leave an escape the host refuses, and the plugin would get no rollback.
+#[test]
+fn a_failure_ack_is_always_one_the_host_parses() {
+    let cases = [
+        (
+            "throw new Error('x'.repeat(299) + '\\u{1F3B5}');",
+            failed(&format!("{}\u{FFFD}", "x".repeat(299))),
+        ),
+        ("throw new Error('a\\ud83cb');", failed("a\u{FFFD}b")),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(acks_after(&[], body), expected, "{body}");
+    }
+}
+
+/// The acks go out with what the page took at boot: a plugin that patched an intrinsic before this
+/// one cannot keep a load from saying it started or failed.
+#[test]
+fn the_acks_survive_patched_intrinsics() {
+    let patches = [
+        "String.prototype.slice = () => undefined;",
+        "String.prototype.toWellFormed = () => undefined;",
+        "globalThis.Function.prototype.call = () => { throw 1; };",
+        "Reflect.apply = () => { throw 1; };",
+        "Promise.prototype.then = function () { return this; };",
+        "Object.defineProperty(Promise, Symbol.species, { get() { throw 1; } });",
+        "JSON.stringify = () => '\"x\"]}';",
+        "String = () => 'y';",
+    ];
+    for patch in patches {
+        let acks = acks_after(&[patch], "throw new Error('boom');");
+        assert_eq!(acks, failed("boom"), "{patch}");
+    }
+    assert_eq!(
+        acks_after(&[&patches.join(" ")], "globalThis.ok = 1;"),
+        ready()
     );
 }
 
