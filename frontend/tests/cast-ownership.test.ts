@@ -392,11 +392,11 @@ test("the play intent is still spent by the next load, whichever it is", async (
 // reloads with autoplay. Settled as the track the cast plays, that play resumed a cast the
 // phone had paused.
 const nextHere = async () => {
-	const { interceptors, putInterceptors } = await import("../render/src/exposeTidalInternals.patchAction");
+	const { bridgeHooks } = await import("../render/src/exposeTidalInternals.patchAction");
 	const run = (registry: Record<string, Set<Function>>) => {
 		for (const cb of registry["playQueue/MOVE_NEXT"] ?? []) cb(undefined, "playQueue/MOVE_NEXT");
 	};
-	return { viaSaga: () => run(putInterceptors), viaDispatch: () => run(interceptors) };
+	return { viaSaga: () => run(bridgeHooks.put), viaDispatch: () => run(bridgeHooks.dispatch) };
 };
 
 test("a Next is sent with the reload it makes, whether TIDAL's saga puts it or this page dispatches it", async () => {

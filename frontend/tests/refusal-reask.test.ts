@@ -13,12 +13,12 @@ const PREFILL = "playbackControls/PREFILL_MEDIA_PRODUCT_TRANSITION";
 
 let current = "";
 
-const { interceptors, putInterceptors } = await import("../render/src/exposeTidalInternals.patchAction");
+const { bridgeHooks } = await import("../render/src/exposeTidalInternals.patchAction");
 mock.module("../plugins/lib/src/redux/store", () => ({
 	store: {
 		getState: () => ({ playQueue: { currentIndex: 0, elements: [] }, playbackControls: { mediaProduct: { productId: current } } }),
 		dispatch: (a: Dispatch) => {
-			for (const cb of interceptors[a.type] ?? []) cb((a as any).payload, a.type);
+			for (const cb of bridgeHooks.dispatch[a.type] ?? []) cb((a as any).payload, a.type);
 		},
 		subscribe: () => () => {},
 	},
@@ -32,7 +32,7 @@ await initSettled();
 let replays = 0;
 
 const prefill = (productId: unknown) => {
-	for (const cb of putInterceptors[PREFILL] ?? []) cb({ mediaProduct: { productId }, playbackContext: { actualDuration: 0 } }, PREFILL);
+	for (const cb of bridgeHooks.put[PREFILL] ?? []) cb({ mediaProduct: { productId }, playbackContext: { actualDuration: 0 } }, PREFILL);
 };
 
 beforeEach(() => {
@@ -73,7 +73,7 @@ test("a prefill asks for a refused product again only when it names that product
 			() => {
 				refused("9305");
 				for (const payload of [undefined, {}, { mediaProduct: {} }, { mediaProduct: { productId: undefined } }]) {
-					for (const cb of putInterceptors[PREFILL] ?? []) cb(payload, PREFILL);
+					for (const cb of bridgeHooks.put[PREFILL] ?? []) cb(payload, PREFILL);
 				}
 			},
 			0,

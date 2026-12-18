@@ -8,7 +8,7 @@ import type { SentIpc } from "./setup";
 
 const PLAY = "playbackControls/PLAY";
 
-const { interceptors } = await import("../render/src/exposeTidalInternals.patchAction");
+const { bridgeHooks } = await import("../render/src/exposeTidalInternals.patchAction");
 mock.module("../plugins/lib/src/redux/store", () => ({
 	store: {
 		getState: () => ({
@@ -34,7 +34,7 @@ const native = () => (window as any).NativePlayerComponent;
 
 // The dispatch rail runs the interceptors in order, and the first `true` cancels the action.
 const play = () => {
-	for (const cb of interceptors[PLAY] ?? []) if (cb(undefined, PLAY) === true) return true;
+	for (const cb of bridgeHooks.dispatch[PLAY] ?? []) if (cb(undefined, PLAY) === true) return true;
 	return false;
 };
 

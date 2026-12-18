@@ -13,6 +13,7 @@
 		"plugins/lib/src/classes/MediaItem/parseStreamFormat.native.ts": "a51a54a8afee72f00f52c45def447e404c3e6623",
 		"plugins/lib/src/helpers/getCredentials.ts": "42e668d06ebd74f355d08bc4e071971722957e44",
 		"plugins/lib/src/redux/store.ts": "828118a29db399d69881f138c899f241ad9d729f",
+		"render/src/exposeTidalInternals.patchAction.ts": "69aee4f637cf7efa9bd8817917b9ac5512df9861",
 		"render/src/exposeTidalInternals.ts": "eb0b37f17209d3b102b2ced72a8213a0b89d2931",
 		"render/src/index.ts": "d01c0d60adce46214d62ed1112b165344dbe85a0",
 		"render/src/modules.ts": "85be6a0e44c6c0433ef1e4c57f2f158bdeb42edc"

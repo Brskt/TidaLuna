@@ -1,0 +1,18 @@
+Host: no preload exists here: luna.core is read from the module registry like lib and ui.
+
+--- a/render/src/window.core.ts
++++ b/render/src/window.core.ts
+@@ -2,7 +2,12 @@ import type { AnyFn } from "@inrixia/helpers";
+ import type { LunaUnload } from "./helpers/unloadSet";
+ import { modules } from "./modules";
+ 
+-// Define getters for lib and ui to proxy to modules
++// Define getters for core, lib, ui, etc. to proxy to modules
++Object.defineProperty(window.luna, "core", {
++	get: () => modules["@luna/core"],
++	enumerable: true,
++	configurable: false,
++});
+ Object.defineProperty(window.luna, "lib", {
+ 	get: () => modules["@luna/lib"],
+ 	enumerable: true,

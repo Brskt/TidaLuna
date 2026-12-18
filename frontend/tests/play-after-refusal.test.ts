@@ -24,12 +24,12 @@ const watchers = new Set<() => void>();
 // A store write: what TIDAL's reducers do to `playbackControls` is seen by every subscriber.
 const storeChanged = () => [...watchers].forEach((cb) => cb());
 
-const { interceptors } = await import("../render/src/exposeTidalInternals.patchAction");
+const { bridgeHooks } = await import("../render/src/exposeTidalInternals.patchAction");
 mock.module("../plugins/lib/src/redux/store", () => ({
 	store: {
 		getState: () => ({ playQueue: { currentIndex: 0, elements: [] }, playbackControls: { mediaProduct: { productId }, prefilled } }),
 		dispatch: (a: Dispatch) => {
-			for (const cb of interceptors[a.type] ?? []) cb((a as any).payload, a.type);
+			for (const cb of bridgeHooks.dispatch[a.type] ?? []) cb((a as any).payload, a.type);
 			dispatched.push(a);
 		},
 		subscribe: (cb: () => void) => (watchers.add(cb), () => void watchers.delete(cb)),
@@ -49,7 +49,7 @@ const push = (events: unknown[]) => (window as any).__TIDALUNAR_PLAYER_PUSH__(ev
 
 // The dispatch rail runs the interceptors in order, and the first `true` cancels the action.
 const play = () => {
-	for (const cb of interceptors[PLAY] ?? []) if (cb(undefined, PLAY) === true) return true;
+	for (const cb of bridgeHooks.dispatch[PLAY] ?? []) if (cb(undefined, PLAY) === true) return true;
 	return false;
 };
 
@@ -294,7 +294,7 @@ test("the held Play is dropped when the listener has moved to another product", 
 const SEEK = "playbackControls/SEEK";
 const seeksSent = () => sent.filter((s) => s.channel === "player.seek").length;
 const seek = () => {
-	for (const cb of interceptors[SEEK] ?? []) cb(4.5, SEEK);
+	for (const cb of bridgeHooks.dispatch[SEEK] ?? []) cb(4.5, SEEK);
 };
 
 test("a seek on the product this page refused is not sent to Rust: its track is the one the refusal left behind", () => {

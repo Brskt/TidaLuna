@@ -61,11 +61,11 @@ mock.module("../src/sdk-player", () => ({
 bootStubs();
 
 await import("../src/index");
-const { interceptors, putInterceptors } = await import("../render/src/exposeTidalInternals.patchAction");
+const { bridgeHooks } = await import("../render/src/exposeTidalInternals.patchAction");
 const { unloadBeforeNext, PRELOAD_ITEM } = await import("../src/controllers/player");
 
 // `init` registers the hooks once its awaits are through, which an import does not wait for.
-for (let i = 0; i < 2000 && !((putInterceptors[PRELOAD_ITEM]?.size ?? 0) > 0 && (interceptors[PRELOAD_ITEM]?.size ?? 0) > 0); i++) await Bun.sleep(1);
+for (let i = 0; i < 2000 && !((bridgeHooks.put[PRELOAD_ITEM]?.size ?? 0) > 0 && (bridgeHooks.dispatch[PRELOAD_ITEM]?.size ?? 0) > 0); i++) await Bun.sleep(1);
 
 const sent: SentIpc[] = (globalThis as any).__LUNAR_TEST_IPC__;
 const channel = (name: string) => sent.filter((s) => s.channel === name);
@@ -80,7 +80,7 @@ const stage = async (productId: string) => {
 	delegate.preload(`https://cdn/${productId}.flac`, "flac", "");
 };
 type Rail = "put" | "dispatch";
-const registry = (rail: Rail) => (rail === "put" ? putInterceptors : interceptors);
+const registry = (rail: Rail) => (rail === "put" ? bridgeHooks.put : bridgeHooks.dispatch);
 // What the registry's runner does with a hook's answer: a `true` drops the action. A payload-less action is handed over whole.
 const preloadItem = (rail: Rail, payload: unknown): boolean => {
 	let cancelled = false;

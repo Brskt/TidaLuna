@@ -422,8 +422,8 @@ const init = async () => {
 
     // SDK middleware doesn't reach Rust player for DASH/AAC - intercept Redux actions.
     {
-        const { interceptors, putInterceptors } = require("../render/src/exposeTidalInternals.patchAction");
-        const add = (action: string, cb: Function, registry: Record<string, Set<Function>> = interceptors) => {
+        const { bridgeHooks } = require("../render/src/exposeTidalInternals.patchAction");
+        const add = (action: string, cb: Function, registry: Record<string, Set<Function>> = bridgeHooks.dispatch) => {
             registry[action] ??= new Set();
             registry[action].add(cb);
         };
@@ -472,7 +472,7 @@ const init = async () => {
             (p: { mediaProduct?: { productId?: unknown } } | undefined) => {
                 if (askRefusedAgain(String(p?.mediaProduct?.productId ?? ""))) window.nativeInterface.playback.replaySelfLoad();
             },
-            putInterceptors,
+            bridgeHooks.put,
         );
         // TIDAL stops by resetting the SDK's players. The native player's reset() sends Rust a stop
         // only for a session it loaded itself, and Shaka's only unloads the element. A track this
@@ -484,7 +484,7 @@ const init = async () => {
             if (isSelfLoad()) sendIpc("player.stop");
         };
         add("playbackControls/STOP", stopSelfLoad);
-        add("playbackControls/STOP", stopSelfLoad, putInterceptors);
+        add("playbackControls/STOP", stopSelfLoad, bridgeHooks.put);
         // TIDAL's "play this" signal fires BEFORE the selected track's load (async
         // getPlaybackInfo gap) while the OLD track is still committed; resuming here audibly
         // replays the OLD track (the "bleed"). Request auto-play on the SELECTED track's
@@ -506,7 +506,7 @@ const init = async () => {
                 } catch (_) {}
             };
             add(action, onMove);
-            add(action, onMove, putInterceptors);
+            add(action, onMove, bridgeHooks.put);
         }
         // TIDAL's `setNext`. A next the SDK serves from Shaka (or a video) leaves the track its native player
         // staged in Rust, which plays when the current one ends. The SDK's own unset, called ahead of
@@ -522,7 +522,7 @@ const init = async () => {
         void startSdkPlayer();
         watchCodecState();
         add(PRELOAD_ITEM, onPreloadItem);
-        add(PRELOAD_ITEM, onPreloadItem, putInterceptors);
+        add(PRELOAD_ITEM, onPreloadItem, bridgeHooks.put);
         add("playbackControls/SEEK", (time: number) => {
             if (clipActive()) return;
             // The bar names the refused track, and Rust's is the one the refusal left behind.

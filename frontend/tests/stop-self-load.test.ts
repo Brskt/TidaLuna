@@ -14,12 +14,12 @@ const STOP = "playbackControls/STOP";
 
 // The store's `dispatch` as `patchDispatch` wraps it (`render/src/exposeTidalInternals.ts`): the
 // interceptors run on every dispatched action.
-const { interceptors, putInterceptors } = await import("../render/src/exposeTidalInternals.patchAction");
+const { bridgeHooks } = await import("../render/src/exposeTidalInternals.patchAction");
 mock.module("../plugins/lib/src/redux/store", () => ({
 	store: {
 		getState: () => ({ playQueue: { currentIndex: 0, elements: [] }, playbackControls: {} }),
 		dispatch: (a: Dispatch) => {
-			for (const cb of interceptors[a.type] ?? []) cb((a as any).payload, a.type);
+			for (const cb of bridgeHooks.dispatch[a.type] ?? []) cb((a as any).payload, a.type);
 		},
 		subscribe: () => () => {},
 	},
@@ -43,8 +43,8 @@ beforeEach(() => {
 
 test("a STOP stops the track this page loaded, on the dispatch rail and on the saga's put rail", () => {
 	for (const [rail, registry] of [
-		["a dispatched STOP", interceptors],
-		["a STOP TIDAL's saga puts, after a queue clear", putInterceptors],
+		["a dispatched STOP", bridgeHooks.dispatch],
+		["a STOP TIDAL's saga puts, after a queue clear", bridgeHooks.put],
 	] as const) {
 		sent.length = 0;
 		setSelfLoad(true);

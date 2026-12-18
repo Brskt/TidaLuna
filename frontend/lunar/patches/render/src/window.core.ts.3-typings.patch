@@ -1,0 +1,36 @@
+Host: neither node nor electron types exist in this tree: the globals are typed without them.
+
+--- a/render/src/window.core.ts
++++ b/render/src/window.core.ts
+@@ -42,25 +42,18 @@ Object.defineProperty(window, "luna", {
+ declare global {
+ 	interface Window {
+ 		luna: {
+-			// Throw lib, ui & core here for ease of use
+ 			core?: typeof import("@luna/core");
+ 			lib?: typeof import("@luna/lib");
+-			native?: typeof import("../../plugins/lib.native/src/index.native");
+-			ui?: typeof import("@luna/ui");
+-			dev?: typeof import("@luna/dev");
++			ui?: any;
++			dev?: any;
+ 		};
+ 	}
+-	// Define platform export (see native/preload.ts)
+-	const __platform: NodeJS.Platform;
+-	// Define ipcRenderer exports (see native/preload.ts)
++	const __platform: string;
++	const __TIDALUNAR_VERSION__: string;
+ 	const __ipcRenderer: {
+-		//** Dont use this! Use @luna/lib ipcRenderer */
+-		invoke: Electron.IpcRenderer["invoke"];
+-		//** Dont use this! Use @luna/lib ipcRenderer */
+-		send: Electron.IpcRenderer["send"];
+-		//** Dont use this! Use @luna/lib ipcRenderer */
++		invoke: (...args: any[]) => Promise<any>;
++		send: (...args: any[]) => void;
+ 		on: (channel: string, listener: AnyFn) => LunaUnload;
+-		//** Dont use this! Use @luna/lib ipcRenderer */
+ 		once: (channel: string, listener: AnyFn) => LunaUnload;
+ 	};
+ }

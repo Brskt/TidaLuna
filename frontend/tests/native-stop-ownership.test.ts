@@ -23,12 +23,12 @@ const state: any = {
 
 // The store's `dispatch` as `patchDispatch` wraps it (`render/src/exposeTidalInternals.ts`): the
 // interceptors run before the action is recorded.
-const { interceptors } = await import("../render/src/exposeTidalInternals.patchAction");
+const { bridgeHooks } = await import("../render/src/exposeTidalInternals.patchAction");
 mock.module("../plugins/lib/src/redux/store", () => ({
 	store: {
 		getState: () => state,
 		dispatch: (a: Dispatch) => {
-			for (const cb of interceptors[a.type] ?? []) cb((a as any).payload, a.type);
+			for (const cb of bridgeHooks.dispatch[a.type] ?? []) cb((a as any).payload, a.type);
 		},
 		subscribe: () => () => {},
 	},
@@ -55,7 +55,7 @@ const flush = async () => {
 	for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0));
 };
 const runStop = () => {
-	for (const cb of interceptors[STOP] ?? []) cb(undefined, STOP);
+	for (const cb of bridgeHooks.dispatch[STOP] ?? []) cb(undefined, STOP);
 };
 
 let player: any;

@@ -360,13 +360,7 @@ export const createPlaybackController = () => {
 
                             // Dispatch UPDATE_PLAYBACK_CONTEXT - Redux state is frozen, direct mutation fails
                             try {
-                                const { buildActions } = require("../../render/src/exposeTidalInternals.patchAction");
-                                const buildAction = buildActions["playbackControls/UPDATE_PLAYBACK_CONTEXT"];
-                                if (buildAction) {
-                                    store.dispatch(buildAction(ctx));
-                                } else {
-                                    store.dispatch({ type: "playbackControls/UPDATE_PLAYBACK_CONTEXT", payload: ctx });
-                                }
+                                store.dispatch({ type: "playbackControls/UPDATE_PLAYBACK_CONTEXT", payload: ctx });
                             } catch (e) { console.warn("[luna:playback] UPDATE_PLAYBACK_CONTEXT dispatch failed:", e); }
 
                             (window as any).__LUNAR_RESET_MEDIA_FORMAT__?.();
