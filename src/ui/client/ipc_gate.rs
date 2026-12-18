@@ -1,10 +1,13 @@
-use crate::ipc::player::{handle_ipc_message, parse_ipc_request};
+use crate::app_state::{IpcCallback, IpcMessage};
+use crate::ipc::caller::Caller;
+use crate::ipc::player::{LoggableRequest, handle_ipc_message, parse_ipc_request};
 use crate::ipc::plugin::{handle_plugin_ipc, ipc_callback_err, ipc_callback_ok};
 use crate::plugins::outbound::MAX_MESSAGE_BYTES;
 use crate::ui::nav::PageKind;
-use cef::wrapper::message_router::BrowserSideHandler;
+use cef::wrapper::message_router::{BrowserSideCallback, BrowserSideHandler};
 use cef::*;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// True unless the frame is `External` (untrusted origin). `cefQuery` reaches every
 /// frame: privileged channels are gated here in Rust, not by JS wrapper isolation.
@@ -116,6 +119,71 @@ fn privileged_gate(privileged: bool, trusted: bool, has_id: bool) -> PrivilegedG
     }
 }
 
+/// An invoke's callback that logs each answer it forwards: the code, the time and the length,
+/// never the body, which may carry a plugin's data. The caller is who the request claims to be.
+struct LoggedCallback {
+    inner: IpcCallback,
+    query_id: i64,
+    request: String,
+    caller: String,
+    started: Instant,
+}
+
+impl LoggedCallback {
+    fn wrap(inner: IpcCallback, query_id: i64, msg: &IpcMessage) -> IpcCallback {
+        let caller = match Caller::resolve(msg) {
+            Caller::Plugin { plugin_id, .. } => plugin_id,
+            Caller::Unattributed => "unattributed".to_owned(),
+        };
+        Arc::new(Mutex::new(Self {
+            inner,
+            query_id,
+            request: LoggableRequest(msg).to_string(),
+            caller,
+            started: Instant::now(),
+        }))
+    }
+
+    fn log(&self, answer: std::fmt::Arguments<'_>) {
+        crate::vprintln!(
+            "[IPC]    #{} {} from {}: {answer} in {} ms",
+            self.query_id,
+            self.request,
+            self.caller,
+            self.started.elapsed().as_millis()
+        );
+    }
+
+    fn forward(&self, answer: impl FnOnce(&dyn BrowserSideCallback)) {
+        answer(&*self.inner.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+impl BrowserSideCallback for LoggedCallback {
+    fn success_str(&self, response: &str) {
+        self.forward(|inner| inner.success_str(response));
+        self.log(format_args!("ok, {} bytes", response.len()));
+    }
+
+    fn success_binary(&self, data: &[u8]) {
+        self.forward(|inner| inner.success_binary(data));
+        self.log(format_args!("ok, {} binary bytes", data.len()));
+    }
+
+    fn failure(&self, error_code: i32, error_message: &str) {
+        self.forward(|inner| inner.failure(error_code, error_message));
+        self.log(format_args!("failed {error_code}"));
+    }
+}
+
+/// The invoke's callback, wrapped to log its answer when the level asks for IPC lines.
+fn logged(callback: IpcCallback, query_id: i64, msg: &IpcMessage) -> IpcCallback {
+    if crate::logging::log_level() < 1 {
+        return callback;
+    }
+    LoggedCallback::wrap(callback, query_id, msg)
+}
+
 #[derive(Default)]
 pub(in crate::ui) struct IpcQueryHandler {
     // Mutex only because the shared handler's Sync bound demands it;
@@ -193,6 +261,7 @@ impl BrowserSideHandler for IpcQueryHandler {
 
             // Req-resp plugin/connect dispatch (trusted by the gate above).
             if msg.id.is_some() && is_invoke_channel(&msg.channel) {
+                let callback = logged(callback, query_id, &msg);
                 if msg.channel.starts_with("connect.") {
                     crate::connect::ipc::handle_connect_invoke(msg, callback);
                 } else {
@@ -219,6 +288,7 @@ impl BrowserSideHandler for IpcQueryHandler {
     /// write, download or plugin message box only while it waits for a permit. Other async handlers
     /// rely on the wrapper's `detach()` plus a `Weak` (a late answer is a no-op), and run on.
     fn on_query_canceled(&self, _browser: Option<Browser>, _frame: Option<Frame>, query_id: i64) {
+        crate::vprintln!("[IPC]    #{query_id} cancelled");
         crate::ipc::plugin::drop_ipc_callback(query_id);
     }
 }

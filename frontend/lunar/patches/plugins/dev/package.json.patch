@@ -1,0 +1,12 @@
+Host: a library is a kind of plugin here, and @luna/dev is one.
+
+--- a/plugins/dev/package.json
++++ b/plugins/dev/package.json
+@@ -1,6 +1,7 @@
+ {
+ 	"name": "@luna/dev",
+ 	"description": "Developer tools to help with debugging and development of Luna & Luna plugins",
++	"luna": { "type": "library" },
+ 	"author": {
+ 		"name": "Inrixia",
+ 		"url": "https://github.com/Inrixia",

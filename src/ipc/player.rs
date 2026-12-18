@@ -14,6 +14,25 @@ fn should_redact_args(channel: &str) -> bool {
         )
 }
 
+/// A request as the log may show it: the args only on a channel that cannot carry a secret.
+pub(crate) struct LoggableRequest<'a>(pub(crate) &'a IpcMessage);
+
+impl std::fmt::Display for LoggableRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = self.0;
+        // Truncation isn't redaction: a redacted channel shows its name only.
+        if should_redact_args(&msg.channel) {
+            write!(
+                f,
+                "IpcMessage {{ channel: {:?}, args: [<redacted>] }}",
+                crate::ui::log_safe_channel(&msg.channel)
+            )
+        } else {
+            write!(f, "{msg}")
+        }
+    }
+}
+
 /// Parses a renderer request, logging the failure once. `None` when it does not parse.
 pub(crate) fn parse_ipc_request(request: &str) -> Option<IpcMessage> {
     match IpcMessage::parse(request) {
@@ -36,17 +55,9 @@ pub(crate) fn handle_ipc_message(msg: &IpcMessage) {
         return;
     }
 
-    // Args may carry secrets (tokens, signed URLs, AES keys): log the channel name
-    // only - they must never hit the persistent sink, and truncation isn't redaction.
-    let redacted_args = should_redact_args(&msg.channel);
-    if redacted_args {
-        crate::vprintln!(
-            "IPC Message: IpcMessage {{ channel: {:?}, args: [<redacted>] }}",
-            crate::ui::log_safe_channel(&msg.channel)
-        );
-    } else {
-        crate::vprintln!("IPC Message: {}", msg);
-    }
+    // Args may carry secrets (tokens, signed URLs, AES keys): they must never hit the
+    // persistent sink.
+    crate::vprintln!("IPC Message: {}", LoggableRequest(msg));
 
     if msg.channel.starts_with("player.") {
         handle_player_ipc(msg);

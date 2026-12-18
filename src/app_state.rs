@@ -947,6 +947,11 @@ pub(crate) fn js_json_expr(json: &str) -> String {
 
 /// The JS that hands `args`, JS expressions, to the page's listeners on `channel`.
 pub(crate) fn js_emit_call(channel: &str, args: &[String]) -> String {
+    // The channel only: the args may carry a plugin's data.
+    crate::vprintln2!(
+        "[IPC]    Rust -> JS {}",
+        crate::ui::log_safe_channel(channel)
+    );
     let mut js = format!("{IPC_EMIT_PREFIX}{}", js_string_literal(channel));
     for arg in args {
         js.push(',');
