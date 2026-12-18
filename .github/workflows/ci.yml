@@ -216,7 +216,7 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5
+          bun-version-file: .bun-version
 
       # Without this key the Connect receiver is compiled out, clippy and tests alike.
       - name: Write TIDAL Connect private key
@@ -249,7 +249,7 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5
+          bun-version-file: .bun-version
 
       - name: Cache frontend deps
         uses: actions/cache@v6
@@ -356,8 +356,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # Builds the front: the version the app ships, the one its dependency patch was tried with.
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
 
       - name: Write TIDAL Connect private key
         env:
@@ -396,7 +399,7 @@ jobs:
           bun_bin=dist/tidalunar.app/Contents/MacOS/bun
           test -x "$bun_bin" || { echo "bun missing from the app bundle"; exit 1; }
           test ! -e dist/bin/bun || { echo "stray bin/bun beside the app"; exit 1; }
-          want=$(sed -n 's/.*const BUN_VERSION: &str = "\(.*\)";/\1/p' xtask/src/bundle/bun.rs)
+          want=$(cat .bun-version)
           got=$("$bun_bin" --version)
           [ -n "$want" ] && [ "$got" = "$want" ] || { echo "bun version: got '$got', want '$want'"; exit 1; }
           codesign --verify --strict "$bun_bin"
