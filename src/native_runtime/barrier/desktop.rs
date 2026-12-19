@@ -41,7 +41,12 @@ impl Desktop {
     /// was there already keeps its own rights; the desktop's are these.
     pub(super) fn for_container(name: &OsStr, container: PSID) -> io::Result<Self> {
         let rights = Rights::for_container(container)?;
+        // SAFETY: no argument.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(0) };
         let station = create_station(&rights)?;
+        // SAFETY: no argument.
+        let existed = unsafe { GetLastError() };
+        diag_station(station, existed);
         let mut made = Self {
             station,
             desktop: null_mut(),
@@ -70,6 +75,60 @@ impl Drop for Desktop {
             CloseWindowStation(self.station);
         }
     }
+}
+
+/// DIAG branch only: whether the station was there already, and the rights it has.
+fn diag_station(station: HWINSTA, last_error: u32) {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_WINDOW_OBJECT,
+    };
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: a station this process holds; the call fills `descriptor` for `LocalFree`.
+    let read = unsafe {
+        GetSecurityInfo(
+            station,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    if read != 0 {
+        eprintln!("diag station: last error {last_error}, its rights unread: {read}");
+        return;
+    }
+    let _descriptor = Local(descriptor);
+    let mut text: *mut u16 = null_mut();
+    // SAFETY: the descriptor is live; the call fills `text` for `LocalFree`.
+    let converted = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &raw mut text,
+            null_mut(),
+        )
+    };
+    if converted == 0 {
+        eprintln!("diag station: last error {last_error}, rights unconverted");
+        return;
+    }
+    let _text = Local(text.cast());
+    let mut len = 0;
+    // SAFETY: the string ends with a NUL.
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `len` units, read before the string is freed.
+    let sddl = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    eprintln!(
+        "diag station {}: last error {last_error}, rights {sddl}",
+        String::from_utf16_lossy(&station_name(station).unwrap_or_default())
+    );
 }
 
 /// A security descriptor for `LocalFree`.
