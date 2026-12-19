@@ -288,6 +288,144 @@ async fn diag_short_path_in_a_container() {
     panic!("DIAG REPORT\n{report}");
 }
 
+/// DIAG branch only: the clipboard itself, read then written, with or without a failed spawn first
+/// (Bun 1.5.0 joins a job of its own before CreateProcessW). The job's answer is logged beside it.
+const CLIP_DIAG: &str = r#"
+const { dlopen, ptr, toArrayBuffer } = require("bun:ffi");
+const u = dlopen("user32.dll", {
+    OpenClipboard: { args: ["ptr"], returns: "i32" },
+    CloseClipboard: { args: [], returns: "i32" },
+    GetClipboardData: { args: ["u32"], returns: "u64" },
+    EmptyClipboard: { args: [], returns: "i32" },
+    SetClipboardData: { args: ["u32", "u64"], returns: "u64" },
+}).symbols;
+const k = dlopen("kernel32.dll", {
+    GlobalAlloc: { args: ["u32", "u64"], returns: "u64" },
+    GlobalLock: { args: ["u64"], returns: "ptr" },
+    GlobalUnlock: { args: ["u64"], returns: "i32" },
+    GlobalSize: { args: ["u64"], returns: "u64" },
+    GetLastError: { args: [], returns: "u32" },
+    SetLastError: { args: ["u32"], returns: "void" },
+    QueryInformationJobObject: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+}).symbols;
+const job = () => {
+    const bars = new Uint32Array(1);
+    k.SetLastError(0);
+    return k.QueryInformationJobObject(null, 4, ptr(bars), 4, null) ? "bars=" + bars[0] : "ERR " + k.GetLastError();
+};
+const opened = (what) => {
+    k.SetLastError(0);
+    if (u.OpenClipboard(null)) return null;
+    return what + " open ERR " + k.GetLastError();
+};
+const read = () => {
+    const refused = opened("read");
+    if (refused) return refused;
+    try {
+        k.SetLastError(0);
+        const h = u.GetClipboardData(13);
+        if (!h) return "get ERR " + k.GetLastError();
+        const size = Number(k.GlobalSize(h));
+        const p = k.GlobalLock(h);
+        if (!p) return "lock ERR " + k.GetLastError();
+        const text = Buffer.from(toArrayBuffer(p, 0, size)).toString("utf16le").split("\0")[0];
+        k.GlobalUnlock(h);
+        return "OK " + JSON.stringify(text);
+    } finally { u.CloseClipboard(); }
+};
+// Empties, then puts its own text: the owner of the clipboard is whoever emptied it last.
+const write = () => {
+    const bytes = Buffer.from("luna-written\0", "utf16le");
+    k.SetLastError(0);
+    const h = k.GlobalAlloc(2 /* GMEM_MOVEABLE */, bytes.length);
+    if (!h) return "alloc ERR " + k.GetLastError();
+    const p = k.GlobalLock(h);
+    if (!p) return "lock ERR " + k.GetLastError();
+    new Uint8Array(toArrayBuffer(p, 0, bytes.length)).set(bytes);
+    k.GlobalUnlock(h);
+    const refused = opened("write");
+    if (refused) return refused;
+    try {
+        k.SetLastError(0);
+        const emptied = u.EmptyClipboard() ? "emptied" : "empty ERR " + k.GetLastError();
+        k.SetLastError(0);
+        const set = u.SetClipboardData(13, h);
+        return emptied + ", " + (set ? "set OK" : "set ERR " + k.GetLastError());
+    } finally { u.CloseClipboard(); }
+};
+const [mode] = process.argv.slice(1);
+console.log("job before", job());
+if (mode === "spawn") {
+    const cwd = process.env.SystemRoot + "\\System32";
+    let code;
+    try { code = Bun.spawnSync([cwd + "\\cmd.exe", "/c", "exit"], { cwd }).exitCode; }
+    catch (e) { code = "threw " + e.message; }
+    console.log("spawn", code);
+    console.log("job after", job());
+}
+console.log("read", read());
+console.log("write", write());
+"#;
+
+const WITNESS: &str = "luna-clipboard-probe";
+
+fn clipboard_text() -> String {
+    match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+        Ok(text) => format!("{text:?}"),
+        Err(e) => format!("ERR {e}"),
+    }
+}
+
+fn set_witness() -> String {
+    match arboard::Clipboard::new().and_then(|mut c| c.set_text(WITNESS)) {
+        Ok(()) => format!("witness set, reads back {}", clipboard_text()),
+        Err(e) => format!("witness set ERR {e}"),
+    }
+}
+
+async fn clip_run(data: &std::path::Path, mode: &str, confined: bool) -> String {
+    let side = if confined { "confined" } else { "unconfined" };
+    let mut report = format!("-- {side} {mode}: {}\n", set_witness());
+    let set_up = |cmd: &mut Command| {
+        cmd.args(["-e", CLIP_DIAG])
+            .arg(mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+    };
+    let child = if confined {
+        spawn_alone(&bun(), Reach::Nothing, data, set_up).unwrap()
+    } else {
+        let mut cmd = Command::new(bun());
+        set_up(&mut cmd);
+        cmd.spawn().unwrap()
+    };
+    let out = child.wait_with_output().await.unwrap();
+    report += &format!(
+        "status {:?}\n{}{}clipboard after: {}\n",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        clipboard_text(),
+    );
+    report
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diag_clipboard_in_a_container() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("Clip");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut report = String::new();
+    for mode in ["nospawn", "spawn"] {
+        report += &clip_run(&data, mode, false).await;
+        report += &clip_run(&data, mode, true).await;
+    }
+    let _ = forget(&data);
+    panic!("CLIPBOARD REPORT\n{report}");
+}
+
 /// Says it is up, then outlasts every wait below. It ends by itself: a test that fails cannot end
 /// while a Bun that got away holds its pipe.
 const STAYS_UP: &str = "console.log('up ' + process.pid); setTimeout(() => {}, 40_000)";
