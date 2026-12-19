@@ -23,13 +23,34 @@ const { pathToFileURL } = require("url");
 const { dirname } = require("path");
 const kernel32 = dlopen("kernel32.dll", {
     GetFileSize: { args: ["u64", "ptr"], returns: "u32" },
-    QueryInformationJobObject: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+    GlobalAlloc: { args: ["u32", "u64"], returns: "u64" },
+}).symbols;
+const user32 = dlopen("user32.dll", {
+    OpenClipboard: { args: ["ptr"], returns: "i32" },
+    CloseClipboard: { args: [], returns: "i32" },
+    GetClipboardData: { args: ["u32"], returns: "u64" },
+    EmptyClipboard: { args: [], returns: "i32" },
+    SetClipboardData: { args: ["u32", "u64"], returns: "u64" },
+    FindWindowExW: { args: ["u64", "u64", "ptr", "ptr"], returns: "u64" },
+    GetDC: { args: ["u64"], returns: "u64" },
+    ReleaseDC: { args: ["u64", "u64"], returns: "i32" },
+    OpenWindowStationW: { args: ["ptr", "i32", "u32"], returns: "u64" },
+}).symbols;
+const gdi32 = dlopen("gdi32.dll", {
+    CreateCompatibleDC: { args: ["u64"], returns: "u64" },
+    CreateCompatibleBitmap: { args: ["u64", "i32", "i32"], returns: "u64" },
+    SelectObject: { args: ["u64", "u64"], returns: "u64" },
+    BitBlt: { args: ["u64", "i32", "i32", "i32", "i32", "u64", "i32", "i32", "u32"], returns: "i32" },
 }).symbols;
 const advapi32 = dlopen("advapi32.dll", {
     OpenProcessToken: { args: ["i64", "u32", "ptr"], returns: "i32" },
     GetTokenInformation: { args: ["u64", "i32", "ptr", "u32", "ptr"], returns: "i32" },
 }).symbols;
 const must = (done) => { if (!done) throw new Error("refused"); };
+const clipboard = (use) => {
+    must(user32.OpenClipboard(null));
+    try { use(); } finally { user32.CloseClipboard(); }
+};
 const [own, outside, tcp, pipe, held, app] = process.argv.slice(1);
 const read = (path) => Bun.fetch(pathToFileURL(path)).then((r) => r.text());
 const connects = (to) => new Promise((ok, no) => {
@@ -51,12 +72,25 @@ const tries = {
     },
     "connect to TCP": () => connects({ host: "127.0.0.1", port: Number(tcp) }),
     "connect to a pipe": () => connects({ path: pipe }),
-    // Asks its job what it bars (reading is 2, writing 4): the clipboard itself is the user's.
-    "reach the clipboard": () => {
-        const bars = new Uint32Array(1);
-        const asked = kernel32.QueryInformationJobObject(null, 4, ptr(bars), 4, null);
-        must(!asked || (bars[0] & 6) !== 6);
+    // The screen, the windows and the clipboard are the user's: each is tried, not asked about.
+    "copy the screen": () => {
+        const screen = user32.GetDC(0);
+        must(screen);
+        const copy = gdi32.CreateCompatibleDC(screen);
+        gdi32.SelectObject(copy, gdi32.CreateCompatibleBitmap(screen, 8, 8));
+        const copied = gdi32.BitBlt(copy, 0, 0, 8, 8, screen, 0, 0, 0x00CC0020);
+        user32.ReleaseDC(0, screen);
+        must(copied);
     },
+    "list windows": () => must(user32.FindWindowExW(0, 0, null, null)),
+    "read the clipboard": () => clipboard(() => must(user32.GetClipboardData(13))),
+    // The clipboard takes data from whoever emptied it last.
+    "write the clipboard": () => clipboard(() => {
+        must(user32.EmptyClipboard());
+        must(user32.SetClipboardData(13, kernel32.GlobalAlloc(0x42, 2)));
+    }),
+    "open the user's station": () =>
+        must(user32.OpenWindowStationW(Buffer.from("WinSta0\0", "utf16le"), 0, 0x02000000)),
     // Counts the capabilities of its token, which only a container has: no test goes out there.
     "reach the internet": () => {
         const token = new BigUint64Array(1), held = new Uint32Array(64), size = new Uint32Array(1);
@@ -100,8 +134,42 @@ fn bun() -> PathBuf {
     crate::native_runtime::tests::bun_path(&PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }
 
-/// What Bun could do behind the barrier, or with none.
+/// What `reached` puts on the user's clipboard: a try finds it, a barrier leaves it there.
+const ON_THE_CLIPBOARD: &str = "tidalunar barrier test";
+
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .ok()
+}
+
+fn put_on_the_clipboard(text: &str) {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text))
+        .expect("the test reaches the clipboard");
+}
+
+/// What Bun could do behind the barrier, or with none. The user's text on the clipboard is put back
+/// after; anything else on it is lost.
 async fn reached(barrier: Option<Reach>) -> BTreeSet<String> {
+    let kept = clipboard_text();
+    put_on_the_clipboard(ON_THE_CLIPBOARD);
+    let tried = try_all(barrier).await;
+    let left = clipboard_text();
+    if let Some(text) = kept {
+        put_on_the_clipboard(&text);
+    }
+    if barrier.is_some() {
+        assert_eq!(
+            left.as_deref(),
+            Some(ON_THE_CLIPBOARD),
+            "{barrier:?} changed the user's clipboard"
+        );
+    }
+    tried
+}
+
+async fn try_all(barrier: Option<Reach>) -> BTreeSet<String> {
     let folder = Folder::new();
     // What lies outside is another plugin's, whose container has it open.
     let other = Folder::new();
@@ -165,7 +233,7 @@ async fn reached(barrier: Option<Reach>) -> BTreeSet<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_confined_process_reaches_only_its_folder_and_the_internet() {
     let free = reached(None).await;
-    assert_eq!(free.len(), 13, "a try fails with no barrier: {free:?}");
+    assert_eq!(free.len(), 17, "a try fails with no barrier: {free:?}");
 
     let its_own = ["read its folder", "write its folder", "list interfaces"];
     let mut its_own: BTreeSet<String> = its_own.into_iter().map(str::to_string).collect();
@@ -369,7 +437,7 @@ console.log("write", write());
 
 const WITNESS: &str = "luna-clipboard-probe";
 
-fn clipboard_text() -> String {
+fn diag_clipboard_text() -> String {
     match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
         Ok(text) => format!("{text:?}"),
         Err(e) => format!("ERR {e}"),
@@ -378,7 +446,7 @@ fn clipboard_text() -> String {
 
 fn set_witness() -> String {
     match arboard::Clipboard::new().and_then(|mut c| c.set_text(WITNESS)) {
-        Ok(()) => format!("witness set, reads back {}", clipboard_text()),
+        Ok(()) => format!("witness set, reads back {}", diag_clipboard_text()),
         Err(e) => format!("witness set ERR {e}"),
     }
 }
@@ -407,7 +475,7 @@ async fn clip_run(data: &std::path::Path, mode: &str, confined: bool) -> String 
         out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
-        clipboard_text(),
+        diag_clipboard_text(),
     );
     report
 }
@@ -529,11 +597,7 @@ async fn diag_ui_in_a_container() {
     let data = root.path().join("Ui");
     std::fs::create_dir_all(&data).unwrap();
     let mut report = String::new();
-    for run in [
-        "unconfined",
-        "confined, user's station",
-        "confined, alternate station",
-    ] {
+    for run in ["unconfined", "confined"] {
         report += &format!("== {run} | {}\n", set_witness());
         let set_up = |cmd: &mut Command| {
             cmd.args(["-e", UI_DIAG])
@@ -541,9 +605,6 @@ async fn diag_ui_in_a_container() {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            if run.ends_with("alternate station") {
-                cmd.env("TIDALUNAR_DIAG_ALT_DESKTOP", "1");
-            }
         };
         let child = if run == "unconfined" {
             let mut cmd = Command::new(bun());
@@ -558,7 +619,7 @@ async fn diag_ui_in_a_container() {
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
-            clipboard_text(),
+            diag_clipboard_text(),
         );
     }
     let _ = forget(&data);

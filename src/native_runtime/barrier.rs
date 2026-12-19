@@ -12,6 +12,8 @@ use tokio::process::{Child, Command};
 #[cfg(windows)]
 pub(crate) mod container;
 #[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
 mod job;
 #[cfg(target_os = "linux")]
 mod landlock;
