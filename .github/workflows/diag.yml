@@ -58,13 +58,17 @@ jobs:
       - name: Bun version
         run: bun --version
 
-      - name: Clipboard diag
+      - name: Desktop heap
         continue-on-error: true
-        run: cargo test -p tidalunar diag_clipboard_in_a_container -- --nocapture
+        run: reg query "HKLM\System\CurrentControlSet\Control\Session Manager\SubSystems" /v Windows
 
-      - name: UI diag
+      - name: Barrier test alone
         continue-on-error: true
-        run: cargo test -p tidalunar diag_ui_in_a_container -- --nocapture
+        run: cargo test -p tidalunar a_confined_process_reaches_only_its_folder_and_the_internet
+
+      - name: Native runtime group
+        continue-on-error: true
+        run: cargo test -p tidalunar native_runtime -- --skip diag_
 
       - name: Test
         run: cargo test --workspace -- --skip diag_short_path_in_a_container --skip diag_clipboard_in_a_container --skip diag_ui_in_a_container
