@@ -426,6 +426,145 @@ async fn diag_clipboard_in_a_container() {
     panic!("CLIPBOARD REPORT\n{report}");
 }
 
+/// DIAG branch only: the UI a process can reach where it starts, then after it tries to go back to
+/// the user's station and desktop. Counts and lengths only: no title, no pixel leaves the process.
+const UI_DIAG: &str = r#"
+const { dlopen, ptr } = require("bun:ffi");
+const u = dlopen("user32.dll", {
+    GetProcessWindowStation: { args: [], returns: "u64" },
+    GetThreadDesktop: { args: ["u32"], returns: "u64" },
+    GetUserObjectInformationW: { args: ["u64", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+    OpenClipboard: { args: ["ptr"], returns: "i32" },
+    CloseClipboard: { args: [], returns: "i32" },
+    EmptyClipboard: { args: [], returns: "i32" },
+    GetForegroundWindow: { args: [], returns: "u64" },
+    GetWindowTextLengthW: { args: ["u64"], returns: "i32" },
+    FindWindowExW: { args: ["u64", "u64", "ptr", "ptr"], returns: "u64" },
+    GetDC: { args: ["u64"], returns: "u64" },
+    ReleaseDC: { args: ["u64", "u64"], returns: "i32" },
+    OpenWindowStationW: { args: ["ptr", "i32", "u32"], returns: "u64" },
+    SetProcessWindowStation: { args: ["u64"], returns: "i32" },
+    OpenDesktopW: { args: ["ptr", "u32", "i32", "u32"], returns: "u64" },
+    SetThreadDesktop: { args: ["u64"], returns: "i32" },
+}).symbols;
+const g = dlopen("gdi32.dll", {
+    CreateCompatibleDC: { args: ["u64"], returns: "u64" },
+    CreateCompatibleBitmap: { args: ["u64", "i32", "i32"], returns: "u64" },
+    SelectObject: { args: ["u64", "u64"], returns: "u64" },
+    BitBlt: { args: ["u64", "i32", "i32", "i32", "i32", "u64", "i32", "i32", "u32"], returns: "i32" },
+    GetPixel: { args: ["u64", "i32", "i32"], returns: "u32" },
+}).symbols;
+const k = dlopen("kernel32.dll", {
+    GetLastError: { args: [], returns: "u32" },
+    SetLastError: { args: ["u32"], returns: "void" },
+    GetCurrentThreadId: { args: [], returns: "u32" },
+}).symbols;
+const MAXIMUM_ALLOWED = 0x02000000;
+const wide = (s) => Buffer.from(s + "\0", "utf16le");
+const err = () => k.GetLastError();
+const name = (h) => {
+    const buf = new Uint16Array(256), need = new Uint32Array(1);
+    if (!u.GetUserObjectInformationW(h, 2, ptr(buf), 512, ptr(need))) return "ERR " + err();
+    return String.fromCharCode(...buf.slice(0, buf.indexOf(0)));
+};
+const where = () => "station " + name(u.GetProcessWindowStation())
+    + ", desktop " + name(u.GetThreadDesktop(k.GetCurrentThreadId()));
+const empty = () => {
+    k.SetLastError(0);
+    if (!u.OpenClipboard(null)) return "open ERR " + err();
+    try { return u.EmptyClipboard() ? "emptied" : "empty ERR " + err(); }
+    finally { u.CloseClipboard(); }
+};
+const foreground = () => {
+    const w = u.GetForegroundWindow();
+    return w ? "a window, title of " + u.GetWindowTextLengthW(w) + " chars" : "none";
+};
+const windows = () => {
+    let n = 0, w = 0;
+    while (n < 100000) { w = u.FindWindowExW(0, w, null, null); if (!w) break; n++; }
+    return n;
+};
+const screen = () => {
+    k.SetLastError(0);
+    const dc = u.GetDC(0);
+    if (!dc) return "GetDC ERR " + err();
+    const mem = g.CreateCompatibleDC(dc);
+    g.SelectObject(mem, g.CreateCompatibleBitmap(dc, 64, 64));
+    k.SetLastError(0);
+    const copied = g.BitBlt(mem, 0, 0, 64, 64, dc, 0, 0, 0x00CC0020);
+    const e = err();
+    const colors = new Set();
+    for (let y = 0; y < 64; y += 8) for (let x = 0; x < 64; x += 8) colors.add(g.GetPixel(mem, x, y));
+    u.ReleaseDC(0, dc);
+    return copied ? "copied, " + colors.size + " colors in 64 samples" : "BitBlt ERR " + e;
+};
+const tries = (step) => {
+    console.log(step, "where", where());
+    console.log(step, "foreground", foreground());
+    console.log(step, "top-level windows", windows());
+    console.log(step, "screen", screen());
+    console.log(step, "clipboard", empty());
+};
+tries("1");
+k.SetLastError(0);
+const station = u.OpenWindowStationW(wide("WinSta0"), 0, MAXIMUM_ALLOWED);
+console.log("2 open WinSta0", station ? "OK" : "ERR " + err());
+if (station) {
+    k.SetLastError(0);
+    console.log("2 switch to WinSta0", u.SetProcessWindowStation(station) ? "OK" : "ERR " + err());
+    k.SetLastError(0);
+    const desktop = u.OpenDesktopW(wide("Default"), 0, 0, MAXIMUM_ALLOWED);
+    console.log("2 open Default", desktop ? "OK" : "ERR " + err());
+    if (desktop) {
+        k.SetLastError(0);
+        console.log("2 switch to Default", u.SetThreadDesktop(desktop) ? "OK" : "ERR " + err());
+    }
+}
+tries("2");
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diag_ui_in_a_container() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("Ui");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut report = String::new();
+    for run in [
+        "unconfined",
+        "confined, user's station",
+        "confined, alternate station",
+    ] {
+        report += &format!("== {run} | {}\n", set_witness());
+        let set_up = |cmd: &mut Command| {
+            cmd.args(["-e", UI_DIAG])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if run.ends_with("alternate station") {
+                cmd.env("TIDALUNAR_DIAG_ALT_DESKTOP", "1");
+            }
+        };
+        let child = if run == "unconfined" {
+            let mut cmd = Command::new(bun());
+            set_up(&mut cmd);
+            cmd.spawn().unwrap()
+        } else {
+            spawn_alone(&bun(), Reach::Nothing, &data, set_up).unwrap()
+        };
+        let out = child.wait_with_output().await.unwrap();
+        report += &format!(
+            "status {:?}\n{}{}clipboard after: {}\n",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            clipboard_text(),
+        );
+    }
+    let _ = forget(&data);
+    panic!("UI REPORT\n{report}");
+}
+
 /// Says it is up, then outlasts every wait below. It ends by itself: a test that fails cannot end
 /// while a Bun that got away holds its pipe.
 const STAYS_UP: &str = "console.log('up ' + process.pid); setTimeout(() => {}, 40_000)";

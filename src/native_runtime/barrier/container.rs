@@ -275,7 +275,9 @@ pub(super) fn run_bun(mut args: impl Iterator<Item = OsString>) -> io::Result<i3
     };
     let reach = launcher::reach(&reach)?;
     let job = Job::for_one()?;
-    let (process, thread) = start_suspended(&bun, args, &find(&container)?, reach)?;
+    let sid = find(&container)?;
+    let desktop = diag_alt_desktop(&sid)?;
+    let (process, thread) = start_suspended(&bun, args, &sid, reach, desktop)?;
     if let Err(e) = job.add(process.as_raw_handle()) {
         // SAFETY: the handle is live. Left alone, the process would stay, suspended.
         unsafe { TerminateProcess(process.as_raw_handle(), 1) };
@@ -292,6 +294,160 @@ pub(super) fn run_bun(mut args: impl Iterator<Item = OsString>) -> io::Result<i3
         return Err(io::Error::last_os_error());
     }
     Ok(status as i32)
+}
+
+/// DIAG branch only: with `TIDALUNAR_DIAG_ALT_DESKTOP` set, a window station and a desktop of their
+/// own for Bun, open to its container and to this user. Their handles stay open with this process.
+fn diag_alt_desktop(sid: &Sid) -> io::Result<Option<Vec<u16>>> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ, GetLastError};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CreateDesktopW, CreateWindowStationW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS,
+        DESKTOP_WRITEOBJECTS, GetProcessWindowStation, GetUserObjectInformationW,
+        SetProcessWindowStation, UOI_NAME,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WINSTA_CREATEDESKTOP, WINSTA_READATTRIBUTES,
+    };
+
+    if std::env::var_os("TIDALUNAR_DIAG_ALT_DESKTOP").is_none() {
+        return Ok(None);
+    }
+    let sid_string = |psid: PSID| -> io::Result<String> {
+        let mut text: *mut u16 = null_mut();
+        // SAFETY: the call fills `text` with a string for `LocalFree` when it succeeds.
+        if unsafe { ConvertSidToStringSidW(psid, &raw mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _free = Local(text.cast());
+        // SAFETY: the string ends with a NUL.
+        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        // SAFETY: `len` units before the NUL.
+        Ok(String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(text, len)
+        }))
+    };
+    let mut token = null_mut();
+    // SAFETY: the pseudo handle of this process, and an out pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call handed the handle over.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut buffer = [0u64; 64];
+    let mut size = 0;
+    // SAFETY: the buffer has the size it says, aligned for a TOKEN_USER.
+    let asked = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &raw mut size,
+        )
+    };
+    if asked == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call wrote a TOKEN_USER at the start of the buffer.
+    let user = sid_string(unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid })?;
+    let container = sid_string(sid.0)?;
+    let sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;{user})(A;;GA;;;{container})");
+    let sddl = wide(sddl.as_ref())?;
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: the string ends with a NUL; the call fills `descriptor` for `LocalFree`.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _descriptor = Local(descriptor);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // SAFETY: a null name asks Windows for one; the attributes live past the calls.
+    let mut station = unsafe {
+        CreateWindowStationW(
+            null(),
+            0,
+            GENERIC_READ | WINSTA_CREATEDESKTOP as u32,
+            &raw const attributes,
+        )
+    };
+    // SAFETY: as above, with fewer rights, as Chromium retries.
+    if station.is_null() && unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+        station = unsafe {
+            CreateWindowStationW(
+                null(),
+                0,
+                (WINSTA_READATTRIBUTES | WINSTA_CREATEDESKTOP) as u32,
+                &raw const attributes,
+            )
+        };
+    }
+    if station.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a desktop is made in the station of the caller: switch to the new one, then back.
+    let own = unsafe { GetProcessWindowStation() };
+    if unsafe { SetProcessWindowStation(station) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let desktop_name = wide("luna_diag".as_ref())?;
+    // SAFETY: the name ends with a NUL; the attributes live past the call.
+    let desktop = unsafe {
+        CreateDesktopW(
+            desktop_name.as_ptr(),
+            null(),
+            null(),
+            0,
+            DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | READ_CONTROL,
+            &raw const attributes,
+        )
+    };
+    let made = if desktop.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: the station this process was on.
+    unsafe { SetProcessWindowStation(own) };
+    made?;
+    let mut name = [0u16; 256];
+    let mut needed = 0;
+    // SAFETY: the buffer has the size it says.
+    let named = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            size_of_val(&name) as u32,
+            &raw mut needed,
+        )
+    };
+    if named == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = name.iter().position(|&u| u == 0).unwrap_or(name.len());
+    let full = format!("{}\\luna_diag", String::from_utf16_lossy(&name[..len]));
+    eprintln!("diag desktop: {full}");
+    wide(full.as_ref()).map(Some)
 }
 
 /// The attributes of a process to be, in a buffer aligned as Windows wants.
@@ -373,6 +529,7 @@ fn start_suspended(
     args: impl Iterator<Item = OsString>,
     sid: &Sid,
     reach: Reach,
+    mut desktop: Option<Vec<u16>>,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let mut internet = internet_client()?;
     let mut capability = SID_AND_ATTRIBUTES {
@@ -419,6 +576,9 @@ fn start_suspended(
         startup.StartupInfo.hStdError,
     ] = pipes;
     startup.lpAttributeList = attributes.as_ptr();
+    if let Some(desktop) = desktop.as_mut() {
+        startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+    }
     let mut made: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the strings end with a NUL, the second one writable as the call wants. The startup
     // block has the size it says, and its attributes live past the call.
