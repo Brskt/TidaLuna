@@ -55,5 +55,8 @@ jobs:
           icacls $env:TEMP
           fsutil 8dot3name query C:
 
+      - name: Sandbox policy probe
+        run: cargo test -p tidalunar the_host_script_sandbox_policy_holds
+
       - name: Diag test
         run: cargo test -p tidalunar diag_short_path_in_a_container -- --nocapture
