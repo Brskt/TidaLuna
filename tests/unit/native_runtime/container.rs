@@ -193,9 +193,55 @@ for (const [label, p] of [["short", short], ["long", long]]) {
 }
 "#;
 
-async fn diag_run(data_for_container: &std::path::Path, short: &str, long: &str) -> String {
+/// DIAG branch only: the Win32 calls under Bun's realpath.native, one variant at a time. The last
+/// error is read by a second FFI call, which nothing in between should overwrite.
+const FFI_DIAG: &str = r#"
+const { dlopen } = require("bun:ffi");
+const k = dlopen("kernel32.dll", {
+    CreateFileW: { args: ["buffer", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
+    GetFinalPathNameByHandleW: { args: ["i64", "buffer", "u32", "u32"], returns: "u32" },
+    CloseHandle: { args: ["i64"], returns: "i32" },
+    GetLastError: { args: [], returns: "u32" },
+}).symbols;
+const wide = (s) => Buffer.from(s + "\0", "utf16le");
+const SHARE_ALL = 7, OPEN_EXISTING = 3, BACKUP_SEMANTICS = 0x02000000;
+const open = (p, access, flags) => {
+    const h = BigInt(k.CreateFileW(wide(p), access, SHARE_ALL, null, OPEN_EXISTING, flags, null));
+    const err = k.GetLastError();
+    return [h, err];
+};
+const [short, long] = process.argv.slice(1);
+const root = require("path").parse(long).root;
+for (const [label, p] of [["short", short], ["long", long], ["root", root]]) {
+    for (const [accessName, access] of [["0", 0], ["READ_ATTRIBUTES", 0x80], ["GENERIC_READ", 0x80000000]]) {
+        const [h, openErr] = open(p, access, BACKUP_SEMANTICS);
+        if (h === -1n) { console.log(label, "open", accessName, "ERR", openErr); continue; }
+        console.log(label, "open", accessName, "OK");
+        for (const [nameName, nameFlag] of [["NORMALIZED", 0], ["OPENED", 8]]) {
+            for (const [volName, volFlag] of [["DOS", 0], ["GUID", 1], ["NT", 2], ["NONE", 4]]) {
+                const buf = Buffer.alloc(2048);
+                const n = k.GetFinalPathNameByHandleW(h, buf, 1024, nameFlag | volFlag);
+                const err = k.GetLastError();
+                console.log(label, accessName, nameName, volName,
+                    n > 0 && n < 1024 ? "OK " + buf.toString("utf16le", 0, n * 2) : "ERR " + err + " n=" + n);
+            }
+        }
+        k.CloseHandle(h);
+    }
+}
+const [mpm, mpmErr] = open("\\\\.\\MountPointManager", 0, 0);
+console.log("MountPointManager open", mpm === -1n ? "ERR " + mpmErr : "OK");
+if (mpm !== -1n) k.CloseHandle(mpm);
+"#;
+
+async fn diag_run(
+    script: &str,
+    data_for_container: &std::path::Path,
+    short: &str,
+    long: &str,
+) -> String {
     let set_up = |cmd: &mut Command| {
-        cmd.args(["-e", DIAG])
+        cmd.args(["-e", script])
             .arg(short)
             .arg(long)
             .stdin(Stdio::null())
@@ -235,26 +281,9 @@ async fn diag_short_path_in_a_container() {
         "temp_dir={:?}\nshort={short}\nlong={long}\n",
         std::env::temp_dir()
     );
-    report += &diag_run(&data, &short, &long).await;
-    // Round 2: ALL APPLICATION PACKAGES on each ancestor (this object only), one right at a time.
-    for rights in ["(X)", "(X,RA)", "(X,RA,RD)"] {
-        for ancestor in std::path::Path::new(&long).ancestors().skip(1) {
-            let out = std::process::Command::new("icacls")
-                .arg(ancestor)
-                .arg("/grant")
-                .arg(format!("*S-1-15-2-1:{rights}"))
-                .output()
-                .unwrap();
-            report += &format!(
-                "grant {rights} on {ancestor:?}: {:?} {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            report += "\n";
-        }
-        report += &format!("== after {rights} on every ancestor\n");
-        report += &diag_run(&data, &short, &long).await;
-    }
+    report += &diag_run(DIAG, &data, &short, &long).await;
+    report += "== Win32 calls under realpath.native\n";
+    report += &diag_run(FFI_DIAG, &data, &short, &long).await;
     let _ = forget(&data);
     panic!("DIAG REPORT\n{report}");
 }
