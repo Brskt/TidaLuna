@@ -35,6 +35,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
+use super::desktop::Desktop;
 use super::job::Job;
 use super::{Reach, launcher};
 
@@ -101,7 +102,7 @@ fn name_for(canonical: &Path) -> String {
     )
 }
 
-fn wide(s: &OsStr) -> io::Result<Vec<u16>> {
+pub(super) fn wide(s: &OsStr) -> io::Result<Vec<u16>> {
     let mut units: Vec<u16> = s.encode_wide().collect();
     if units.contains(&0) {
         return Err(io::Error::other("a NUL in a string for Windows"));
@@ -166,7 +167,7 @@ fn find(name: &OsStr) -> io::Result<Sid> {
 }
 
 /// What Windows hands over to `LocalFree`.
-struct Local(*mut c_void);
+pub(super) struct Local(pub(super) *mut c_void);
 
 impl Drop for Local {
     fn drop(&mut self) {
@@ -275,7 +276,10 @@ pub(super) fn run_bun(mut args: impl Iterator<Item = OsString>) -> io::Result<i3
     };
     let reach = launcher::reach(&reach)?;
     let job = Job::for_one()?;
-    let (process, thread) = start_suspended(&bun, args, &find(&container)?, reach)?;
+    let sid = find(&container)?;
+    // Held until Bun ends. If this fails, no plugin starts: never one on the user's desktop.
+    let mut desktop = Desktop::for_container(&container, sid.0)?;
+    let (process, thread) = start_suspended(&bun, args, &sid, reach, &mut desktop)?;
     if let Err(e) = job.add(process.as_raw_handle()) {
         // SAFETY: the handle is live. Left alone, the process would stay, suspended.
         unsafe { TerminateProcess(process.as_raw_handle(), 1) };
@@ -366,13 +370,14 @@ fn internet_client() -> io::Result<[u32; SID_WORDS]> {
     Ok(sid)
 }
 
-/// Bun in the container, with this process's pipes, environment and folder, before its first
-/// instruction. No other handle crosses.
+/// Bun in the container, on `desktop`, with this process's pipes, environment and folder, before its
+/// first instruction. No other handle crosses.
 fn start_suspended(
     bun: &OsStr,
     args: impl Iterator<Item = OsString>,
     sid: &Sid,
     reach: Reach,
+    desktop: &mut Desktop,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let mut internet = internet_client()?;
     let mut capability = SID_AND_ATTRIBUTES {
@@ -419,6 +424,7 @@ fn start_suspended(
         startup.StartupInfo.hStdError,
     ] = pipes;
     startup.lpAttributeList = attributes.as_ptr();
+    startup.StartupInfo.lpDesktop = desktop.path();
     let mut made: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the strings end with a NUL, the second one writable as the call wants. The startup
     // block has the size it says, and its attributes live past the call.
