@@ -12,12 +12,12 @@ semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = "0.11.3"
-zip = { version = "9.9.0", default-features = false, features = [
+zip = { version = "9.10.0", default-features = false, features = [
   "deflate-flate2-zlib-rs",
 ] }
 flate2 = "1.1.11"
 bzip2 = "0.6.1"
-tar = "0.4.46"
+tar = "0.4.47"
 # A path dependency with a version: `cargo deny` refuses a wildcard requirement.
 updater-contract = { path = "updater-contract", version = "0.0.0" }
 openh264 = { version = "0.9.10", default-features = false, features = [
@@ -92,24 +92,24 @@ audioadapter-buffers = "5.2.0"
 base16ct = { workspace = true }
 base64 = { workspace = true }
 cbc = "0.2.1"
-cef = { version = "158.1.0", features = ["build-util"] }
+cef = { version = "158.1.1", features = ["build-util"] }
 # Already in the graph through `cef`, at this exact version; direct because build.rs must
 # receive `DEP_CEF_DLL_WRAPPER_CEF_DIR`. Cargo passes a `links` crate's metadata to DIRECT
 # dependents alone, and that variable is the only supported way to learn where the macOS
 # framework was unpacked: a path that carries a build-script hash and changes on rebuild.
-cef-dll-sys = "158.1.0"
+cef-dll-sys = "158.1.1"
 # Pinned to the PR #1183 merge (WASAPI/CoreAudio auto-reroute on default-device
 # change + unified Error/ErrorKind). Drop back to a crates.io release once cpal 0.18 ships.
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "c6aa4592ef07968ab6b431e62acab79c72869716", version = "0.18.0" }
 ctr = "0.10.1"
-dash-mpd-core = { version = "0.1.0", default-features = false, features = [
+dash-mpd-core = { version = "0.1.1", default-features = false, features = [
   "log",
 ] }
 ed25519-dalek = { workspace = true }
 fnv = "1.0.7"
 futures-util = "0.3.34"
 getrandom = { workspace = true }
-oxc = { version = "0.162.0", features = ["semantic", "transformer", "codegen"] }
+oxc = { version = "0.163.0", features = ["semantic", "transformer", "codegen"] }
 pbkdf2 = "0.13.0"
 # Already in the graph through `url`; named here to decode a path segment before
 # it is matched against the deep-link allowlist.
@@ -130,8 +130,8 @@ reqwest = { workspace = true, features = [
   "deflate",
 ] }
 rtrb = "0.4.1"
-rubato = "5.1.0"
-rusqlite = { version = "0.43.0", features = ["backup", "bundled", "hooks"] }
+rubato = "5.1.1"
+rusqlite = { version = "0.44.0", features = ["backup", "bundled", "hooks"] }
 
 rusty-leveldb = "4.0.2"
 semver = { workspace = true }
@@ -145,7 +145,7 @@ sysinfo = { version = "0.40.5", default-features = false, features = [
 ] }
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["local-offset"] }
-tokio = { version = "1.54.1", features = [
+tokio = { version = "1.54.2", features = [
   "rt-multi-thread",
   "net",
   "sync",
@@ -172,10 +172,10 @@ shiguredo_mp4 = { workspace = true }
 # TIDAL Connect
 async-trait = "0.1.92"
 gethostname = "1.1.0"
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 md-5 = "0.11.0"
-mdns-sd = "0.22.1"
-rustls = "0.23.48"
+mdns-sd = "0.23.1"
+rustls = "0.23.49"
 rustls-pemfile = "2.2.0"
 tokio-rustls = "0.26.6"
 tokio-tungstenite = { version = "0.30.0", features = [
@@ -271,13 +271,13 @@ tray-item = { version = "0.10.0", default-features = false, features = [
 # Already resolved through the graph; named here for the `SCM_CREDENTIALS` call
 # that tells who sent a datagram, which `std` still gates behind nightly, and for
 # the `sigaction` that replaces Chromium's quit-signal handlers.
-libc = "0.2.191"
+libc = "0.2.192"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winres = "0.1.12"
 
 [dev-dependencies]
 # Paused virtual time for the codec supervisor's day-long scenarios.
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
 # A gzip reply for the egress cap tests, on every OS; the binary needs it on Linux only.
 flate2 = { workspace = true }

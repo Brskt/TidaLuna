@@ -114,7 +114,9 @@ pub(super) fn build_tls_acceptor() -> anyhow::Result<TlsAcceptor> {
         .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))?
         .ok_or_else(|| anyhow::anyhow!("No private key found in PEM"))?;
 
-    let config = ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
