@@ -399,7 +399,9 @@ test("the watchdog of a page append stuck behind the drain's append aborts it an
 	(window as any).__TIDALUNAR_FRAGMENT_DEADLINE_MS__ = 20;
 	const { sb, real, events } = await drainInFlight();
 	sb.appendBuffer(audioMedia);
-	await timerTurns(60);
+	// The watchdog fires on wall time: wait for its events, not a count of turns.
+	const until = performance.now() + 2000;
+	while (events.length < 3 && performance.now() < until) await new Promise((r) => setTimeout(r, 0));
 	expect(events).toEqual(["updatestart", "error", "updateend"]);
 	expect(log).toContain("real-abort");
 	expect(sb.updating).toBe(false);
