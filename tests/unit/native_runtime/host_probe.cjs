@@ -28,12 +28,11 @@ if (!HOST) {
 const src = fs.readFileSync(HOST, "utf8");
 
 // Fixtures come first: loading the host freezes the realm.
-const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "luna-host-probe-")));
+// Native like the host's own resolution: on Windows the JS realpath keeps an 8.3 component
+// (a TEMP under RUNNER~1) the host expands (runneradmin), and no fixture would match it.
+const scratch = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "luna-host-probe-")));
 const dataDir = path.join(scratch, "data");
 fs.mkdirSync(dataDir);
-// What the real native call answers: on Windows it expands an 8.3 component the JS
-// realpath above keeps (a TEMP under RUNNER~1 comes back under runneradmin).
-const dataDirNative = fs.realpathSync.native(dataDir);
 fs.writeFileSync(path.join(dataDir, "inside.txt"), "x");
 
 const outsideFile = path.join(scratch, "outside.txt");
@@ -127,7 +126,7 @@ const ASSERTIONS = `
 
     var F = probeFixtures;
     var grants = { readFiles: new Set(), writeFiles: new Set(), dirs: new Set() };
-    var TMP = realFs.realpathSync(require("os").tmpdir());
+    var TMP = realFs.realpathSync.native(require("os").tmpdir());
     // Taken before any plugin in this script has run: it is the genuine constructor to
     // compare the host's capture against.
     var realPromiseCtor = Promise;
@@ -223,7 +222,7 @@ const ASSERTIONS = `
     t("realpathSync honours its options argument",
         Buffer.isBuffer(netTrusted.realpathSync(F.dataDir, "buffer")), true);
     t("realpathSync.native is present", typeof netTrusted.realpathSync.native, "function");
-    t("native answers inside the sandbox", netTrusted.realpathSync.native(F.dataDir), F.dataDirNative);
+    t("native answers inside the sandbox", netTrusted.realpathSync.native(F.dataDir), F.dataDir);
     threw("native obeys the same gate", function() { fsOnly.realpathSync.native(TMP); }, "realpath denied");
 
     // Everything else in this file calls internal helpers directly. A plugin arrives through
@@ -701,7 +700,7 @@ const ASSERTIONS = `
     // A plugin's data dir is its own folder strictly inside the native root. One that resolves to
     // the root itself ("." or an empty name) would give a plugin every plugin's data.
     t("a data dir inside the native root is confined to itself",
-        confinedDataDir(F.nativeSelf, F.nativeRoot), realFs.realpathSync(F.nativeSelf));
+        confinedDataDir(F.nativeSelf, F.nativeRoot), realFs.realpathSync.native(F.nativeSelf));
     threw("the native root itself is no data dir",
         function() { confinedDataDir(F.nativeDot, F.nativeRoot); }, "not strictly under");
     threw("an empty plugin name is no data dir",
@@ -716,7 +715,7 @@ const ASSERTIONS = `
         threw("a data dir linked out of the native root is refused",
             function() { confinedDataDir(F.nativeLink, F.nativeRoot); }, "not strictly under");
         t("a data dir under a linked native root comes back resolved",
-            confinedDataDir(F.nativeAliasSelf, F.nativeAlias), realFs.realpathSync(F.nativeSelf));
+            confinedDataDir(F.nativeAliasSelf, F.nativeAlias), realFs.realpathSync.native(F.nativeSelf));
     }
 
     } catch (e) {
@@ -743,7 +742,7 @@ function run() {
         src + "\n" + ASSERTIONS,
     );
     fn(require, { exports: {} }, {}, path.dirname(HOST), HOST, {
-        scratch, dataDir, dataDirNative, outsideFile, runtimeDir, runtimePlain,
+        scratch, dataDir, outsideFile, runtimeDir, runtimePlain,
         insideSock, outsideSock, bridgedSock, bridgedToFile,
         aliasReal, aliasLink, onUnix, spareFd, peekStatus: Bun.peek.status,
         nativeRoot, nativeSelf, nativeDot, nativeEmpty, nativeLink, nativeAlias, nativeAliasSelf,
