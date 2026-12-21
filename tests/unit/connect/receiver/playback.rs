@@ -53,6 +53,34 @@ fn media_the_bridge_cannot_load_does_not_strand_the_state() {
     );
 }
 
+/// Told of `srcUrl`, `policy` and `streamType` too, TIDAL's iOS app kept showing the old track.
+#[test]
+fn a_track_is_announced_without_the_fields_that_freeze_the_ios_app() {
+    let (controller, to_session) = announcing(media("88264189", Some(214_000)));
+
+    controller.notify_media_changed();
+
+    let told = to_session
+        .take()
+        .into_iter()
+        .find_map(|effect| match effect {
+            crate::connect::receiver::outbox::Effect::Playback(PlaybackNotifyEvent::ToSession(
+                msg,
+            )) => Some(msg),
+            _ => None,
+        });
+    assert_eq!(
+        told.expect("nothing announced")["mediaInfo"],
+        serde_json::json!({
+            "itemId": "i-1",
+            "mediaId": "88264189",
+            "mediaType": 0,
+            "customData": "{}",
+            "metadata": { "duration": 214_000 },
+        })
+    );
+}
+
 #[test]
 fn a_measurement_for_the_announced_track_corrects_its_length() {
     // The queue window can name a track without any length at all, and the decoder is then the

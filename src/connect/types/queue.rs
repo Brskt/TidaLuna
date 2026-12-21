@@ -208,6 +208,7 @@ pub(crate) struct QueueItemDisplayInfo {
     pub artists: Option<serde_json::Value>,
     #[serde(default)]
     pub images: Option<serde_json::Value>,
+    /// TIDAL's queue server gives a track's length here, not beside the item's ids.
     #[serde(default)]
-    pub duration: Option<u64>,
+    pub duration_ms: Option<u64>,
 }

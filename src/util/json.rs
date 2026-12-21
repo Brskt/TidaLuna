@@ -61,6 +61,19 @@ impl<'de> Visitor<'de> for SkipVisitor {
     }
 }
 
+/// Removes every object field that holds `null`, at any depth: for a reader that takes an absent
+/// field and refuses a null one.
+pub(crate) fn drop_nulls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            fields.retain(|_, field| !field.is_null());
+            fields.values_mut().for_each(drop_nulls);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(drop_nulls),
+        _ => {}
+    }
+}
+
 /// The string at `key` in a top-level object, as `value.get(key)?.as_str()` reads it: a repeated
 /// key's last value wins, a value that is not a string is `None`, and so is a root that is not an
 /// object. JSON that `Value` refuses is an `Err`.

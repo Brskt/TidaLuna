@@ -118,21 +118,18 @@ impl ResolvedStream {
     }
 }
 
-/// A track as `notifyMediaChanged` announces it: what the controller named, `srcUrl` always empty.
-/// Listed field by field, which keeps anything unwritten off the wire.
+/// A track as `notifyMediaChanged` announces it. Told of `srcUrl`, `policy` and `streamType` too,
+/// TIDAL's iOS app kept showing the old track.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Announced<'a> {
     item_id: &'a str,
     media_id: &'a str,
-    src_url: &'static str,
-    stream_type: Option<&'a str>,
     /// Never null: TIDAL's page reads the length off it and throws on a null one.
     metadata: Cow<'a, MediaMetadata>,
     /// JSON text: TIDAL's controller parses it without a guard.
     custom_data: String,
     media_type: i32,
-    policy: &'a serde_json::Value,
 }
 
 /// A peer's `customData` as JSON text. Text that does not parse is announced as `{}`, since the
@@ -182,15 +179,12 @@ impl MediaInfo {
         Announced {
             item_id: &self.item_id,
             media_id: &self.media_id,
-            src_url: "",
-            stream_type: self.stream_type.as_deref(),
             metadata,
             custom_data: match &self.stream {
                 Some(stream) => announced_with_stream(self.custom_data.as_ref(), stream),
                 None => announced_custom_data(self.custom_data.as_ref()),
             },
             media_type: self.media_type,
-            policy: &self.policy,
         }
     }
 

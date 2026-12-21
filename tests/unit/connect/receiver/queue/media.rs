@@ -35,7 +35,7 @@ fn an_items_length_is_resolved_from_display_info_first_then_its_own_field() {
     for (fields, expected) in [
         (json!({ "duration_ms": 214_000 }), Some(214_000)),
         (
-            json!({ "duration_ms": 1, "display_info": { "duration": 214_000 } }),
+            json!({ "duration_ms": 1, "display_info": { "duration_ms": 214_000 } }),
             Some(214_000),
         ),
         (

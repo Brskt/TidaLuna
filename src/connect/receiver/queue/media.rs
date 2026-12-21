@@ -39,7 +39,7 @@ pub(super) fn queue_item_to_named(item: &QueueItem) -> NamedMedia {
     let duration = item
         .display_info
         .as_ref()
-        .and_then(|di| di.duration)
+        .and_then(|di| di.duration_ms)
         .or(item.duration_ms);
 
     if item.display_info.is_some() || duration.is_some() {

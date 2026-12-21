@@ -407,14 +407,17 @@ impl PlaybackController {
             "command": "notifyPlayerStatusChanged",
             "playerState": player_state,
             "progress": self.last_progress_ms,
+            "duration": self.current_duration_ms,
         });
         self.outbox.push(PlaybackNotifyEvent::ToSession(msg));
     }
 
+    /// A field with no value is left out, never sent as null.
     fn notify_media_changed(&self) {
         if let Some(ref media) = self.current_media
-            && let Ok(media_info) = serde_json::to_value(media.announcement())
+            && let Ok(mut media_info) = serde_json::to_value(media.announcement())
         {
+            crate::util::json::drop_nulls(&mut media_info);
             let msg = serde_json::json!({
                 "command": "notifyMediaChanged",
                 "mediaInfo": media_info,
