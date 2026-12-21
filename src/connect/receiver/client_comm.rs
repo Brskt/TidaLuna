@@ -1,3 +1,4 @@
+use crate::connect::receiver::dump::Dump;
 use crate::connect::receiver::session::Admission;
 use crate::connect::ws::server::WsServer;
 
@@ -70,12 +71,14 @@ impl ClientCommunicator {
     pub async fn send_to_each(&self, socket_ids: &[u32], msg: &serde_json::Value) {
         let cmd = msg.get("command").and_then(|v| v.as_str()).unwrap_or("?");
         crate::vprintln!("[connect::ws] -> multicast({:?}): {}", socket_ids, cmd);
+        crate::vprintln3!("[connect::ws] -> {}", Dump(msg));
         self.server.send_to_each(socket_ids, msg).await;
     }
 
     pub async fn send_to(&self, socket_id: u32, msg: &serde_json::Value) -> anyhow::Result<()> {
         let cmd = msg.get("command").and_then(|v| v.as_str()).unwrap_or("?");
         crate::vprintln!("[connect::ws] -> unicast({}): {}", socket_id, cmd);
+        crate::vprintln3!("[connect::ws] -> {}", Dump(msg));
         self.server.send_to(socket_id, msg).await
     }
 

@@ -1,5 +1,6 @@
 use super::http::ConnectRoot;
 use super::{QueueError, QueueManager, QueueNotifyEvent, QueueState, cursor_in, http};
+use crate::connect::receiver::dump::Dump;
 use crate::connect::types::{QueueItem, QueueNotification, RepeatMode, ServerFailure};
 
 impl QueueManager {
@@ -55,6 +56,7 @@ impl QueueManager {
         match http::get_with_auth(&self.http, self.queue_server.as_ref(), &url).await {
             Ok(response) => {
                 crate::vprintln!("[connect::queue] Queue window response OK");
+                crate::vprintln3!("[connect::queue] Queue window: {}", Dump(&response));
                 self.process_queue_window_response(response).await;
             }
             Err(e) => {

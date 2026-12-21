@@ -10,10 +10,8 @@
 //! the same module. Visibility is `pub(super)`: `dispatch` in `mod.rs`
 //! can call them, but nothing outside the queue module can.
 
-use serde::Deserialize;
-
 use super::http::{ConnectRoot, PutReply};
-use super::parse_fault;
+use super::parse_payload;
 use super::{
     NamedMedia, PendingChange, QueueChange, QueueChangeReason, QueueInfo, QueueManager,
     QueueNotification, QueueNotifyEvent, QueueState, RequestResult, http,
@@ -30,13 +28,10 @@ impl QueueManager {
             payload.get("queueInfo").is_some(),
             payload.get("currentMediaInfo").is_some()
         );
-        let info = match payload.get("queueInfo").map(QueueInfo::deserialize) {
+        let info = match payload.get("queueInfo").map(parse_payload::<QueueInfo>) {
             Some(Ok(info)) => Some(info),
-            Some(Err(e)) => {
-                crate::verr!(
-                    "[connect::queue] loadCloudQueue: queueInfo refused: {}",
-                    parse_fault(&e)
-                );
+            Some(Err(fault)) => {
+                crate::verr!("[connect::queue] loadCloudQueue: queueInfo refused: {fault}");
                 None
             }
             None => {
@@ -44,13 +39,13 @@ impl QueueManager {
                 None
             }
         };
-        let current = match payload.get("currentMediaInfo").map(NamedMedia::deserialize) {
+        let current = match payload
+            .get("currentMediaInfo")
+            .map(parse_payload::<NamedMedia>)
+        {
             Some(Ok(media)) => Some(media),
-            Some(Err(e)) => {
-                crate::verr!(
-                    "[connect::queue] loadCloudQueue: currentMediaInfo refused: {}",
-                    parse_fault(&e)
-                );
+            Some(Err(fault)) => {
+                crate::verr!("[connect::queue] loadCloudQueue: currentMediaInfo refused: {fault}");
                 None
             }
             None => None,
@@ -112,13 +107,10 @@ impl QueueManager {
     /// The track a command's `mediaInfo` names. One absent or not parsing leaves the queue as it
     /// was.
     fn named_media_of(payload: &serde_json::Value, command: &str) -> Option<NamedMedia> {
-        match payload.get("mediaInfo").map(NamedMedia::deserialize) {
+        match payload.get("mediaInfo").map(parse_payload::<NamedMedia>) {
             Some(Ok(media)) => Some(media),
-            Some(Err(e)) => {
-                crate::verr!(
-                    "[connect::queue] {command}: mediaInfo refused: {}",
-                    parse_fault(&e)
-                );
+            Some(Err(fault)) => {
+                crate::verr!("[connect::queue] {command}: mediaInfo refused: {fault}");
                 None
             }
             None => {

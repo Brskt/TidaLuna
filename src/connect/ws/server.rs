@@ -704,7 +704,10 @@ async fn client_read_loop(
             _ = cancel.cancelled() => return ReadEnd::Stopped,
             r = read.next() => match r {
                 Some(r) => r,
-                None => return ReadEnd::Stopped,
+                None => {
+                    crate::vprintln!("[connect::ws::server] Client {socket_id}: stream ended");
+                    return ReadEnd::Stopped;
+                }
             },
         };
         match result {
@@ -736,13 +739,36 @@ async fn client_read_loop(
                             socket_id
                         );
                     }
+                } else {
+                    crate::vprintln!(
+                        "[connect::ws::server] Client {socket_id}: {} bytes that are not JSON, dropped",
+                        text.len()
+                    );
                 }
             }
             Ok(WsMessage::Pong(_)) => {
                 pong_received.store(true, Ordering::Relaxed);
             }
-            Ok(WsMessage::Close(_)) => return ReadEnd::PeerClosed,
-            Err(_) => return ReadEnd::Stopped,
+            Ok(WsMessage::Close(frame)) => {
+                match frame {
+                    Some(frame) => crate::vprintln!(
+                        "[connect::ws::server] Client {socket_id} closed: code {}, reason {:?}",
+                        u16::from(frame.code),
+                        crate::util::truncate_str(&frame.reason, 200)
+                    ),
+                    None => {
+                        crate::vprintln!("[connect::ws::server] Client {socket_id} closed: no code")
+                    }
+                }
+                return ReadEnd::PeerClosed;
+            }
+            // An app that crashes leaves this way, without a Close.
+            Err(e) => {
+                crate::vprintln!(
+                    "[connect::ws::server] Client {socket_id} cut without a Close: {e}"
+                );
+                return ReadEnd::Stopped;
+            }
             _ => {}
         }
     }

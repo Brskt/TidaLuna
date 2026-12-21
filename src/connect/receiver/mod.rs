@@ -1,4 +1,5 @@
 pub(crate) mod client_comm;
+pub(crate) mod dump;
 pub(crate) mod outbox;
 pub(crate) mod playback;
 pub(crate) mod queue;
@@ -207,6 +208,7 @@ async fn routing_loop(
                             .and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let request_id = message.get("requestId").and_then(|v| v.as_u64());
                         crate::vprintln!("[connect::receiver] <- {} (socket {}, rid={:?})", command, sid, request_id);
+                        crate::vprintln3!("[connect::receiver] <- {}", dump::Dump(&message));
                         let admission = session_mgr.admission(sid);
                         let result = match classify_command(sid, &command, message, admission) {
                             DispatchedCommand::Dropped { command } => {

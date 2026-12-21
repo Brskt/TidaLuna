@@ -192,3 +192,24 @@ async fn a_queue_whose_session_is_over_answers_as_no_queue_loaded() {
         "end_session did not carry the queue generation over"
     );
 }
+
+/// The refusal is logged, and a value may be a token.
+#[test]
+fn a_refused_server_info_names_the_field_never_its_value() {
+    for (payload, fault) in [
+        (
+            serde_json::json!({"serverUrl": "u", "authInfo": {"oauthServerInfo": {
+                "authInfo": {"oauthParameters": {"refreshToken": "tok-SECRET"}}}}}),
+            "authInfo.oauthServerInfo.authInfo.oauthParameters: no accessToken",
+        ),
+        (
+            serde_json::json!({"serverUrl": "u", "httpHeaderFields": "tok-SECRET"}),
+            "httpHeaderFields: found string",
+        ),
+    ] {
+        assert_eq!(
+            parse_payload::<ServerInfo>(&payload).err().as_deref(),
+            Some(fault)
+        );
+    }
+}

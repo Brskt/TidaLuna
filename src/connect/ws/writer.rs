@@ -34,6 +34,7 @@ pub(crate) async fn run<S>(
             biased;
             _ = cancel.cancelled() => break,
             sent = write.send(m) => if sent.is_err() {
+                crate::vprintln!("[connect::ws] A frame could not be written, the peer is gone");
                 break;
             },
         }
