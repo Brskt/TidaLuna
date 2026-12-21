@@ -4,7 +4,8 @@
 //! name the track a `QueueItem` stands for (fully deterministic) or
 //! resolve a `media_id` to a streaming URL by calling the TIDAL
 //! `playbackinfo` endpoint (HTTP, but stateless aside from the `reqwest`
-//! client and the content-server config passed in as arguments).
+//! client and the content-server config passed in as arguments, and this
+//! PC's session when the phone's token gets a locked manifest).
 //!
 //! Keeping these responsibilities outside the façade means the queue state
 //! machine never needs to reason about DASH/BTS manifest parsing, and the
@@ -19,8 +20,8 @@ use crate::connect::types::{
     LoadSource, MediaInfo, MediaMetadata, NamedMedia, QueueItem, ResolvedStream, ServerInfo,
 };
 
-use super::QueueError;
 use super::http::{ConnectHttp, ConnectRoot, resolve_auth_header, send_error};
+use super::{QueueError, own_session};
 
 /// Cloud-queue items often carry richer data in `display_info` than in `metadata`; we
 /// fill the metadata from display_info whenever the primary field is
@@ -90,12 +91,69 @@ pub(super) enum Resolution {
     /// TIDAL's answer, for the controller to read the expiry from.
     TokenExpired { media: MediaInfo, body: String },
     /// Anything else. Never a fallback onto a url the peer named: there is none to fall back on.
-    Refused(MediaInfo),
+    /// `by_server` is TIDAL's own refusal, which the controller hears; the receiver's own has none.
+    Refused {
+        media: MediaInfo,
+        by_server: Option<ServerRefusal>,
+    },
+}
+
+/// The status TIDAL refused a track with, and its body, which goes to the controller alone.
+pub(super) struct ServerRefusal {
+    pub(super) status: u16,
+    pub(super) body: String,
 }
 
 enum Unresolvable {
     TokenExpired(String),
-    Refused,
+    Refused(Option<ServerRefusal>),
+}
+
+impl Unresolvable {
+    /// The refusal of a request made with this PC's session. A 401 there is not the phone's to
+    /// renew: told of it, the phone would send a new token of its own and get the same answer.
+    fn of_own_session(self) -> Self {
+        match self {
+            Self::TokenExpired(_) => {
+                crate::verr!(
+                    "[connect::queue] TIDAL refused this PC's session (401), track will not load"
+                );
+                Self::Refused(None)
+            }
+            refused => refused,
+        }
+    }
+}
+
+/// Why a manifest gives no stream.
+#[derive(Debug)]
+enum Unreadable {
+    /// Under DRM, or of a kind only TIDAL's own apps read. TIDAL picks it by the token's client:
+    /// another token may get one the receiver reads.
+    Locked(String),
+    /// Already logged.
+    Broken,
+}
+
+/// A manifest TIDAL answered with, its mime, and the format it named the stream by.
+struct Answer {
+    mime: String,
+    manifest: Vec<u8>,
+    stream: ResolvedStream,
+}
+
+impl Answer {
+    fn parse(&self) -> Result<ParsedManifest, Unreadable> {
+        match self.mime.as_str() {
+            "application/dash+xml" => parse_dash_manifest(&self.manifest),
+            "application/vnd.tidal.bts" => parse_bts_manifest(&self.manifest),
+            // The manifest's urls are signed credentials: only its kind is named.
+            mime => Err(Unreadable::Locked(format!(
+                "manifest {mime} is not one the receiver reads ({})",
+                content_kind(&self.manifest)
+            ))),
+        }
+    }
 }
 
 /// What a `playbackinfo` status says of the track.
@@ -128,7 +186,7 @@ pub(super) async fn resolve_media_url(
     let mut media = MediaInfo::from(named.clone());
     match fetch_stream(http, content_server, &mut media).await {
         Ok(source) => Resolution::Resolved { media, source },
-        Err(Unresolvable::Refused) => Resolution::Refused(media),
+        Err(Unresolvable::Refused(by_server)) => Resolution::Refused { media, by_server },
         Err(Unresolvable::TokenExpired(body)) => Resolution::TokenExpired { media, body },
     }
 }
@@ -140,113 +198,51 @@ async fn fetch_stream(
     content_server: Option<&ServerInfo>,
     media: &mut MediaInfo,
 ) -> Result<LoadSource, Unresolvable> {
-    let cs = match content_server {
-        Some(s) => s,
-        None => {
-            crate::vprintln!("[connect::queue] No content server for media resolution");
-            return Err(Unresolvable::Refused);
-        }
+    let Some(cs) = content_server else {
+        crate::verr!(
+            "[connect::queue] No content server for media resolution, track will not load"
+        );
+        return Err(Unresolvable::Refused(None));
     };
-
-    let auth_header = resolve_auth_header(cs);
+    let phone = resolve_auth_header(cs);
     let quality = cs
         .query_parameters
         .get("audioquality")
         .and_then(|v| v.as_str())
         .unwrap_or("HI_RES_LOSSLESS");
 
-    let query = [
-        ("audioquality", quality),
-        ("playbackmode", "STREAM"),
-        ("assetpresentation", "FULL"),
-    ];
-    let target = match ConnectRoot::admit_logged(&cs.server_url)
-        .and_then(|root| root.url(&["tracks", &media.media_id, "playbackinfo"], &query))
-    {
-        Ok(target) => target,
-        // Neither the URL nor the id is logged; a refused segment is named by its index.
-        Err(e) => {
-            crate::verr!("[connect::queue] playbackinfo refused: {e}");
-            return Err(Unresolvable::Refused);
+    let id = media.media_id.clone();
+    let mut answer = fetch_playbackinfo(http, &cs.server_url, &phone, quality, &id).await?;
+    let mut parsed = answer.parse();
+    if let Err(Unreadable::Locked(why)) = &parsed {
+        crate::vprintln!(
+            "[connect::queue] playbackinfo {id}: {why}, asking with this PC's session"
+        );
+        let phone = phone.strip_prefix("Bearer ").unwrap_or(&phone);
+        let token = own_session::token_for(&cs.server_url, phone)
+            .await
+            .map_err(|refusal| {
+                crate::verr!(
+                    "[connect::queue] playbackinfo {id}: {why}, and {refusal}, track will not load"
+                );
+                Unresolvable::Refused(None)
+            })?;
+        let server = own_session::server();
+        answer = fetch_playbackinfo(http, &server, &format!("Bearer {token}"), quality, &id)
+            .await
+            .map_err(Unresolvable::of_own_session)?;
+        parsed = answer.parse();
+    }
+    let parsed = parsed.map_err(|unreadable| {
+        // Ungated like a parse failure: the track never starts.
+        if let Unreadable::Locked(why) = unreadable {
+            crate::verr!(
+                "[connect::queue] playbackinfo {id}: {why} for this PC's session too, track will \
+                 not load"
+            );
         }
-    };
-
-    crate::vprintln!(
-        "[connect::queue] Resolving media {} via {}",
-        media.media_id,
-        target.url
-    );
-
-    let resp = match http
-        .get(&target)
-        .header("Authorization", &auth_header)
-        .timeout(std::time::Duration::from_secs(consts::HTTP_TIMEOUT_SECS))
-        .send()
-        .await
-        .map_err(send_error)
-    {
-        Ok(r) => match StatusVerdict::of(r.status()) {
-            StatusVerdict::Answered => r,
-            StatusVerdict::TokenExpired => {
-                crate::vprintln!("[connect::queue] playbackinfo 401, waiting for updateServerInfo");
-                // The body goes to the controller alone, never to the log.
-                return Err(Unresolvable::TokenExpired(
-                    r.text().await.unwrap_or_default(),
-                ));
-            }
-            StatusVerdict::Refused => {
-                crate::vprintln!("[connect::queue] playbackinfo HTTP {}", r.status());
-                return Err(Unresolvable::Refused);
-            }
-        },
-        Err(QueueError::RedirectRefused) => {
-            crate::verr!("[connect::queue] playbackinfo refused: redirect left the service hosts");
-            return Err(Unresolvable::Refused);
-        }
-        Err(e) => {
-            crate::vprintln!("[connect::queue] playbackinfo request failed: {}", e);
-            return Err(Unresolvable::Refused);
-        }
-    };
-
-    let body: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            crate::vprintln!("[connect::queue] playbackinfo parse failed: {}", e);
-            return Err(Unresolvable::Refused);
-        }
-    };
-
-    let manifest_b64 = match body.get("manifest").and_then(|v| v.as_str()) {
-        Some(m) => m,
-        None => {
-            crate::vprintln!("[connect::queue] playbackinfo: no manifest field");
-            return Err(Unresolvable::Refused);
-        }
-    };
-
-    let manifest_mime = body
-        .get("manifestMimeType")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    let manifest_bytes = match base64::engine::general_purpose::STANDARD.decode(manifest_b64) {
-        Ok(b) => b,
-        Err(e) => {
-            crate::vprintln!("[connect::queue] manifest base64 decode failed: {}", e);
-            return Err(Unresolvable::Refused);
-        }
-    };
-
-    let parsed = if manifest_mime == "application/dash+xml" {
-        parse_dash_manifest(&manifest_bytes)
-    } else {
-        // BTS/JSON manifest (FLAC, lossless)
-        parse_bts_manifest(&manifest_bytes)
-    };
-    let Some(parsed) = parsed else {
-        return Err(Unresolvable::Refused);
-    };
+        Unresolvable::Refused(None)
+    })?;
     media.stream_type = parsed.codec;
     if let Some(duration_ms) = parsed.duration_ms
         && let Some(metadata) = media.metadata.as_mut()
@@ -255,10 +251,117 @@ async fn fetch_stream(
         metadata.duration = Some(duration_ms);
     }
     media.stream = Some(
-        ResolvedStream::from_playbackinfo(&body)
+        answer
+            .stream
             .stated_by_manifest(parsed.bit_depth, parsed.sample_rate),
     );
     Ok(parsed.source)
+}
+
+/// `playbackinfo`, as TIDAL's player asks it: the manifest TIDAL picks for the token's client.
+async fn fetch_playbackinfo(
+    http: &ConnectHttp,
+    server_url: &str,
+    auth_header: &str,
+    quality: &str,
+    id: &str,
+) -> Result<Answer, Unresolvable> {
+    let query = [
+        ("audioquality", quality),
+        ("playbackmode", "STREAM"),
+        ("assetpresentation", "FULL"),
+    ];
+    let target = match ConnectRoot::admit_logged(server_url)
+        .and_then(|root| root.url(&["tracks", id, "playbackinfo"], &query))
+    {
+        Ok(target) => target,
+        // Neither the URL nor the id is logged; a refused segment is named by its index.
+        Err(e) => {
+            crate::verr!("[connect::queue] playbackinfo refused: {e}");
+            return Err(Unresolvable::Refused(None));
+        }
+    };
+    crate::vprintln!("[connect::queue] Resolving media {id} via {}", target.url);
+    let request = http.get(&target).header("Authorization", auth_header);
+    let body = read_answer(request, id).await?;
+
+    let text_of = |key: &str| body.get(key).and_then(|v| v.as_str()).unwrap_or("none");
+    let mime = text_of("manifestMimeType");
+    crate::vprintln2!(
+        "[connect::queue] playbackinfo {id}: manifest {mime}, quality {}, mode {}",
+        text_of("audioQuality"),
+        text_of("audioMode")
+    );
+    let Some(manifest_b64) = body.get("manifest").and_then(|v| v.as_str()) else {
+        crate::verr!("[connect::queue] playbackinfo {id}: no manifest, track will not load");
+        return Err(Unresolvable::Refused(None));
+    };
+    let manifest = match base64::engine::general_purpose::STANDARD.decode(manifest_b64) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            crate::verr!(
+                "[connect::queue] playbackinfo {id}: manifest is not base64 ({e}), track will not load"
+            );
+            return Err(Unresolvable::Refused(None));
+        }
+    };
+    Ok(Answer {
+        mime: mime.to_string(),
+        manifest,
+        stream: ResolvedStream::from_playbackinfo(&body),
+    })
+}
+
+/// Sends a `playbackinfo` request and reads TIDAL's JSON answer. A 401 keeps its body for the
+/// controller, which renews the token; any other status is a refusal the controller hears too.
+async fn read_answer(
+    request: reqwest::RequestBuilder,
+    id: &str,
+) -> Result<serde_json::Value, Unresolvable> {
+    let response = match request
+        .timeout(std::time::Duration::from_secs(consts::HTTP_TIMEOUT_SECS))
+        .send()
+        .await
+        .map_err(send_error)
+    {
+        Ok(response) => response,
+        Err(QueueError::RedirectRefused) => {
+            crate::verr!(
+                "[connect::queue] playbackinfo {id} refused: redirect left the service hosts"
+            );
+            return Err(Unresolvable::Refused(None));
+        }
+        Err(e) => {
+            crate::verr!(
+                "[connect::queue] playbackinfo {id} request failed, track will not load: {e}"
+            );
+            return Err(Unresolvable::Refused(None));
+        }
+    };
+    let status = response.status();
+    match StatusVerdict::of(status) {
+        StatusVerdict::Answered => {}
+        StatusVerdict::TokenExpired => {
+            crate::vprintln!("[connect::queue] playbackinfo {id}: 401");
+            // The body goes to the controller alone, never to the log.
+            return Err(Unresolvable::TokenExpired(
+                response.text().await.unwrap_or_default(),
+            ));
+        }
+        StatusVerdict::Refused => {
+            crate::verr!("[connect::queue] playbackinfo {id}: HTTP {status}, track will not load");
+            return Err(Unresolvable::Refused(Some(ServerRefusal {
+                status: status.as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            })));
+        }
+    }
+    response.json().await.map_err(|e| {
+        crate::verr!(
+            "[connect::queue] playbackinfo {id}: answer is not JSON ({e}), track will not load"
+        );
+        Unresolvable::Refused(None)
+    })
 }
 
 struct ParsedManifest {
@@ -277,12 +380,16 @@ fn base_codec(codecs: &str) -> String {
 }
 
 /// A DASH MPD manifest: the init segment, every media segment, the codec and the length.
-fn parse_dash_manifest(manifest_bytes: &[u8]) -> Option<ParsedManifest> {
+fn parse_dash_manifest(manifest_bytes: &[u8]) -> Result<ParsedManifest, Unreadable> {
     let manifest_str = String::from_utf8_lossy(manifest_bytes).to_string();
     crate::vprintln!(
         "[connect::queue] DASH manifest ({} bytes)",
         manifest_str.len()
     );
+    // Its segments are encrypted: they would download, then never decode.
+    if manifest_str.contains("ContentProtection") {
+        return Err(Unreadable::Locked("DASH manifest is under DRM".to_string()));
+    }
     match crate::player::dash::parse_dash_mpd(&manifest_str) {
         Ok(dash) => {
             crate::vprintln!(
@@ -290,7 +397,7 @@ fn parse_dash_manifest(manifest_bytes: &[u8]) -> Option<ParsedManifest> {
                 dash.segment_urls.len()
             );
             let format = base_codec(&dash.codec);
-            Some(ParsedManifest {
+            Ok(ParsedManifest {
                 codec: Some(format.clone()),
                 duration_ms: dash.duration_secs.map(|secs| (secs * 1000.0) as u64),
                 bit_depth: dash.bit_depth.and_then(NonZeroU32::new),
@@ -310,27 +417,34 @@ fn parse_dash_manifest(manifest_bytes: &[u8]) -> Option<ParsedManifest> {
                 "[connect::queue] DASH parse failed, track will not load: {}",
                 e
             );
-            None
+            Err(Unreadable::Broken)
         }
     }
 }
 
 /// A BTS JSON manifest (FLAC/lossless): its first url, the codec and the key, empty for a clear
 /// stream.
-fn parse_bts_manifest(manifest_bytes: &[u8]) -> Option<ParsedManifest> {
+fn parse_bts_manifest(manifest_bytes: &[u8]) -> Result<ParsedManifest, Unreadable> {
     let manifest: serde_json::Value = match serde_json::from_slice(manifest_bytes) {
         Ok(v) => v,
         Err(e) => {
-            crate::vprintln!("[connect::queue] manifest JSON parse failed: {}", e);
-            return None;
+            crate::verr!(
+                "[connect::queue] BTS manifest parse failed ({}), track will not load: {e}",
+                content_kind(manifest_bytes)
+            );
+            return Err(Unreadable::Broken);
         }
     };
 
-    let url = manifest
+    let Some(url) = manifest
         .get("urls")
         .and_then(|v| v.as_array())
         .and_then(|urls| urls.first())
-        .and_then(|v| v.as_str())?;
+        .and_then(|v| v.as_str())
+    else {
+        crate::verr!("[connect::queue] BTS manifest names no url, track will not load");
+        return Err(Unreadable::Broken);
+    };
     crate::vprintln!(
         "[connect::queue] Resolved: {}",
         crate::util::redact_url_query(url)
@@ -339,11 +453,18 @@ fn parse_bts_manifest(manifest_bytes: &[u8]) -> Option<ParsedManifest> {
         .get("codecs")
         .and_then(|v| v.as_str())
         .map(base_codec);
-    let key = manifest
-        .get("keyId")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    Some(ParsedManifest {
+    let text_of = |field: &str| manifest.get(field).and_then(|v| v.as_str()).unwrap_or("");
+    // A clear stream's `keyId`, if it names one, is not to be applied: it would garble the audio.
+    let key = match (text_of("encryptionType"), text_of("keyId")) {
+        ("OLD_AES", key) => key,
+        ("NONE", _) | ("", "") => "",
+        (other, _) => {
+            return Err(Unreadable::Locked(format!(
+                "BTS manifest is locked (encryption {other:?})"
+            )));
+        }
+    };
+    Ok(ParsedManifest {
         source: LoadSource::Direct(crate::state::StreamSource {
             url: url.to_string(),
             format: codec.clone().unwrap_or_else(|| "progressive".to_string()),
@@ -354,6 +475,17 @@ fn parse_bts_manifest(manifest_bytes: &[u8]) -> Option<ParsedManifest> {
         bit_depth: None,
         sample_rate: None,
     })
+}
+
+/// What a manifest's bytes look like (first non-blank byte, length), never its content.
+fn content_kind(bytes: &[u8]) -> String {
+    let kind = match bytes.iter().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'<') => "XML",
+        Some(b'{' | b'[') => "JSON",
+        Some(_) => "neither XML nor JSON",
+        None => "empty",
+    };
+    format!("{kind}, {} bytes", bytes.len())
 }
 
 #[cfg(test)]

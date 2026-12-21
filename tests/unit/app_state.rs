@@ -557,6 +557,11 @@ async fn a_signed_out_page_moves_the_ticket_once_per_sign_out_and_keeps_the_sess
         "work started before the sign-out still stands"
     );
     assert!(!state.session_for_plugins());
+    assert_eq!(
+        state.lendable_access_token(),
+        None,
+        "lent after the sign-out"
+    );
     assert!(state.page_signed_out(doc).is_none(), "a second clear");
     assert_eq!(state.ticket(), after);
 
@@ -569,6 +574,7 @@ async fn a_signed_out_page_moves_the_ticket_once_per_sign_out_and_keeps_the_sess
         state.session_for_plugins(),
         "signed in again in the same document"
     );
+    assert_eq!(state.lendable_access_token(), Some("old-at"));
     let next = state.page_signed_out(doc).map(|_| state.ticket());
     assert_ne!(
         next,

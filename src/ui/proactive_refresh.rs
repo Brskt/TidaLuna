@@ -1,7 +1,6 @@
-//! Rust's refresh at boot: proves the restored session's refresh token alive before anything
-//! leans on it, and moves the store to a new generation when the page's blob held real tokens.
-//!
-//! Called from the web.loaded IPC handler while a `RefreshDuty` is owed.
+//! Rust's own refresh of the session it holds. At boot it proves the refresh token alive and
+//! moves the store to a new generation when the page's blob held real tokens: web.loaded starts it
+//! while a `RefreshDuty` is owed. A cast renews a lapsed access token in place.
 
 use cef::{ImplBrowser, ImplFrame};
 
@@ -14,25 +13,9 @@ pub(crate) fn trigger_if_needed() {
         return;
     }
 
-    // The epoch is read here, with the credential it refreshes, and carried through the
-    // network round trip: it names the session this work answers for.
-    let Some(sent) = crate::app_state::with_state(|state| {
-        let ts = state.token_state.as_ref()?;
-        Some(SentRefresh {
-            refresh_token: ts.current.refresh_token.clone(),
-            client_id: ts.current.client.id().to_owned(),
-            scope: ts.current.granted_scopes.join(" "),
-            session_epoch: state.session_epoch,
-            version: ts.current.version,
-        })
-    })
-    .flatten() else {
+    let Some(sent) = crate::app_state::with_state(|state| SentRefresh::of(state)).flatten() else {
         return;
     };
-
-    if sent.refresh_token.is_empty() {
-        return;
-    }
 
     crate::vprintln!("[AUTH]   Proactive refresh: starting ({duty:?})");
     crate::state::rt_handle().spawn(do_refresh(sent, duty));
@@ -125,75 +108,153 @@ struct SentRefresh {
 /// Bounds a token endpoint that accepts the connection and never answers.
 const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
-    if sent.client_id.is_empty() {
-        // The token endpoint rejects a refresh grant with no client_id (400,
-        // sub_status 1002): a request here can only fail. Skip it; the token
-        // stays live and the SDK refreshes it near expiry.
-        crate::vprintln!("[AUTH]   Proactive refresh: no client_id - skipped");
-        return;
+impl SentRefresh {
+    /// `None` without a session holding a refresh token. The epoch is read with the credential and
+    /// carried through the round trip: it names the session the answer is for.
+    fn of(state: &crate::app_state::AppState) -> Option<Self> {
+        let ts = state.token_state.as_ref()?;
+        (!ts.current.refresh_token.is_empty()).then(|| Self {
+            refresh_token: ts.current.refresh_token.clone(),
+            client_id: ts.current.client.id().to_owned(),
+            scope: ts.current.granted_scopes.join(" "),
+            session_epoch: state.session_epoch,
+            version: ts.current.version,
+        })
     }
 
-    let client = &*crate::state::AUTH_CLIENT;
-
-    let mut body = format!(
-        "grant_type=refresh_token&refresh_token={}&client_id={}",
-        url::form_urlencoded::byte_serialize(sent.refresh_token.as_bytes()).collect::<String>(),
-        url::form_urlencoded::byte_serialize(sent.client_id.as_bytes()).collect::<String>(),
-    );
-    if !sent.scope.is_empty() {
-        body.push_str("&scope=");
-        body.push_str(
-            &url::form_urlencoded::byte_serialize(sent.scope.as_bytes()).collect::<String>(),
-        );
-    }
-
-    let url = format!(
-        "https://{}{}",
-        crate::ui::nav::HOST_AUTH,
-        crate::ui::nav::PATH_OAUTH_TOKEN
-    );
-
-    let resp = match client
-        .post(&url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(body)
-        .timeout(REFRESH_TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            crate::verr!(
-                "[AUTH]   Proactive refresh failed: {}",
-                crate::util::network_error_text(e)
-            );
-            return;
+    /// Sends the refresh and logs what went wrong. No AppState lock is held.
+    async fn ask(&self) -> RefreshVerdict {
+        if self.client_id.is_empty() {
+            // The token endpoint rejects a refresh grant with no client_id (400, sub_status 1002):
+            // a request here can only fail. The page's SDK refreshes the session itself.
+            crate::vprintln!("[AUTH]   Refresh: no client_id, skipped");
+            return RefreshVerdict::Inconclusive;
         }
+
+        let client = &*crate::state::AUTH_CLIENT;
+
+        let mut body = format!(
+            "grant_type=refresh_token&refresh_token={}&client_id={}",
+            url::form_urlencoded::byte_serialize(self.refresh_token.as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(self.client_id.as_bytes()).collect::<String>(),
+        );
+        if !self.scope.is_empty() {
+            body.push_str("&scope=");
+            body.push_str(
+                &url::form_urlencoded::byte_serialize(self.scope.as_bytes()).collect::<String>(),
+            );
+        }
+
+        let url = format!(
+            "https://{}{}",
+            crate::ui::nav::HOST_AUTH,
+            crate::ui::nav::PATH_OAUTH_TOKEN
+        );
+
+        let resp = match client
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body)
+            .timeout(REFRESH_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                crate::verr!(
+                    "[AUTH]   Refresh failed: {}",
+                    crate::util::network_error_text(e)
+                );
+                return RefreshVerdict::Inconclusive;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let resp_body = resp.text().await.unwrap_or_default();
+
+        let verdict = RefreshVerdict::classify(status, &resp_body);
+        match &verdict {
+            // The line counts how often a store holds a stale client.
+            RefreshVerdict::ClientRefused => {
+                crate::verr!("[AUTH] Refresh: the stored client was refused for its token");
+            }
+            RefreshVerdict::Inconclusive => {
+                crate::vprintln!(
+                    "[AUTH]   Refresh: {} {}",
+                    status,
+                    crate::util::truncate_str(&resp_body, 200)
+                );
+            }
+            RefreshVerdict::Fresh(_) | RefreshVerdict::Dead => {}
+        }
+        verdict
+    }
+
+    fn grant<'a>(
+        &'a self,
+        tokens: &'a RefreshedTokens,
+        opaque_at: &'a str,
+        opaque_rt: Option<&'a str>,
+    ) -> crate::app_state::TokenGrant<'a> {
+        crate::app_state::TokenGrant {
+            access_token: &tokens.access_token,
+            refresh_token: tokens.refresh_token.as_deref(),
+            opaque_at,
+            opaque_rt,
+            expires_in: tokens.expires_in,
+            user_id: tokens.user_id.as_deref(),
+            granted_scopes: &tokens.granted_scopes,
+            client_id: Some(&self.client_id),
+        }
+    }
+}
+
+/// Renews a lapsed access token in place. A dead or refused refresh token is left to the page and
+/// to the next boot: a cast ends no session.
+pub(crate) async fn renew_lapsed_access_token() {
+    // A minute early, as TIDAL's SDK counts an expiry.
+    let due = crate::util::now_unix_secs().saturating_add(60);
+    let Some(sent) = crate::app_state::with_state(|state| {
+        let expires = state.token_state.as_ref()?.current.access_expires;
+        (expires <= due).then(|| SentRefresh::of(state)).flatten()
+    })
+    .flatten() else {
+        return;
     };
+    match sent.ask().await {
+        RefreshVerdict::Fresh(tokens) => {
+            let grant = sent.grant(&tokens, "", None);
+            let applied = crate::app_state::with_state(|state| {
+                state.refresh_in_place(
+                    sent.session_epoch,
+                    sent.version,
+                    &sent.refresh_token,
+                    &grant,
+                )
+            });
+            if applied == Some(true) {
+                crate::vprintln!("[AUTH]   Lapsed access token renewed for a cast");
+            } else {
+                crate::vprintln!("[AUTH]   Refresh answered for a session since replaced, dropped");
+            }
+        }
+        RefreshVerdict::Dead => {
+            crate::verr!("[AUTH] this PC's refresh token is refused as dead: sign in again")
+        }
+        RefreshVerdict::ClientRefused | RefreshVerdict::Inconclusive => {
+            crate::verr!("[AUTH] this PC's lapsed access token could not be renewed")
+        }
+    }
+}
 
-    let status = resp.status().as_u16();
-    let resp_body = resp.text().await.unwrap_or_default();
-
-    let tokens = match RefreshVerdict::classify(status, &resp_body) {
+async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
+    let tokens = match sent.ask().await {
         RefreshVerdict::Fresh(tokens) => tokens,
         RefreshVerdict::Dead => {
             end_dead_session(&sent);
             return;
         }
-        RefreshVerdict::ClientRefused => {
-            // The line counts how often a store holds a stale client.
-            crate::verr!("[AUTH] Proactive refresh: the stored client was refused for its token");
-            return;
-        }
-        RefreshVerdict::Inconclusive => {
-            crate::vprintln!(
-                "[AUTH]   Proactive refresh: {} {}",
-                status,
-                crate::util::truncate_str(&resp_body, 200)
-            );
-            return;
-        }
+        RefreshVerdict::ClientRefused | RefreshVerdict::Inconclusive => return,
     };
 
     // An update in place keeps the nonces the page holds: none is minted for it. A rotation mints
@@ -215,16 +276,7 @@ async fn do_refresh(sent: SentRefresh, duty: RefreshDuty) {
         RefreshDuty::Check | RefreshDuty::Spent => (String::new(), None),
     };
 
-    let grant = crate::app_state::TokenGrant {
-        access_token: &tokens.access_token,
-        refresh_token: tokens.refresh_token.as_deref(),
-        opaque_at: &opaque_at,
-        opaque_rt: opaque_rt_new.as_deref(),
-        expires_in: tokens.expires_in,
-        user_id: tokens.user_id.as_deref(),
-        granted_scopes: &tokens.granted_scopes,
-        client_id: Some(&sent.client_id),
-    };
+    let grant = sent.grant(&tokens, &opaque_at, opaque_rt_new.as_deref());
     // The check lives INSIDE the closure, atomic with the writes it guards; `committed` carries its
     // answer out.
     let committed = crate::app_state::with_state(|state| match duty {

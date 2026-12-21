@@ -3,8 +3,11 @@
 //! The queue-item transform is pure, and the length it resolves is the only one a connected
 //! controller is ever told for a track.
 
-use super::queue_item_to_named;
-use crate::connect::types::{MediaInfo, QueueItem, ResolvedStream};
+use super::{
+    Answer, ParsedManifest, Unreadable, Unresolvable, parse_bts_manifest, parse_dash_manifest,
+    queue_item_to_named,
+};
+use crate::connect::types::{LoadSource, MediaInfo, QueueItem, ResolvedStream};
 use serde_json::json;
 use std::num::NonZeroU32;
 
@@ -98,4 +101,48 @@ fn the_page_hears_the_stream() {
     assert_eq!(page["stream"]["audioQuality"], "HIGH");
     assert_eq!(page["stream"]["sampleRate"], 48_000);
     assert!(page["stream"]["bitDepth"].is_null());
+}
+
+/// An iOS token's FairPlay HLS counts as locked: another token may get one the receiver reads.
+#[test]
+fn an_ios_tokens_hls_manifest_is_locked() {
+    let answer = Answer {
+        mime: "application/vnd.apple.mpegurl".to_string(),
+        manifest: b"#EXTM3U".to_vec(),
+        stream: ResolvedStream::default(),
+    };
+    assert!(matches!(answer.parse(), Err(Unreadable::Locked(_))));
+}
+
+/// Told of a 401 on this PC's session, the phone would send its own token again, with no end.
+#[test]
+fn a_401_on_this_pcs_session_is_not_the_phones_to_renew() {
+    let expired = Unresolvable::TokenExpired("body".to_string()).of_own_session();
+    assert!(matches!(expired, Unresolvable::Refused(None)));
+}
+
+/// A locked manifest is told apart, never played as noise, and a clear stream is not decrypted.
+#[test]
+fn a_manifest_under_drm_is_locked() {
+    for (encryption, expected) in [
+        ("OLD_AES", Some("k")),
+        ("NONE", Some("")),
+        ("WIDEVINE", None),
+        ("", None),
+    ] {
+        let manifest =
+            json!({ "urls": ["https://h/track"], "encryptionType": encryption, "keyId": "k" });
+        let key = match parse_bts_manifest(manifest.to_string().as_bytes()) {
+            Ok(ParsedManifest {
+                source: LoadSource::Direct(source),
+                ..
+            }) => Some(source.key),
+            Err(Unreadable::Locked(_)) => None,
+            _ => panic!("neither a key nor a lock for {encryption:?}"),
+        };
+        assert_eq!(key.as_deref(), expected, "{encryption:?}");
+    }
+
+    let dash = parse_dash_manifest(b"<MPD><ContentProtection/></MPD>");
+    assert!(matches!(dash, Err(Unreadable::Locked(_))));
 }

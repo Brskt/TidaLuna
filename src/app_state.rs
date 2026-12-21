@@ -585,8 +585,8 @@ impl AppState {
         applied
     }
 
-    /// Rust's boot refresh answered: the current generation takes the new access token in place
-    /// (see `take_in_place`), since a new nonce would leave the page sending the replaced one.
+    /// A refresh Rust sent got its answer: the current generation takes the new access token in
+    /// place (see `take_in_place`); a new nonce would leave the page sending the replaced one.
     ///
     /// Refused unless the generation is still the one the request was sent for (same session,
     /// version and refresh token) and the answer is for its user. The answer proves the client it
@@ -750,6 +750,12 @@ impl AppState {
     /// The access token of the session in progress, for a request made on its behalf.
     pub(crate) fn access_token(&self) -> Option<&str> {
         live_access_token(self.token_state.as_ref())
+    }
+
+    /// The access token a cast may borrow: none once the page reported no user, though Rust keeps
+    /// the credential.
+    pub(crate) fn lendable_access_token(&self) -> Option<&str> {
+        self.access_token().filter(|_| self.session_for_plugins())
     }
 
     /// The session and page plugin work started now belongs to.

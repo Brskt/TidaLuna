@@ -3,6 +3,7 @@ mod commands;
 mod error;
 mod http;
 mod media;
+mod own_session;
 mod window;
 
 pub(crate) use change::ModeToggle;
@@ -429,21 +430,29 @@ impl QueueManager {
 
     /// Hands the playback a resolved track, or a refused one for it to fail. A 401 also tells
     /// the session's phones, which renew the token, and keeps the track for that token. Any
-    /// newer track supplants the one kept.
+    /// newer track supplants the one kept. Any other refusal TIDAL answered goes to the phones too.
     fn announce(&mut self, named: NamedMedia, resolution: Resolution) {
         self.pending_media = None;
-        let (media_info, source) = match resolution {
-            Resolution::Resolved { media, source } => (media, Some(source)),
-            Resolution::Refused(media) => (media, None),
-            Resolution::TokenExpired { media, body } => {
-                self.outbox
-                    .push(QueueNotifyEvent::ToSession(Self::content_server_refusal(
-                        401, &body,
-                    )));
-                self.pending_media = Some(named);
-                (media, None)
-            }
-        };
+        let (media_info, source) =
+            match resolution {
+                Resolution::Resolved { media, source } => (media, Some(source)),
+                Resolution::Refused { media, by_server } => {
+                    if let Some(refusal) = by_server {
+                        self.outbox.push(QueueNotifyEvent::ToSession(
+                            Self::content_server_refusal(refusal.status, &refusal.body),
+                        ));
+                    }
+                    (media, None)
+                }
+                Resolution::TokenExpired { media, body } => {
+                    self.outbox
+                        .push(QueueNotifyEvent::ToSession(Self::content_server_refusal(
+                            401, &body,
+                        )));
+                    self.pending_media = Some(named);
+                    (media, None)
+                }
+            };
         self.outbox.push(QueueNotifyEvent::SetMedia {
             media_info,
             source,
