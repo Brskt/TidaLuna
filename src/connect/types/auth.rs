@@ -26,6 +26,8 @@ pub(crate) struct AuthInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OAuthServerInfo {
+    /// Unread by the receiver: it may be absent.
+    #[serde(default)]
     pub server_url: String,
     pub auth_info: OAuthAuthInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,12 +49,17 @@ pub(crate) struct OAuthAuthInfo {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OAuthParameters {
     pub access_token: String,
+    /// TIDAL's iOS app sends none, and the receiver never refreshes a peer's token.
+    #[serde(default)]
     pub refresh_token: String,
 }
 
+/// Unread by the receiver: either may be absent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) struct OAuthFormParameters {
+    #[serde(default)]
     pub grant_type: String,
+    #[serde(default)]
     pub scope: String,
 }
