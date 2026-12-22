@@ -98,6 +98,16 @@ export interface ReceiverMediaChangedPayload {
     stream?: ReceiverStream | null;
 }
 
+/** A cast to this PC, from a phone or a tablet. */
+export interface ShownCast {
+    /** Handed back to `connect.receiver.end_cast`, which ends this cast alone. */
+    id: number;
+    /** The device's own name, null while unknown and for a device that gives none. Network text. */
+    name: string | null;
+    /** The device's `uniqueKey` in `user.clients`, given while `name` is null, for this account's alone. */
+    device: string | null;
+}
+
 export interface ConnectStateSnapshot {
     devices?: MdnsDevice[];
     session?: {
@@ -110,6 +120,7 @@ export interface ConnectStateSnapshot {
     playerStatus?: PlayerStatusChangedPayload;
     isConnected?: boolean;
     receiverActive?: boolean;
+    cast?: ShownCast | null;
     /** The level Rust plays, which `connect.receiver.volume_changed`/`mute_changed` also carry. */
     outputLevel?: OutputLevelReport;
 }

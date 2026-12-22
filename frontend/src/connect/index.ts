@@ -8,6 +8,7 @@ import { invokeIpc, onIpcEvent } from "../ipc";
 import { isStoreNotPublished } from "../../plugins/lib/src/redux/storeNotPublished";
 import { storePublished } from "../store-published";
 import { isOutputLevelReport, mirrorRustLevel } from "../volume";
+import { showCast } from "./cast-indicator";
 import { handleReceiverMediaChanged } from "./middleware";
 import { releaseReceiverModes, showReceiverModes } from "./modes";
 import type {
@@ -166,6 +167,12 @@ export async function setupConnectEventListeners(store: Store, published: () => 
         releaseReceiverModes(store);
     });
 
+    // The push carries no cast: the state read back always holds the latest.
+    onIpcEvent("connect.receiver.cast_changed", async () => {
+        const state = await readStateSnapshot();
+        if (state) showCast(store, state.cast ?? null);
+    });
+
     // Rust applies a controller's volume and mute itself: the receiver plays with or without a
     // page. These relays only mirror it into TIDAL's store, adopted first (`mirrorRustLevel`) and
     // never echoed back. A move no store saw is caught up at page load (`resyncOutputLevel`).
@@ -186,7 +193,10 @@ export async function setupConnectEventListeners(store: Store, published: () => 
             await published();
         }
         const state = await readStateSnapshot();
-        if (state) applyStateSnapshot(store, state, snapshotConnected);
+        if (state) {
+            showCast(store, state.cast ?? null);
+            applyStateSnapshot(store, state, snapshotConnected);
+        }
     } catch (e) {
         console.error("[connect] state snapshot not applied:", e);
     }
