@@ -108,9 +108,16 @@ export async function handleReceiverMediaChanged(
     }
 }
 
+// How the uid of a queue element made for a cast's track starts.
+const CAST_UID = "pq_cast_";
+
+/** Whether the current item of this page's play queue is a cast's track. */
+export const isCastQueue = (queue: { currentIndex: number; elements: { uid?: string }[] } | undefined): boolean =>
+    queue?.elements[queue.currentIndex]?.uid?.startsWith(CAST_UID) === true;
+
 /**
  * Make the receiver's track this page's play queue, as TIDAL's own receiver does for a
- * controller's track (`handleRemotePlaybackMediaChanged`: one element, `pq_0`). TIDAL loads it
+ * controller's track (`handleRemotePlaybackMediaChanged`: one element). TIDAL loads it
  * without playing and Rust settles that load as the cast's track: after the cast, a Play resumes
  * it where the cast left it.
  */
@@ -118,7 +125,10 @@ function castTrackBecomesQueue(store: Store, mediaItemId: unknown): void {
     // TIDAL's own element for an item of no known source. `originalSource` too: left to the
     // reducer, it keeps the queue from before the cast, which a wrap at the queue's end with
     // repeat on, or shuffle turned off, would bring back.
-    const element = { context: { type: "UNKNOWN" }, mediaItemId, priority: "priority_none", uid: "pq_0" };
+    //
+    // A random uid: TIDAL restores its queue at launch, and the end of an earlier track under the same
+    // uid passes for this one's, which pauses it or starts the autoplay mix.
+    const element = { context: { type: "UNKNOWN" }, mediaItemId, priority: "priority_none", uid: `${CAST_UID}${crypto.randomUUID()}` };
     store.dispatch({
         type: "playQueue/RESET",
         payload: { currentIndex: 0, elements: [element], originalSource: [element] },

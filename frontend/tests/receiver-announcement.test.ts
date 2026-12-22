@@ -74,7 +74,7 @@ const element = (mediaItemId: number) => ({
 	context: { type: "UNKNOWN" },
 	mediaItemId,
 	priority: "priority_none",
-	uid: "pq_0",
+	uid: expect.stringMatching(/^pq_cast_/),
 });
 
 test("the receiver's track becomes this page's play queue, as TIDAL's receiver makes it", async () => {

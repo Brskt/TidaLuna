@@ -14,8 +14,8 @@ import { createTidalConnectController, createRemoteDesktopController, setupConne
 import { createNativePlayerComponent, intentOfTrackList, moveOf, pickOf, PRELOAD_ITEM, unloadBeforeNext } from "./controllers/player";
 import { sdkPlayer, startSdkPlayer } from "./sdk-player";
 import type { LoadRefusal, TrackListPayload } from "./controllers/player";
+import { followCastQueue, isCastQueue } from "./connect/middleware";
 import { shownCast } from "./connect/cast-indicator";
-import { followCastQueue } from "./connect/middleware";
 import { castShowsModes } from "./connect/modes";
 import { updatePlaybackState } from "./controllers/mediasession";
 import { proxySetPlaying, proxySetTime, proxySetDuration, proxyReset, proxyIdle, proxyFail, proxyEnded, isSelfLoad } from "./audio-proxy";
@@ -132,6 +132,9 @@ let _mediaFormatResolvers: Array<(data: any) => void> = [];
     _mediaFormatResolvers = [];
 };
 
+// Whether the last track to end was a cast's. This page's queue misses a cast's track whose lookup failed.
+let castCompleted = false;
+
 window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
     if (!Array.isArray(events)) return;
     const bridge = window.NativePlayerComponent;
@@ -211,6 +214,7 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
             (window as any).__TL_PLAYING__ = playing;
             updatePlaybackState(playing);
             if (event.v === "completed") {
+                castCompleted = !!event.cast;
                 // `cast`: a TIDAL Connect controller owns the player, so the track that ended
                 // is one this queue never chose, and the controller has its next already.
                 // `_selfLoad` cannot say so: it names the last load THIS page issued.
@@ -487,6 +491,15 @@ const init = async () => {
             if (clipActive()) return;
             if (!isSelfLoad()) (window.NativePlayerComponent as any)?.setDesiredPlayback?.(false);
         });
+        // The mix TIDAL starts at the end of its queue. After a cast's track the controller says what comes
+        // next, and the mix would take the page away from the cast. This PC's own queue keeps its mix, even
+        // with a device connected.
+        add(
+            "mix/PLAY_MIX",
+            (p: { isAutoPlay?: boolean } | undefined) =>
+                p?.isAutoPlay === true && shownCast() !== null && (castCompleted || isCastQueue(store.getState().playQueue)),
+            bridgeHooks.put,
+        );
         // TIDAL puts this at the start of every load it begins (its pick, its Play on a stopped transport),
         // naming the product, and the SDK's own retries of a request put nothing: the one signal that the
         // listener asked for the product again. A product this page refused is then asked for once more.
