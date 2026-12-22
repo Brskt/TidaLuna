@@ -4,7 +4,7 @@
 
 use super::{PlayAction, decide_play};
 use crate::player::thread::harness::{
-    Callback, driven, fault_flag, harness, last_state, local_stop,
+    Callback, driven, fault_flag, harness, last_state, load_req, local_stop,
 };
 use crate::player::thread::{DecodeCommand, DecodeEvent};
 use crate::player::{DeviceErrorKind, PlaybackState, PlayerCommand, PlayerEvent};
@@ -425,10 +425,9 @@ fn a_seek_queued_behind_a_load_persists_nothing() {
     );
 }
 
-/// A fatal decode error nulled the sender while a newer load is still fetching. The IPC handler
-/// flushed the seek target to the frontend before the thread ever saw it, and that load's own
-/// `handle_load` overwrites the queued target before any decoder reads it: the queue cannot be
-/// what answers. The counter is set apart from the target, keeping the answer from being a constant.
+/// No decoder, and a load handled but not settled yet. The target waits for a respawn that skips
+/// `handle_load`, and cannot be what answers. The counter is set apart from the target, keeping
+/// the answer from being a constant.
 #[test]
 fn a_seek_queued_behind_a_load_answers_the_played_position() {
     let mut h = harness();
@@ -458,7 +457,28 @@ fn a_seek_queued_behind_a_load_answers_the_played_position() {
     assert_eq!(
         positions,
         vec![30.0],
-        "answering with the queued target would confirm a jump the incoming load discards"
+        "answering with the queued target would confirm a jump no decoder made"
+    );
+}
+
+/// A click on the bar reaches the thread ahead of the `Load` it is for, with the outgoing track's
+/// pipeline still up: seeking that one would lose the click without a word.
+#[tokio::test]
+async fn a_seek_made_while_a_load_fetches_opens_that_load_there() {
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let mut h = harness();
+    let load_gen = crate::player::begin_load(crate::player::LoadOrigin::Local);
+    h.player.handle_load_started(load_gen);
+
+    h.player.handle_seek(120.0);
+    h.player.handle_load(load_req(2, "track-2"), false);
+
+    assert!(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PlayerEvent::StartPosition(at, _) if *at == 120.0))
     );
 }
 

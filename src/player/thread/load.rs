@@ -15,6 +15,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 
+/// A load on its way to `handle_load`. A seek made meanwhile is for its track: the live pipeline
+/// still holds the outgoing one.
+pub(super) struct AwaitedLoad {
+    pub(super) generation: u32,
+    pub(super) seek: Option<f64>,
+}
+
 /// Apply a `LoadSettled` for `generation`: clear `loading_gen` and any play
 /// deferred on it. Gen-matched: a stale settle cannot clear a newer load.
 pub(super) fn settle_load(
@@ -183,7 +190,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             id: track_id.clone(),
             format: format.clone(),
         }));
-        self.pending_resume_seek = self.resolve_resume_policy(resume_policy, &track_id);
+        // A seek made while this load fetched is newer than whatever its policy says.
+        let sought = self
+            .awaited_load
+            .take_if(|load| load.generation == load_gen)
+            .and_then(|load| load.seek);
+        self.pending_resume_seek =
+            sought.or_else(|| self.resolve_resume_policy(resume_policy, &track_id));
         self.current_seq = event_seq;
         #[cfg(target_os = "windows")]
         {
@@ -249,11 +262,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // A queued user seek carries the track it was issued against, which is what lets
             // it survive the re-arm of that same track: outliving the load it waits for is
             // its whole purpose.
-            if !queued_seek_survives(
-                self.user_seek_override.as_ref().map(|(id, _)| id.as_str()),
-                &track_id,
-                resume_policy,
-            ) {
+            if sought.is_some()
+                || !queued_seek_survives(
+                    self.user_seek_override.as_ref().map(|(id, _)| id.as_str()),
+                    &track_id,
+                    resume_policy,
+                )
+            {
                 self.user_seek_override = None;
             }
             // A new load means the prior stop was a track change, not a real stop:
@@ -578,10 +593,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // racing an IPC load) must not regress loading_gen past a newer load/stop.
         if generation == current_gen() {
             self.loading_gen = Some(generation);
+            self.awaited_load = Some(AwaitedLoad {
+                generation,
+                seek: None,
+            });
         }
     }
 
     pub(super) fn handle_load_settled(&mut self, generation: u32) {
+        // A `Load` is sent before its settle: one still awaited here failed or was dropped.
+        self.awaited_load
+            .take_if(|load| load.generation == generation);
         let (loading_gen, pending_play) =
             settle_load(self.loading_gen, self.pending_play, generation);
         self.loading_gen = loading_gen;

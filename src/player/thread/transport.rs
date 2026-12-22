@@ -591,6 +591,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         self.pending_resume_seek = None;
 
+        // A load superseded by a stop or a newer one has lost the current generation.
+        let awaited = self.awaited_load.as_mut();
+        if let Some(load) = awaited.filter(|load| load.generation == crate::player::current_gen()) {
+            load.seek = Some(latest_time);
+            (self.callback)(PlayerEvent::TimeUpdate(latest_time, self.current_seq));
+            crate::vprintln!("[SEEK]   kept for the load under way");
+            return;
+        }
+
         #[cfg(target_os = "windows")]
         {
             if self.is_asio_mode {

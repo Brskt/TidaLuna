@@ -192,6 +192,8 @@ pub(super) struct PlayerThread<F> {
     // LoadSettled/handle_stop). The signal that a no-track play should defer
     // (a load is coming) rather than re-arm the retained source.
     loading_gen: Option<u32>,
+    // The load announced and not handled yet, with the latest seek made while it fetches.
+    awaited_load: Option<load::AwaitedLoad>,
     current_duration: f64,
     /// Crossfade overlap in seconds, zero when the feature is off. Consulted by
     /// the arming check in `poll_playback` on every tick: a change takes effect
@@ -456,6 +458,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             orphaned: false,
             pending_play: None,
             loading_gen: None,
+            awaited_load: None,
             current_duration: 0.0,
             crossfade_secs,
             cpal_xfade: None,
