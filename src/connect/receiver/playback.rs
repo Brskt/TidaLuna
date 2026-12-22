@@ -290,12 +290,15 @@ impl PlaybackController {
         if !self.hears(from) {
             return;
         }
+        // A move under a pause is a seek's answer: no later tick would carry a throttled one.
+        let moved_paused =
+            self.play_state == PbPlayState::Paused && progress_ms != self.last_progress_ms;
         self.last_progress_ms = progress_ms;
         if duration_ms > 0 {
             self.current_duration_ms = duration_ms;
         }
         // Throttle progress sent to the session to at most one per second
-        if self.last_progress_sent.elapsed() >= std::time::Duration::from_secs(1) {
+        if moved_paused || self.last_progress_sent.elapsed() >= std::time::Duration::from_secs(1) {
             self.last_progress_sent = std::time::Instant::now();
             self.notify_player_status();
         }

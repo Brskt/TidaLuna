@@ -45,6 +45,50 @@ export const sdkNativeActive = (host: Host = capturedHost()): boolean | null => 
 	return session === null ? null : session.activePlayer?.name === "nativePlayer";
 };
 
+type NativeSdkPlayer = {
+	currentStreamingSessionId?: unknown;
+	startAssetPosition?: number;
+	playbackState?: unknown;
+	hasStarted(): boolean;
+	seek(time: number): Promise<void>;
+};
+
+const seeksAhead = new WeakSet<object>();
+let saidSeeksHeld = false;
+
+/**
+ * Sends at once the seeks the SDK's native player would hold until a later `active`, all replayed then:
+ * it holds them while its own `play()` has not run on the load, as under a cast or for a restored
+ * track. A seek `send` refuses is left to the SDK.
+ */
+export function sendSeeksAhead(send: (time: number) => boolean, askedToPlay: () => boolean, host: Host = capturedHost()): void {
+	const active = findCaptured(host, isSdkSession)?.activePlayer;
+	const player = active as unknown as NativeSdkPlayer | undefined;
+	if (active?.name !== "nativePlayer" || typeof player?.hasStarted !== "function" || typeof player.seek !== "function") {
+		if (!saidSeeksHeld) console.warn("[luna:sdk-player] the SDK's native player was not found: a seek made while paused can wait for the next play");
+		saidSeeksHeld = true;
+		return;
+	}
+	if (seeksAhead.has(player)) return;
+	seeksAhead.add(player);
+	const seek = player.seek;
+	// The session a seek was sent ahead for, and the one whose load() has asked for its start position.
+	let moved: unknown;
+	let opened: unknown;
+	player.seek = function (this: NativeSdkPlayer, time: number) {
+		const session = this.currentStreamingSessionId;
+		// Its load() asks for its start position as the first `active` lands. That request is older than
+		// any seek sent ahead: dropped after one, and at a play neither the SDK nor this page asked for.
+		if (opened !== session && this.startAssetPosition && time === this.startAssetPosition && this.playbackState === "PLAYING") {
+			opened = session;
+			if (moved === session || !(this.hasStarted() || askedToPlay())) return Promise.resolve();
+		}
+		if (session === undefined || this.hasStarted() || !send(time)) return seek.call(this, time);
+		moved = session;
+		return Promise.resolve();
+	};
+}
+
 let sdk: SdkPlayer | null = null;
 
 /** The SDK's API, looked for again until it is found (a chunk can evaluate after the first look). */

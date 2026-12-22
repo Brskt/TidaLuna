@@ -6,6 +6,8 @@ import type { AudioDevice } from "../types";
 import { productOfStream, replayGainsOf } from "../sdk-playbackinfo";
 import { factorsOf } from "../loudness";
 import { playRoute } from "../play-intent";
+import { sendSeeksAhead } from "../sdk-player";
+import { refusalStands } from "../refuse-playback";
 
 export type TrackListPayload = { position?: number | string; context?: { id?: unknown; type?: string; isAutoPlay?: boolean } } | undefined;
 
@@ -353,6 +355,12 @@ export const createNativePlayerComponent = () => {
             },
             load: (url: string, streamFormat: string, encryptionKey: string = "") => {
                 sendDbgIpc("SDK->load", streamFormat);
+                // A refused load has no seek of its own: Rust's track is the cast's or the one before.
+                sendSeeksAhead((time) => {
+                    if (loadRefused || refusalStands()) return false;
+                    player.seek(time);
+                    return true;
+                }, () => desiredPlaying === true);
                 // Echo of the current track: skip the reload. !isSelfLoad() because
                 // self-loads bypass this delegate, leaving loadedUrl/loadedFmt stale.
                 if (pendingStop && !isSelfLoad() && url === loadedUrl && streamFormat === loadedFmt) {

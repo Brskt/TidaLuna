@@ -44,6 +44,7 @@ mock.module("../plugins/lib/src/redux/store", () => ({
 // the way `NativePlayer.unloadPreloadedMediaProduct` does, through the delegate.
 mock.module("../src/sdk-player", () => ({
 	sdkNativeActive: () => null,
+	sendSeeksAhead: () => {},
 	startSdkPlayer: async () => {},
 	sdkPlayer: () =>
 		sdkAvailable
