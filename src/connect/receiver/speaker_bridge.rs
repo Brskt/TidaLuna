@@ -70,6 +70,11 @@ pub(crate) enum BridgeEvent {
     /// A `ModeToggle` from this host's buttons while the controller casts. The loop makes it as the
     /// phone's own request.
     ModeToggle(crate::connect::receiver::queue::ModeToggle),
+    /// The listener takes the player back from the cast the page shows as `id`. A cast started
+    /// since has another id, and goes on.
+    EndCast {
+        id: u64,
+    },
 }
 
 impl BridgeEvent {
@@ -84,6 +89,7 @@ impl BridgeEvent {
             Self::DurationMeasured { .. } => "DurationMeasured",
             Self::LocalLoad(_) => "LocalLoad",
             Self::ModeToggle(_) => "ModeToggle",
+            Self::EndCast { .. } => "EndCast",
         }
     }
 }

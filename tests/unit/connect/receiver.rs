@@ -501,6 +501,26 @@ async fn a_suspended_session_takes_its_phones_commands_again_once_resumed() {
     );
 }
 
+/// Another phone can have taken over since the page showed the cast it asks to end.
+#[tokio::test]
+async fn an_end_asked_from_this_pc_reaches_the_cast_it_names_alone() {
+    let _serialised = crate::connect::bridge::tests::BRIDGE_TESTS.lock().await;
+    let mut pair = two_sockets(ConnectHttp::production()).await;
+    crate::connect::bridge::set_active(Some(pair._bridge_tx.clone()));
+    pair.phone_starts_a_session().await;
+    let shown = pair.receiver.cast().expect("no cast shown");
+
+    assert!(crate::connect::bridge::route_end_cast(shown.id - 1));
+    let spared = heard_on(&mut pair.phone, Duration::from_millis(500)).await;
+    assert!(crate::connect::bridge::route_end_cast(shown.id));
+    let ended = heard_on(&mut pair.phone, Duration::from_millis(500)).await;
+    crate::connect::bridge::set_active(None);
+    pair.receiver.shutdown(SHUTDOWN_DEADLINE).await;
+
+    assert!(spared.is_empty(), "ended by another cast's id: {spared:?}");
+    assert_eq!(command_of(&ended[0]), "notifySessionEnded");
+}
+
 /// What a receiver of two connected sockets hands a test: both wires, and the senders that keep
 /// the receiver and its bridge alive.
 struct Pair {

@@ -45,6 +45,7 @@ fn dispatch_fire_and_forget(msg: &IpcMessage) -> Dispatched {
         "receiver.set_always_on" => receiver::set_always_on(msg),
         "receiver.toggle_shuffle" => receiver::toggle_mode(ModeToggle::Shuffle),
         "receiver.cycle_repeat" => receiver::toggle_mode(ModeToggle::Repeat),
+        "receiver.end_cast" => receiver::end_cast(msg),
         _ => return Dispatched::Unknown,
     }
     Dispatched::Handled

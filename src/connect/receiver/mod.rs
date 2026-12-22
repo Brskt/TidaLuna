@@ -332,6 +332,13 @@ async fn routing_loop(
                         crate::vprintln!("[connect::bridge] <- ModeToggle {:?}", toggle);
                         queue_mgr.toggle_mode(toggle).await;
                     }
+                    BridgeEvent::EndCast { id } => {
+                        let shown = board.shows(id);
+                        crate::vprintln!("[connect::bridge] <- EndCast {} (shown: {})", id, shown);
+                        if shown {
+                            session_mgr.end_from_host();
+                        }
+                    }
                     BridgeEvent::LocalLoad(load) => {
                         // Answered before anything is selected or stepped. The receiver's load of
                         // the new track mints once the turn settles; the answer reaches the

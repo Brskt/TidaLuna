@@ -320,6 +320,19 @@ impl ReceiverSession {
         }
     }
 
+    /// Ends the live session because this PC takes its player back. Over, not suspended: its phones
+    /// are told and closed as by a new session, and none can resume it.
+    pub fn end_from_host(&mut self) {
+        let Some(notice) = self.live().map(|id| session_ended_notice(id, false)) else {
+            return;
+        };
+        let members = self.members();
+        self.handle_session_ended(false);
+        for socket_id in members {
+            self.tell_ended(socket_id, &notice, true);
+        }
+    }
+
     /// `notice` to `socket_id`, then, with `close`, the socket closed behind it, as TIDAL's
     /// receiver does (`notifyEndedAndClose`).
     fn tell_ended(&self, socket_id: u32, notice: &serde_json::Value, close: bool) {

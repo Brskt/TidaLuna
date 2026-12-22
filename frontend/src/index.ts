@@ -14,6 +14,7 @@ import { createTidalConnectController, createRemoteDesktopController, setupConne
 import { createNativePlayerComponent, intentOfTrackList, moveOf, pickOf, PRELOAD_ITEM, unloadBeforeNext } from "./controllers/player";
 import { sdkPlayer, startSdkPlayer } from "./sdk-player";
 import type { LoadRefusal, TrackListPayload } from "./controllers/player";
+import { shownCast } from "./connect/cast-indicator";
 import { followCastQueue } from "./connect/middleware";
 import { castShowsModes } from "./connect/modes";
 import { updatePlaybackState } from "./controllers/mediasession";
@@ -475,6 +476,12 @@ const init = async () => {
             if (!castShowsModes()) return;
             sendIpc("connect.receiver.cycle_repeat");
             return true;
+        });
+        // TIDAL dispatches this for one thing, a click on a row of its sound outputs, even on a System
+        // Default already in use, which sends Rust no device. It ends the cast shown; the click goes on.
+        add("remotePlayback/DISCONNECT_ALL_DEVICES", () => {
+            const cast = shownCast();
+            if (cast) sendIpc("connect.receiver.end_cast", cast.id);
         });
         add("playbackControls/PAUSE", () => {
             if (clipActive()) return;

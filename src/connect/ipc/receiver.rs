@@ -132,6 +132,18 @@ pub(super) fn toggle_mode(toggle: crate::connect::receiver::queue::ModeToggle) {
     }
 }
 
+/// The listener picked a sound output while the page showed a cast: that cast ends.
+pub(super) fn end_cast(msg: &IpcMessage) {
+    let taken = msg
+        .args
+        .first()
+        .and_then(|v| v.as_u64())
+        .is_some_and(crate::connect::bridge::route_end_cast);
+    if !taken {
+        crate::vprintln!("[connect::ipc] No cast ended from the page: no id, or no receiver");
+    }
+}
+
 pub(super) fn set_always_on(msg: &IpcMessage) {
     let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(true);
     set_receiver_enabled(enabled);

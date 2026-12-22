@@ -128,6 +128,12 @@ pub(crate) fn route_mode_toggle(toggle: crate::connect::receiver::queue::ModeTog
     route_request(BridgeEvent::ModeToggle(toggle))
 }
 
+/// Ask the receiver's routing loop to end the cast the page shows as `id`. `false` when no loop can
+/// take it, as for a `ModeToggle`.
+pub(crate) fn route_end_cast(id: u64) -> bool {
+    route_request(BridgeEvent::EndCast { id })
+}
+
 /// A request takes a place only while half the queue stays free: a burst of them, which a plugin
 /// can send at any rate, always leaves the player's own events room, an end among them.
 fn route_request(request: BridgeEvent) -> bool {
