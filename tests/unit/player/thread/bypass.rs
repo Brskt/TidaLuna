@@ -1,7 +1,5 @@
 //! Tests for `src/player/thread/bypass/` (the queued seek and the settles in `mod.rs`, the two
-//! backends in `exclusive.rs` and `asio.rs`), attached to its `mod.rs` by `#[path]`. The player
-//! of the shared `harness` fixture also drives `poll_playback`, which lives in the sibling
-//! `playback` module.
+//! backends in `exclusive.rs` and `asio.rs`), attached to its `mod.rs` by `#[path]`.
 
 #[cfg(target_os = "windows")]
 use super::BypassStart;
@@ -13,8 +11,6 @@ use super::seek_ack_is_current;
 use super::verdict_names_current_stream;
 #[cfg(target_os = "windows")]
 use crate::player::asio::host::{AsioEvent, AsioHandle};
-#[cfg(target_os = "windows")]
-use crate::player::thread::DecodeEvent;
 #[cfg(target_os = "windows")]
 use crate::player::thread::harness::{Harness, Spy, harness, last_state, load_req, load_req_of};
 #[cfg(target_os = "windows")]
@@ -452,7 +448,7 @@ fn a_dropped_queued_seek_still_answers_with_the_backend_position() {
 }
 
 /// The whole chain a queued seek has to survive, which nothing exercised in one piece: a
-/// parked switch, the shared fallback, a refusal, the reap, and the backend that spends it.
+/// parked switch, the shared fallback, the reap, and the backend that spends it.
 #[cfg(target_os = "windows")]
 #[test]
 fn a_queued_seek_survives_a_parked_switch_through_the_reap() {
@@ -482,22 +478,6 @@ fn a_queued_seek_survives_a_parked_switch_through_the_reap() {
     if let Some(queued) = h.player.take_user_seek_override() {
         h.player.pending_resume_seek = Some(queued);
     }
-    h.player.pre_seek_pos = h.player.pending_resume_seek;
-
-    // The reader refuses it: the buffer has not reached 45s yet.
-    h.decode_events
-        .send(DecodeEvent::SeekComplete {
-            gen_id: h.player.seek_ack_gen,
-            position: 0.0,
-            refused: true,
-        })
-        .unwrap();
-    h.player.poll_playback();
-    assert_eq!(
-        h.player.pending_resume_seek,
-        Some(45.0),
-        "a refusal retires the marker, never the intent: another backend can still serve it"
-    );
 
     h.player.asio_teardown = Some(std::thread::spawn(|| {}));
     while !h.player.asio_teardown.as_ref().unwrap().is_finished() {
@@ -513,7 +493,7 @@ fn a_queued_seek_survives_a_parked_switch_through_the_reap() {
     assert_eq!(
         h.player.take_start_position(),
         Some(45.0),
-        "the seek the listener asked for outlived the fallback, the refusal and the reap"
+        "the seek the listener asked for outlived the fallback and the reap"
     );
 }
 

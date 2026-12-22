@@ -36,10 +36,6 @@ use super::wasapi;
 #[cfg(target_os = "windows")]
 use wasapi::ExclusiveHandle;
 
-/// Maximum difference (seconds) between a pre-seeked position and a seek
-/// target for the pre-seek to be considered "close enough" to skip.
-const PRE_SEEK_TOLERANCE: f64 = 2.0;
-
 /// How long exclusive output stays paused before the device is released back to
 /// other apps. A short pause/resume within this window keeps the device (instant
 /// resume, no DAC pop); a sustained pause frees it. TIDAL has no stop button, so
@@ -253,7 +249,6 @@ pub(super) struct PlayerThread<F> {
     // drop it: nothing said which track it belonged to.
     #[cfg(target_os = "windows")]
     user_seek_override: Option<(String, f64)>,
-    pre_seek_pos: Option<f64>,
     allow_startup_auto_resume: bool,
     // Device
     current_device_id: Option<String>,
@@ -363,6 +358,9 @@ pub(super) struct PlayerThread<F> {
     // Seek state
     seeking: bool,
     seek_target: Option<f64>,
+    /// Target of a load's or rebuild's unanswered decoder seek: the position until the answer,
+    /// which its Resume waits for.
+    reposition: Option<f64>,
     /// Identity of the currently pinned seek, shared by all three backends and echoed back
     /// on settlement. Monotonic, never reset. Distinct from the cpal `SeekEpoch` and
     /// `asio::flush_gen`, which drive ring drains and mean something else entirely.
@@ -480,7 +478,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             pending_resume_seek: None,
             #[cfg(target_os = "windows")]
             user_seek_override: None,
-            pre_seek_pos: None,
             allow_startup_auto_resume: true,
             current_device_id: None,
             current_output_name: None,
@@ -543,6 +540,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             pending_unmute: false,
             seeking: false,
             seek_target: None,
+            reposition: None,
             seek_ack_gen: 0,
             last_seek_emit: None,
             seek_wall_start: None,
@@ -695,7 +693,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // error turns a 250ms poll into a busy-spin. `Player` holds a sender for its
             // whole life: Disconnected means the player is gone and this thread is done.
             // Same split `ControlCtx::run` already makes on its own `cmd_rx`.
-            let timeout = if self.seeking {
+            let timeout = if self.seeking || self.reposition.is_some() {
                 Duration::from_millis(1)
             } else {
                 Duration::from_millis(250)

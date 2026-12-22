@@ -2,7 +2,7 @@ use super::crossfade::IncomingFailure;
 use super::output::{
     STREAM_ERR_DEFAULT_GONE, STREAM_ERR_DEVICE_LOST, STREAM_ERR_NONE, STREAM_ERR_UNKNOWN,
 };
-use super::{DecodeEvent, PlayerThread};
+use super::{DecodeCommand, DecodeEvent, PlayerThread};
 use crate::player::{DeviceErrorKind, MediaErrorCode, PlaybackState, PlayerEvent, format_ms};
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::mpsc;
@@ -108,10 +108,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         );
     }
 
-    /// Position to report or rebuild at: the pending seek target while a seek is in
-    /// flight (played_samples isn't rebased until SeekComplete), else the played position.
+    /// Position to report or rebuild at: the target of an unanswered seek or reposition
+    /// (played_samples isn't rebased until SeekComplete), else the played position.
     pub(super) fn effective_position(&self) -> f64 {
         self.seek_target
+            .or(self.reposition)
             .unwrap_or_else(|| self.played_position_secs())
     }
 
@@ -234,16 +235,23 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         // Finished arms it once nothing is left to decode. The mute freezes the
                         // played count the drain check reads, which would take this for the end.
                         self.pending_complete = false;
-                        // Ring accounting, not position: this wants where decode stands now,
-                        // not `position`. Only an accepted seek flushed the ring and rebased
-                        // the decoder onto the landing point. A refusal moved nothing, and
-                        // rebasing on a decoder a whole ring ahead teleports the played count.
-                        if !refused {
+                        // Ring accounting: where decode stands now, not `position`. An accepted
+                        // seek flushed the ring onto its landing, and a held decoder pushed nothing.
+                        // Any other refusal leaves decode a ring ahead: rebasing there teleports.
+                        let repositioned = self.reposition.take().is_some();
+                        if !refused || repositioned {
                             self.played_samples
                                 .store(self.decoded_samples.load(Relaxed), Relaxed);
                         }
                         if let Some(ref m) = self.cpal_muted {
                             m.store(false, Relaxed);
+                        }
+                        // After the rebase above: the decoder pushes only once resumed.
+                        if repositioned
+                            && self.is_playing
+                            && let Some(ref tx) = self.decode_cmd_tx
+                        {
+                            let _ = tx.send(DecodeCommand::Resume);
                         }
                         if self.seeking {
                             self.seeking = false;
@@ -289,16 +297,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             // early there, leaving the target handle_seek announced on screen
                             // until playback resumes.
                             (self.callback)(PlayerEvent::TimeUpdate(settled, self.current_seq));
-                        } else if refused {
-                            // A load-time pre-seek never arms the pin; its answer lands here.
-                            // The marker was a bet placed when that seek was sent, and a refusal
-                            // means nothing reached it. Left standing, it lets the follow-up seek
-                            // skip its own dispatch and persist a position never played.
-                            self.pre_seek_pos = None;
-                        } else {
-                            // Accepted: the marker becomes where the reader actually landed, which
-                            // is the figure the skip decision has to compare a later seek against.
-                            self.pre_seek_pos = Some(position);
+                        } else if repositioned && self.settled_state() == PlaybackState::Paused {
+                            // A pause announced the target, and no paused tick would correct it.
+                            // A load nobody paused stays silent: the SDK holds its own position.
+                            (self.callback)(PlayerEvent::TimeUpdate(
+                                self.played_position_secs(),
+                                self.current_seq,
+                            ));
                         }
                     }
                     DecodeEvent::NetworkStalled => {

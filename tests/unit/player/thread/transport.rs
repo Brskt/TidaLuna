@@ -279,38 +279,54 @@ fn stopping_the_decoder_retires_its_reader() {
     );
 }
 
-/// A pre-seek the reader refused moved nothing. Announcing the request at play time named a
-/// position playback never reached, and only the next periodic tick took it back.
+/// A decoder resumed before its answer is read runs on, and a played count rebased there leads
+/// the audio for the whole track.
 #[test]
-fn a_refused_pre_seek_is_not_announced_as_the_start_position() {
+fn a_repositioned_decoder_is_resumed_only_by_its_answer() {
     let mut h = harness();
-    h.player.is_playing = false;
-    // What a load leaves behind once it has dispatched its pre-seek.
-    h.player.pending_resume_seek = Some(45.0);
-    h.player.pre_seek_pos = Some(45.0);
+    let (tx, rx) = mpsc::channel();
+    h.player.decode_cmd_tx = Some(tx);
+    h.player.is_playing = true;
+
+    h.player.send_reposition(60.0);
+    h.player.start_playback();
+    assert!(matches!(rx.try_recv(), Ok(DecodeCommand::Seek(..))));
+    assert!(rx.try_recv().is_err(), "resumed ahead of the answer");
 
     h.decode_events
         .send(DecodeEvent::SeekComplete {
             gen_id: h.player.seek_ack_gen,
-            position: 0.0,
-            refused: true,
+            position: 60.0,
+            refused: false,
         })
         .unwrap();
     h.player.poll_playback();
+    assert!(matches!(rx.try_recv(), Ok(DecodeCommand::Resume)));
+}
+
+/// An output change before the answer must not restart the track at 0, nor may one that fails:
+/// with the decoder gone, the next Play rebuilds from what the player still holds.
+#[test]
+fn an_unanswered_reposition_survives_a_refused_rebuild() {
+    let mut h = harness();
+    h.player.is_playing = false;
+    h.player.sample_rate = 1;
+    h.player.channels = 1;
+    h.player.current_buffer = Some(crate::player::buffer::RamBuffer::from_complete(vec![0; 16]));
+    h.player.current_device_id = Some("Speakers (Gone DAC)".to_string());
+
+    h.player.send_reposition(90.0);
     assert_eq!(
-        h.player.pre_seek_pos, None,
-        "the refusal retires the marker"
+        h.player.effective_position(),
+        90.0,
+        "what a rebuild opens at"
     );
+    h.player.recover_audio_device();
 
-    h.player.handle_play();
-
-    assert!(
-        !h.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, PlayerEvent::TimeUpdate(t, _) if (*t - 45.0).abs() < 0.01)),
-        "45s was asked for and refused; the decoder never went there"
+    assert_eq!(
+        h.player.effective_position(),
+        90.0,
+        "what the next Play opens at"
     );
 }
 

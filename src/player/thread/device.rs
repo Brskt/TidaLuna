@@ -1,6 +1,6 @@
+use super::PlayerThread;
 use super::decode::{DecodeThreadConfig, spawn_decode_thread};
 use super::output::open_output_stream;
-use super::{DecodeCommand, PlayerThread};
 #[cfg(target_os = "windows")]
 use crate::player::MediaErrorCode;
 use crate::player::buffer::RamBuffer;
@@ -714,8 +714,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         was_seeking: bool,
     ) -> Result<(), Refused> {
         let was_playing = self.is_playing;
-        // Before the open replaces the counter: a refused one answers its seek with this.
-        let heard = self.played_position_secs();
+        // Read before stop_decode() drops an unanswered reposition, and before the open replaces
+        // the counter: a refused rebuild keeps this position and answers its seek with it.
+        let heard = self
+            .reposition
+            .unwrap_or_else(|| self.played_position_secs());
         self.stop_decode();
         self.cpal_stream = None;
         // After the drop, which joins cpal's thread: nothing writes the old flag past this.
@@ -723,9 +726,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         match self.current_buffer.clone() {
             Some(buffer) => self
                 .rebuild_pipeline_on_device(buffer, was_playing, was_seeking, position, by)
-                .map_err(|kind| Refused {
-                    kind,
-                    unanswered_seek: (was_seeking && !by.reports_failure()).then_some(heard),
+                .map_err(|kind| {
+                    // No decoder is left: the counter is what the next Play rebuilds from.
+                    let frames = (heard * f64::from(self.sample_rate)).round() as u64;
+                    self.played_samples
+                        .store(frames.saturating_mul(self.channels as u64), Relaxed);
+                    Refused {
+                        kind,
+                        unanswered_seek: (was_seeking && !by.reports_failure()).then_some(heard),
+                    }
                 }),
             None => Ok(()),
         }
@@ -916,15 +925,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         #[cfg(target_os = "windows")]
         self.init_volume_sync();
 
-        // Minted before the borrow below: a rebuild's reposition is a seek like any other,
-        // and its ack has to be attributable or the settle below never closes.
-        let rebuild_gen = self.next_seek_gen();
         // A fresh decoder already stands at 0, but an interrupted seek there still needs the ack
         // that settles it.
-        if (seek_to > 0.0 || was_seeking)
-            && let Some(ref tx) = self.decode_cmd_tx
-        {
-            let _ = tx.send(DecodeCommand::Seek(seek_to, rebuild_gen));
+        if seek_to > 0.0 || was_seeking {
+            self.send_reposition(seek_to);
             // Re-arm ONLY when a real transport seek was interrupted: stop_decode() cleared
             // it, and whoever re-issues it owns putting it back. An internal reposition must
             // stay invisible; announced, it settles as Active, and the stall detector emits

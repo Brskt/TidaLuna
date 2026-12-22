@@ -1,10 +1,10 @@
+use super::PlayerThread;
 #[cfg(target_os = "windows")]
 use super::bypass::queued_seek_survives;
 use super::decode::{DecodeThreadConfig, spawn_decode_thread};
 use super::output::{
     format_duration_mmss, format_sample_rate, open_output_stream, probe_audio_format,
 };
-use super::{DecodeCommand, PlayerThread};
 use crate::player::resume::RESUME_MIN_SECONDS;
 use crate::player::{
     DeviceErrorKind, LoadRequest, MediaErrorCode, MediaFormatSnapshot, PlaybackState, PlayerEvent,
@@ -497,16 +497,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
 
         // Pre-seek
-        self.pre_seek_pos = None;
         if let Some(pos) = self.pending_resume_seek {
-            // Minted before the borrow below: the ack carries it back, and a pre-seek that
-            // went unidentified would be settled by whatever gen an unrelated seek left.
-            let gen_id = self.next_seek_gen();
-            if let Some(ref tx) = self.decode_cmd_tx {
-                let _ = tx.send(DecodeCommand::Seek(pos, gen_id));
-                self.pre_seek_pos = Some(pos);
-                crate::vprintln!("[LOAD #{load_gen}] pre-seek to {:.1}s (decode paused)", pos);
-            }
+            self.send_reposition(pos);
+            crate::vprintln!("[LOAD #{load_gen}] pre-seek to {:.1}s (decode paused)", pos);
         }
 
         // Announced even when the container declares no length (0, the SDK's unknown sentinel): the

@@ -110,6 +110,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.seeking = false;
         self.seek_target = None;
         self.seek_wall_start = None;
+        self.reposition = None;
     }
 
     /// Mint the identity of a new seek. Every dispatch goes through here, live or folded
@@ -119,6 +120,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.seek_ack_gen = self.seek_ack_gen.wrapping_add(1);
         self.seek_ack_gen
     }
+
+    /// A load or a rebuild moves the shared decoder here. It stays unresumed until the answer:
+    /// the played count is rebased on a decoder that pushed nothing past the landing.
+    pub(super) fn send_reposition(&mut self, time: f64) {
+        let gen_id = self.next_seek_gen();
+        if let Some(ref tx) = self.decode_cmd_tx {
+            self.reposition = Some(time);
+            let _ = tx.send(DecodeCommand::Seek(time, gen_id));
+        }
+    }
+
     /// Ask the control side to load `track` again, at the position it was last heard at, if
     /// `expected_gen` is still the current load when it gets there (`Player::rearm`).
     pub(super) fn request_replay(
@@ -329,17 +341,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.current_seq,
         ));
 
-        // The intent is spent either way. Announce where the reader landed, never the request:
-        // a refused pre-seek left the decoder where it was.
+        // The intent is spent either way. The position is the poll's to report: the played count
+        // holds the landing once the seek is answered.
         self.pending_resume_seek = None;
-        if let Some(landed) = self.pre_seek_pos {
-            (self.callback)(PlayerEvent::TimeUpdate(landed.max(0.0), self.current_seq));
-            crate::vprintln!("[PLAY]   start at pre-seeked {:.1}s", landed);
-        } else {
-            // Nothing landed says nothing about where the decoder sits: a resume after a
-            // paused seek starts at that target, not at zero.
-            crate::vprintln!("[PLAY]   start at {:.1}s", self.effective_position());
-        }
+        crate::vprintln!("[PLAY]   start at {:.1}s", self.effective_position());
         // A device loss or a refused rebuild left no stream. Resuming is the retry point: the
         // selected device reopens, or reports `devicenotfound` if it is still gone.
         if self.cpal_stream.is_none() {
@@ -360,21 +365,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 Err(e) => crate::verr!("[ERROR]  cpal stream.play() failed: {e}"),
             }
         }
-        if let Some(ref tx) = self.decode_cmd_tx {
+        // An unanswered reposition owes this Resume to its answer.
+        if self.reposition.is_none()
+            && let Some(ref tx) = self.decode_cmd_tx
+        {
             let _ = tx.send(DecodeCommand::Resume);
             crate::vprintln!("[PLAY]   DecodeCommand::Resume sent");
         }
-        self.pre_seek_pos = None;
-    }
-
-    pub(super) fn try_skip_pre_seek(&mut self, target: f64) -> bool {
-        if let Some(pre_pos) = self.pre_seek_pos.take()
-            && (pre_pos - target).abs() < super::PRE_SEEK_TOLERANCE
-        {
-            (self.callback)(PlayerEvent::TimeUpdate(target.max(0.0), self.current_seq));
-            return true;
-        }
-        false
     }
 
     pub(super) fn handle_pause(&mut self) {
@@ -691,16 +688,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 }
                 return;
             }
-        }
-
-        if self.try_skip_pre_seek(latest_time) {
-            // The pre-seek already put playback at the target, making it the position.
-            if let Some(track_id) = self.current_track_id.as_ref() {
-                self.resume_store.set(track_id, latest_time);
-                self.resume_store.flush_if_due(false);
-            }
-            crate::vprintln!("[SEEK]   skipped (pre-seeked matches {:.2}s)", latest_time);
-            return;
         }
 
         // Minted before the borrow below, as the two bypass branches above already do.
