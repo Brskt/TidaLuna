@@ -15,6 +15,36 @@ pub(crate) enum PbPlayState {
     Paused,
 }
 
+/// Where a cast track opens, and whether it plays once there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Opening {
+    pub(crate) position_ms: u64,
+    pub(crate) play: bool,
+}
+
+impl Opening {
+    /// A track the queue moves to.
+    pub(crate) const FROM_START: Self = Self {
+        position_ms: 0,
+        play: true,
+    };
+
+    /// What a phone hands over as it connects: `autoplay` says whether it was playing. A position
+    /// at or past the end opens at the start, where the decoder lands after refusing that seek.
+    pub(crate) fn of_cast(
+        position_ms: Option<u64>,
+        autoplay: Option<bool>,
+        duration_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            position_ms: position_ms
+                .filter(|&at| duration_ms.is_none_or(|end| at < end))
+                .unwrap_or(0),
+            play: autoplay == Some(true),
+        }
+    }
+}
+
 /// Sent uppercase: TIDAL's controller compares `PLAYING` as is (`mediaManager.js`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) enum PlayerState {

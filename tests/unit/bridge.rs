@@ -53,8 +53,8 @@ fn the_refusal_answer_carries_no_seq_and_names_the_load_it_answers() {
 #[test]
 fn a_routed_load_names_the_load_it_answers() {
     assert_eq!(
-        serde_json::to_value(PlayerBridgeEvent::cast_routed(7)).unwrap(),
-        serde_json::json!({ "t": "mediacastrouted", "v": { "load": 7 } })
+        serde_json::to_value(PlayerBridgeEvent::cast_routed(7, Some(63.188))).unwrap(),
+        serde_json::json!({ "t": "mediacastrouted", "v": { "load": 7, "position": 63.188 } })
     );
 }
 

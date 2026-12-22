@@ -1,6 +1,7 @@
 use super::sources::{start_stream_load, try_cache_hit, try_preload_hit};
 use super::{
-    LoadContext, LoadIntent, LoadRequest, LoadSettleGuard, LoadStep, ResumePolicy, SegmentUrls,
+    LoadContext, LoadIntent, LoadRequest, LoadSettleGuard, LoadStart, LoadStep, ResumePolicy,
+    SegmentUrls,
 };
 use crate::player::buffer::RamBuffer;
 use crate::player::normalization::TrackGains;
@@ -229,21 +230,22 @@ impl Player {
         );
     }
 
-    /// A load over whatever plays, in `origin`'s name: the Connect receiver's, on a controller's
+    /// A load over whatever plays, as `start` says: the Connect receiver's, on a controller's
     /// behalf. The renderer's completion-time advance carries its own load on instead
     /// ([`Player::advance`]). Answers the event generation every event of the load carries.
     pub fn load_and_play(
         &self,
         source: StreamSource,
         product_id: Option<String>,
-        origin: LoadOrigin,
+        start: impl Into<LoadStart>,
     ) -> u32 {
+        let start = start.into();
         // Unity by construction: the controller's track is not one the page's normalization names.
         self.load_with_policy(
             source.into_track(product_id, TrackGains::UNITY),
-            ResumePolicy::Disabled,
-            true,
-            begin_load(origin),
+            start.resume_policy,
+            start.auto_play,
+            begin_load(start.origin),
         )
     }
 
@@ -268,12 +270,12 @@ impl Player {
         format: String,
         product_id: Option<String>,
         gains: TrackGains,
-        origin: LoadOrigin,
+        start: impl Into<LoadStart>,
     ) -> u32 {
-        // Both the IPC channel and the Connect receiver reach this function. Which of the two
-        // called is why `origin` is a parameter and not something read here: this function
-        // cannot tell them apart, and the staged-next guard has to.
-        let load_gen = begin_load(origin);
+        let start = start.into();
+        // The IPC channel and the Connect receiver both reach this function, which cannot tell them
+        // apart: `start` carries the origin, for the staged-next guard.
+        let load_gen = begin_load(start.origin);
         let _ = self.send_cmd(PlayerCommand::LoadStarted {
             generation: load_gen,
         });
@@ -391,13 +393,13 @@ impl Player {
                     seq: event_seq,
                     track_id,
                     product_id,
-                    resume_policy: ResumePolicy::Disabled,
+                    resume_policy: start.resume_policy,
                     load_start,
                     cached: None,
                     format,
                     gains,
                 },
-                auto_play: true,
+                auto_play: start.auto_play,
             });
         });
 

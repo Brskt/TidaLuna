@@ -43,7 +43,8 @@ use volume::LevelStore;
 
 use load::{CacheReadError, LoadRequest, read_cache_entry};
 pub(crate) use load::{
-    LoadIntent, ResumePolicy, SegmentListFault, SegmentUrls, cdn_cache_status, log_response_headers,
+    LoadIntent, LoadStart, ResumePolicy, SegmentListFault, SegmentUrls, cdn_cache_status,
+    log_response_headers,
 };
 pub(crate) use load_state::{
     Continuation, LoadOrigin, OriginCell, StopOwners, StopScope, begin_load, begin_load_over,

@@ -175,7 +175,8 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
         if (type === "time" || type === "starttime") {
             proxySetTime(event.v);
             const now = performance.now();
-            if (_forceTimeDispatch || now - _lastTimeDispatch >= 250) {
+            // A load opened paused sends no later tick: its start is never throttled.
+            if (_forceTimeDispatch || type === "starttime" || now - _lastTimeDispatch >= 250) {
                 _forceTimeDispatch = false;
                 _lastTimeDispatch = now;
                 try {
@@ -270,8 +271,23 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
             // A load the TIDAL Connect controller's queue plays: a listener's pick, as the
             // controller's own pick would be, or the track the cast already plays. Settled as one
             // that ran, with the catalog's length (`routeLoad`; `moved` in LoadRefusal says why).
-            const duration = bridge.routeLoad?.(event.v?.load);
-            if (typeof duration === "number") bridge.settleLoad?.(duration);
+            const duration = bridge.routeLoad?.(event.v?.load, event.v?.position);
+            if (typeof duration === "number") {
+                bridge.settleLoad?.(duration);
+                // TIDAL's load() resumes on that length in an earlier microtask and writes its start, 0,
+                // into the SDK and the store: the cast's position is written after it.
+                queueMicrotask(() => {
+                    const position = bridge.takeCastPosition?.();
+                    if (typeof position !== "number") return;
+                    try {
+                        bridge.trigger("mediacurrenttime", position);
+                        const { store } = require("../plugins/lib/src/redux/store");
+                        store.dispatch({ type: "playbackControls/TIME_UPDATE", payload: position });
+                    } catch (e) {
+                        console.error("[bridge] cast position not shown:", e);
+                    }
+                });
+            }
         } else if (loadOwner !== "foreign") {
             // Rust could not load a track this page loaded itself. The SDK never heard of it, and
             // nothing refuses it but this page: raw, the failure reaches no listener while TIDAL's

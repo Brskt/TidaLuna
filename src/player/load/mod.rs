@@ -1,6 +1,6 @@
 use crate::audio::bandwidth::GovernorHandle;
 use crate::player::buffer::RamBuffer;
-use crate::player::{MediaErrorCode, PlayerCommand, cache, current_gen};
+use crate::player::{LoadOrigin, MediaErrorCode, PlayerCommand, cache, current_gen};
 use crate::util::byte_cap::ByteBudget;
 use std::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -79,6 +79,38 @@ impl ResumePolicy {
         match load_id {
             Some(_) => Self::SdkSeeks,
             None => Self::Disabled,
+        }
+    }
+}
+
+/// Whose a load is, where it opens and whether it plays once ready.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LoadStart {
+    origin: LoadOrigin,
+    resume_policy: ResumePolicy,
+    auto_play: bool,
+}
+
+impl LoadStart {
+    /// The Connect receiver's: at the controller's position, never at one stored on this host.
+    pub(crate) fn cast(position_ms: u64, auto_play: bool) -> Self {
+        Self {
+            origin: LoadOrigin::Connect,
+            resume_policy: match position_ms {
+                0 => ResumePolicy::Restart,
+                ms => ResumePolicy::Explicit(ms as f64 / 1000.0),
+            },
+            auto_play,
+        }
+    }
+}
+
+impl From<LoadOrigin> for LoadStart {
+    fn from(origin: LoadOrigin) -> Self {
+        Self {
+            origin,
+            resume_policy: ResumePolicy::Disabled,
+            auto_play: true,
         }
     }
 }

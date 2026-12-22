@@ -1,6 +1,6 @@
 use crate::app_state::with_state;
-use crate::connect::types::{LoadSource, MediaInfo, PlayerState};
-use crate::player::SegmentListFault;
+use crate::connect::types::{LoadSource, MediaInfo, Opening, PlayerState};
+use crate::player::{LoadStart, SegmentListFault};
 
 /// The first of a manifest's media URLs this receiver will not fetch: the track's own and every
 /// DASH segment must be HTTPS on a TIDAL media host. The media client reaches any host, as
@@ -103,12 +103,17 @@ impl SpeakerBridge {
         Self
     }
 
-    /// Load and play `media_info` from `source`, a direct stream (BTS/FLAC) or DASH (AAC).
+    /// Load `media_info` from `source`, a direct stream (BTS/FLAC) or DASH (AAC), as `opening` says.
     ///
     /// The event generation the load's events start at, `None` when the track never reached
     /// the player. No `PlayerEvent` follows a refusal; the caller's `Preparing` would stand
     /// forever unless it answers for the failure itself.
-    pub fn prepare(&self, media_info: &MediaInfo, source: Option<LoadSource>) -> Option<u32> {
+    pub fn prepare(
+        &self,
+        media_info: &MediaInfo,
+        source: Option<LoadSource>,
+        opening: Opening,
+    ) -> Option<u32> {
         let Some(source) = source else {
             crate::verr!("[connect::bridge] MediaInfo with no resolved stream, cannot load");
             return None;
@@ -131,19 +136,16 @@ impl SpeakerBridge {
             return None;
         }
 
+        let start = LoadStart::cast(opening.position_ms, opening.play);
         let stream = match source {
             LoadSource::Direct(stream) => stream,
             LoadSource::Dash {
                 init_url,
                 segments,
                 format,
-            } => return Self::load_dash(init_url, segments, format, media_id),
+            } => return Self::load_dash(init_url, segments, format, media_id, start),
         };
-        with_state(|state| {
-            state
-                .player
-                .load_and_play(stream, media_id, crate::player::LoadOrigin::Connect)
-        })
+        with_state(|state| state.player.load_and_play(stream, media_id, start))
     }
 
     fn load_dash(
@@ -151,6 +153,7 @@ impl SpeakerBridge {
         segments: Vec<String>,
         format: String,
         media_id: Option<String>,
+        start: LoadStart,
     ) -> Option<u32> {
         crate::vprintln!(
             "[connect::bridge] Loading DASH: {} segments, codec={}",
@@ -179,7 +182,7 @@ impl SpeakerBridge {
                 media_id,
                 // A controller's track: not one the page's normalization names.
                 crate::player::normalization::TrackGains::UNITY,
-                crate::player::LoadOrigin::Connect,
+                start,
             )
         })
     }

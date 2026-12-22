@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::outbox::Outbox;
 use crate::connect::types::{
-    HttpFailure, LoadSource, MediaInfo, NamedMedia, QueueChangeReason, QueueInfo, QueueItem,
-    QueueNotification, RepeatMode, RequestResult, ServerFailure, ServerInfo,
+    HttpFailure, LoadSource, MediaInfo, NamedMedia, Opening, QueueChangeReason, QueueInfo,
+    QueueItem, QueueNotification, RepeatMode, RequestResult, ServerFailure, ServerInfo,
 };
 use crate::player::LoadOrigin;
 use crate::player::ipc::ListenerAct;
@@ -49,6 +49,7 @@ pub(crate) enum QueueNotifyEvent {
         media_info: MediaInfo,
         source: Option<LoadSource>,
         media_seq_no: u32,
+        opening: Opening,
     },
     SetNextMedia {
         media_info: MediaInfo,
@@ -105,10 +106,18 @@ impl CastRoute {
     /// The renderer's answer to load `load_id`, owed exactly once whatever the route: the SDK
     /// waits on it with no timeout. Settled as run when the cast plays that track, refused
     /// otherwise (a step only reloads the page's entry, and is not run either).
-    pub(crate) fn answer(self, load_id: u64) -> crate::bridge::PlayerBridgeEvent {
+    /// `cast_position_ms` is where the cast stands in the track it plays.
+    pub(crate) fn answer(
+        self,
+        load_id: u64,
+        cast_position_ms: u64,
+    ) -> crate::bridge::PlayerBridgeEvent {
         use crate::bridge::PlayerBridgeEvent;
         match self {
-            Self::Select { .. } | Self::Playing => PlayerBridgeEvent::cast_routed(load_id),
+            Self::Playing => {
+                PlayerBridgeEvent::cast_routed(load_id, Some(cast_position_ms as f64 / 1000.0))
+            }
+            Self::Select { .. } => PlayerBridgeEvent::cast_routed(load_id, None),
             Self::Next | Self::Previous | Self::RefusePick | Self::Refuse => {
                 PlayerBridgeEvent::cast_owns_player(Some(load_id))
             }
@@ -156,7 +165,7 @@ pub(crate) struct QueueManager {
 
     /// The track `playbackinfo` turned down with a 401. Played again at the controller's next
     /// content server info; any other track, a stop or a new queue drops it.
-    pending_media: Option<NamedMedia>,
+    pending_media: Option<(NamedMedia, Opening)>,
 }
 
 struct PendingChange {
@@ -418,20 +427,20 @@ impl QueueManager {
             self.current_media_id_hint = Some(item.media_id.clone());
             self.current_item_id_hint = Some(item.item_id.clone());
             let named = queue_item_to_named(item);
-            self.play(named).await;
+            self.play(named, Opening::FROM_START).await;
         }
     }
 
     /// Every track this receiver plays goes through here: resolved, then announced.
-    async fn play(&mut self, named: NamedMedia) {
+    async fn play(&mut self, named: NamedMedia, opening: Opening) {
         let resolution = resolve_media_url(&self.http, self.content_server.as_ref(), &named).await;
-        self.announce(named, resolution);
+        self.announce(named, opening, resolution);
     }
 
     /// Hands the playback a resolved track, or a refused one for it to fail. A 401 also tells
     /// the session's phones, which renew the token, and keeps the track for that token. Any
     /// newer track supplants the one kept. Any other refusal TIDAL answered goes to the phones too.
-    fn announce(&mut self, named: NamedMedia, resolution: Resolution) {
+    fn announce(&mut self, named: NamedMedia, opening: Opening, resolution: Resolution) {
         self.pending_media = None;
         let (media_info, source) =
             match resolution {
@@ -449,7 +458,7 @@ impl QueueManager {
                         .push(QueueNotifyEvent::ToSession(Self::content_server_refusal(
                             401, &body,
                         )));
-                    self.pending_media = Some(named);
+                    self.pending_media = Some((named, opening));
                     (media, None)
                 }
             };
@@ -457,6 +466,7 @@ impl QueueManager {
             media_info,
             source,
             media_seq_no: next_media_seq(),
+            opening,
         });
     }
 
@@ -464,6 +474,21 @@ impl QueueManager {
     /// back.
     pub fn cancel_pending_media(&mut self) {
         self.pending_media = None;
+    }
+
+    /// The controller's play or pause, for the track a 401 kept.
+    pub fn play_pending_media(&mut self, play: bool) {
+        if let Some((_, opening)) = &mut self.pending_media {
+            opening.play = play;
+        }
+    }
+
+    /// The controller's seek, for the track a 401 kept: past its end, it opens at the start.
+    pub fn seek_pending_media(&mut self, position_ms: u64) {
+        if let Some((named, opening)) = &mut self.pending_media {
+            let duration = named.metadata.as_ref().and_then(|m| m.duration);
+            *opening = Opening::of_cast(Some(position_ms), Some(opening.play), duration);
+        }
     }
 
     /// Controller sends "previous" - skip to previous track.

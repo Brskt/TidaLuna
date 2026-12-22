@@ -1,7 +1,8 @@
 use super::outbox::Outbox;
 use crate::connect::receiver::speaker_bridge::{EventStamp, SpeakerBridge};
 use crate::connect::types::{
-    LoadSource, MediaInfo, MediaMetadata, PbPlayState, PbState, PlaybackNotification, PlayerState,
+    LoadSource, MediaInfo, MediaMetadata, Opening, PbPlayState, PbState, PlaybackNotification,
+    PlayerState,
 };
 
 pub(crate) enum PlaybackNotifyEvent {
@@ -73,6 +74,7 @@ impl PlaybackController {
         media_info: MediaInfo,
         source: Option<LoadSource>,
         media_seq_no: u32,
+        opening: Opening,
     ) {
         if media_seq_no < self.media_seq_no {
             crate::vprintln!(
@@ -99,16 +101,20 @@ impl PlaybackController {
         }
 
         self.current_media = Some(media_info.clone());
-        self.last_progress_ms = 0;
+        self.last_progress_ms = opening.position_ms;
         self.current_duration_ms = media_info
             .metadata
             .as_ref()
             .and_then(|m| m.duration)
             .unwrap_or(0);
         self.state = PbState::Preparing;
-        self.play_state = PbPlayState::Playing; // Default intent: autoplay
+        self.play_state = if opening.play {
+            PbPlayState::Playing
+        } else {
+            PbPlayState::Paused
+        };
 
-        let handed_to_player = self.bridge.prepare(&media_info, source);
+        let handed_to_player = self.bridge.prepare(&media_info, source, opening);
         if let Some(seq) = handed_to_player {
             self.load_seq = seq;
         }
@@ -119,6 +125,11 @@ impl PlaybackController {
             // would be stranded lives.
             self.fail("media could not be loaded");
         }
+    }
+
+    /// Where the current track stands: the position it opens at until the player reports one.
+    pub fn position_ms(&self) -> u64 {
+        self.last_progress_ms
     }
 
     /// Whether a player event belongs to the load this controller handed the player last.
@@ -344,7 +355,7 @@ impl PlaybackController {
         if let Some(next) = self.next_media.take() {
             if next.queue_gen == self.queue_gen {
                 // Queue unchanged: play the preloaded next, which never resolved and fails as such.
-                self.set_media(next.media, None, next.media_seq_no);
+                self.set_media(next.media, None, next.media_seq_no, Opening::FROM_START);
                 return;
             }
             crate::vprintln!("[connect::playback] Next media invalidated: queue changed");

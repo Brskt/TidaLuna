@@ -13,7 +13,7 @@
 use super::http::{ConnectRoot, PutReply};
 use super::parse_payload;
 use super::{
-    NamedMedia, PendingChange, QueueChange, QueueChangeReason, QueueInfo, QueueManager,
+    NamedMedia, Opening, PendingChange, QueueChange, QueueChangeReason, QueueInfo, QueueManager,
     QueueNotification, QueueNotifyEvent, QueueState, RequestResult, http,
 };
 
@@ -75,7 +75,12 @@ impl QueueManager {
         }
 
         if let Some(named) = current {
-            self.play(named).await;
+            let opening = Opening::of_cast(
+                crate::connect::receiver::position_of(payload),
+                payload.get("autoplay").and_then(|v| v.as_bool()),
+                named.metadata.as_ref().and_then(|m| m.duration),
+            );
+            self.play(named, opening).await;
         }
     }
 
@@ -85,7 +90,7 @@ impl QueueManager {
         };
         self.bump_queue_gen();
         self.state = QueueState::Loaded;
-        self.play(named).await;
+        self.play(named, Opening::FROM_START).await;
     }
 
     /// The controller's pick in its queue, which may lie past the window: the reload then centres
@@ -99,7 +104,7 @@ impl QueueManager {
         self.point_cursor_at(&named);
 
         self.state = QueueState::Loaded;
-        self.play(named).await;
+        self.play(named, Opening::FROM_START).await;
 
         self.reload_queue_window_around_current().await;
     }
@@ -267,13 +272,13 @@ impl QueueManager {
 
         // A track a 401 kept is played again once a content server info arrives, and only then.
         if pushed.content
-            && let Some(named) = self.pending_media.take()
+            && let Some((named, opening)) = self.pending_media.take()
         {
             crate::vprintln!(
                 "[connect::queue] updateServerInfo: replaying {}",
                 named.item_id
             );
-            self.play(named).await;
+            self.play(named, opening).await;
         }
 
         // A change refused with a 401 is not sent again: TIDAL's receiver reloads the window

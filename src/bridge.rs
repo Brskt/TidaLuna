@@ -86,11 +86,14 @@ impl PlayerBridgeEvent {
     /// The answer to a load of the SDK's that the TIDAL Connect controller's queue plays: a
     /// listener's pick it now plays, or the track it was already playing. The renderer settles
     /// the SDK's pending load as one that ran, with no refusal.
-    pub fn cast_routed(load: u64) -> Self {
+    ///
+    /// `position` is where the cast stands in that track, in seconds: the SDK's load starts at 0,
+    /// and a paused cast sends no tick to correct it. `None` for a pick, which has yet to load.
+    pub fn cast_routed(load: u64, position: Option<f64>) -> Self {
         Self {
             t: "mediacastrouted",
             seq: None,
-            v: serde_json::json!({ "load": load }),
+            v: serde_json::json!({ "load": load, "position": position }),
             cast: false,
             product: None,
         }

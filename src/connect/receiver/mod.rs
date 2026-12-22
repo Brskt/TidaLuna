@@ -220,12 +220,7 @@ async fn routing_loop(
                                 None // Sessions have their own notification protocol
                             }
                             DispatchedCommand::Playback { command, payload } => {
-                                // A stop also drops a track waiting on a token: a late
-                                // `updateServerInfo` would otherwise play it again.
-                                if command == "stop" {
-                                    queue_mgr.cancel_pending_media();
-                                }
-                                dispatch_playback(&mut playback_ctrl, &command, &payload);
+                                dispatch_playback(&mut playback_ctrl, &mut queue_mgr, &command, &payload);
                                 Some(RequestResult::Done)
                             }
                             DispatchedCommand::Queue { socket_id, command, payload } => {
@@ -298,7 +293,7 @@ async fn routing_loop(
                         // the new track mints once the turn settles; the answer reaches the
                         // renderer ahead of every event that load sends.
                         let route = queue_mgr.cast_route(&load.product_id, load.act, crate::player::current_load().1);
-                        crate::ui::flush::post_player_event(route.answer(load.load_id));
+                        crate::ui::flush::post_player_event(route.answer(load.load_id, playback_ctrl.position_ms()));
                         match route {
                             CastRoute::Select { index } => {
                                 crate::vprintln!("[connect::receiver] Local pick {} plays from the queue (index {})", load.product_id, index);
@@ -451,13 +446,15 @@ async fn apply_queue_effect(
             media_info,
             source,
             media_seq_no,
+            opening,
         } => {
             crate::vprintln!(
-                "[connect::receiver] SetMedia: {} (seq={})",
+                "[connect::receiver] SetMedia: {} (seq={}, {:?})",
                 media_info.item_id,
-                media_seq_no
+                media_seq_no,
+                opening
             );
-            playback_ctrl.set_media(media_info.clone(), source, media_seq_no);
+            playback_ctrl.set_media(media_info.clone(), source, media_seq_no, opening);
             emit_receiver_metadata(&media_info);
         }
         QueueNotifyEvent::SetNextMedia {
@@ -521,28 +518,46 @@ fn unserved_loads(bridge_rx: &mut mpsc::Receiver<BridgeEvent>) -> Vec<u64> {
         .collect()
 }
 
-/// Dispatch a playback command from a mobile client to the PlaybackController.
-fn dispatch_playback(ctrl: &mut PlaybackController, command: &str, payload: &serde_json::Value) {
+/// Dispatch a playback command from a mobile client to the PlaybackController, and to the track
+/// waiting on a token: the controller holds no media for that one, and its replay opens as the
+/// last command left it.
+fn dispatch_playback(
+    ctrl: &mut PlaybackController,
+    queue: &mut QueueManager,
+    command: &str,
+    payload: &serde_json::Value,
+) {
     match command {
-        "play" => ctrl.play(),
-        "pause" => ctrl.pause(),
-        "stop" => ctrl.stop(),
+        "play" => {
+            ctrl.play();
+            queue.play_pending_media(true);
+        }
+        "pause" => {
+            ctrl.pause();
+            queue.play_pending_media(false);
+        }
+        "stop" => {
+            // A late `updateServerInfo` would otherwise play the waiting track.
+            queue.cancel_pending_media();
+            ctrl.stop();
+        }
         "seek" => {
             crate::vprintln!("[connect::playback] seek payload: {}", payload);
-            let Some(pos) = seek_target(payload) else {
+            let Some(pos) = position_of(payload) else {
                 crate::verr!("[connect::playback] seek refused: no position in milliseconds");
                 return;
             };
             crate::vprintln!("[connect::playback] seek to {}ms", pos);
             ctrl.seek(pos);
+            queue.seek_pending_media(pos);
         }
         _ => {}
     }
 }
 
-/// The position a seek names, in milliseconds: a number, finite and not negative. Anything else
+/// The position a command names, in milliseconds: a number, finite and not negative. Anything else
 /// names none, rather than the start of the track.
-fn seek_target(payload: &serde_json::Value) -> Option<u64> {
+fn position_of(payload: &serde_json::Value) -> Option<u64> {
     let position = payload.get("position")?;
     position.as_u64().or_else(|| {
         position

@@ -229,6 +229,9 @@ export const createNativePlayerComponent = () => {
     // `play()`s the refused track, which Rust would take as resuming the cast's. A listener's own
     // Play comes through TIDAL's PLAY action and `setDesiredPlayback`, not here.
     let loadRefused = false;
+    // Where the cast stands in the track of the SDK's latest load, from Rust's answer to it until
+    // `takeCastPosition`. A position reported in between is newer and replaces it.
+    let castPosition: number | null = null;
     // The length TIDAL's own pick saga announces the SDK's latest load's track with: the catalog's.
     const catalogLength = (): number => {
         try {
@@ -264,6 +267,7 @@ export const createNativePlayerComponent = () => {
 
     // Shared event processing: updates player state and emits to listeners.
     const processEvent = (event: string, target: any) => {
+        if (castPosition !== null && (event === "mediacurrenttime" || event === "mediastarttime")) castPosition = target;
         if (event === "mediacurrenttime" && activePlayer) {
             // Take every position at face value. Filtering on distance from the pin made a
             // REFUSED seek indistinguishable from a stale one. Only a close-enough value
@@ -365,6 +369,7 @@ export const createNativePlayerComponent = () => {
                 loadedFmt = streamFormat;
                 loadId++;
                 loadRefused = false;
+                castPosition = null;
                 setSelfLoad(false);
                 seekTarget = null;
                 // Fresh play instance? A changed mediaProduct.referenceId means the user
@@ -598,8 +603,17 @@ export const createNativePlayerComponent = () => {
             }
         },
         // Played by the controller's queue (`mediacastrouted`): the load stands as one that ran,
-        // with the catalog's length. Null for a stale answer.
-        routeLoad: (id: unknown): number | null => (id === loadId ? catalogLength() : null),
+        // with the catalog's length. Null for a stale answer. `position`: see castPosition.
+        routeLoad: (id: unknown, position: unknown): number | null => {
+            if (id !== loadId) return null;
+            castPosition = typeof position === "number" ? position : null;
+            return catalogLength();
+        },
+        takeCastPosition: (): number | null => {
+            const position = castPosition;
+            castPosition = null;
+            return position;
+        },
         // Whether a PRELOAD_ITEM naming `requested` leaves the stream Rust staged behind (see `leavesStagedBehind`).
         supersedesStaged: (requested: unknown): boolean => leavesStagedBehind(stagedProduct, nextProductOf(requested)),
         // Ends the SDK's wait on a load Rust did not run and gives its player back the state Rust
