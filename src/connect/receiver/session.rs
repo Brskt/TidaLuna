@@ -93,6 +93,14 @@ impl ReceiverSession {
         }
     }
 
+    /// The live session's id, `None` for a session suspended or over.
+    pub fn live(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .filter(|_| self.state == ReceiverSessionState::Active)
+            .map(|session| session.session_id.as_str())
+    }
+
     /// The sockets the live session started or resumed on, in id order. Empty unless one is live.
     pub fn members(&self) -> Vec<u32> {
         match &self.session {

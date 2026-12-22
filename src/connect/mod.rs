@@ -161,6 +161,7 @@ impl ConnectManager {
             "devices": [],
             "isConnected": false,
             "receiverActive": self.receiver.is_some(),
+            "cast": self.receiver.as_ref().and_then(ConnectReceiver::cast),
         });
 
         if let Some(ref ctrl) = self.controller {

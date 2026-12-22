@@ -82,6 +82,11 @@ impl ClientCommunicator {
         self.server.send_to(socket_id, msg).await
     }
 
+    /// The address `socket_id` connected from, while it is connected.
+    pub async fn peer_of(&self, socket_id: u32) -> Option<std::net::IpAddr> {
+        self.server.peer_of(socket_id).await
+    }
+
     /// Closes the socket once what was sent to it is written; its disconnect is reported as usual.
     pub async fn close_after_drain(&self, socket_id: u32) {
         crate::vprintln!("[connect::ws] -> close({}) after the queue", socket_id);

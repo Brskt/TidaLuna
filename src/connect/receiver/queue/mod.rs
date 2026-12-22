@@ -15,6 +15,7 @@ use media::{Resolution, queue_item_to_named, resolve_media_url};
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::cast::DeviceKey;
 use super::outbox::Outbox;
 use crate::connect::types::{
     HttpFailure, LoadSource, MediaInfo, NamedMedia, Opening, QueueChangeReason, QueueInfo,
@@ -69,6 +70,10 @@ pub(crate) enum QueueNotifyEvent {
     ModesChanged {
         repeat_mode: RepeatMode,
         shuffled: bool,
+    },
+    /// The device the cast comes from, known by a token TIDAL answered.
+    DeviceKnown {
+        device: DeviceKey,
     },
     /// A change the queue server took: the window is reloaded, then the change answered, once
     /// the `notifyQueueItemsChanged` queued ahead of it has gone out (see `reload_after_change`).
@@ -444,7 +449,16 @@ impl QueueManager {
         self.pending_media = None;
         let (media_info, source) =
             match resolution {
-                Resolution::Resolved { media, source } => (media, Some(source)),
+                Resolution::Resolved {
+                    media,
+                    source,
+                    device,
+                } => {
+                    if let Some(device) = device {
+                        self.outbox.push(QueueNotifyEvent::DeviceKnown { device });
+                    }
+                    (media, Some(source))
+                }
                 Resolution::Refused { media, by_server } => {
                     if let Some(refusal) = by_server {
                         self.outbox.push(QueueNotifyEvent::ToSession(

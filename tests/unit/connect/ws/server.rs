@@ -58,6 +58,7 @@ async fn stalled_client(
     });
     (
         ClientHandle {
+            peer: std::net::Ipv4Addr::LOCALHOST.into(),
             write_tx,
             cancel: cancel.drop_guard(),
             closing: CancellationToken::new(),

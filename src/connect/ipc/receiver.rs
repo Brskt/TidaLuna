@@ -96,6 +96,9 @@ pub(crate) async fn start_receiver_task(config: ReceiverConfig) {
             if let Some(mut receiver) = orphan {
                 crate::vprintln!("[connect::ipc] No manager to install receiver; shutting it down");
                 receiver.shutdown(SHUTDOWN_DEADLINE).await;
+            } else {
+                // Read before the install, the state holds no cast: the page is told to read it again.
+                crate::connect::ipc::post_emit("connect.receiver.cast_changed");
             }
         }
         Err(e) => START_FAILURE.failed(format_args!("[connect::ipc] Receiver start failed: {e}")),

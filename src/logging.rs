@@ -348,7 +348,7 @@ impl std::fmt::Write for LineSink<'_> {
 
 /// Format characters a terminal does not show but obeys: bidi overrides reorder the line, line
 /// separators break it, zero-width ones hide text inside it.
-fn is_invisible_or_bidi(c: char) -> bool {
+pub(crate) fn is_invisible_or_bidi(c: char) -> bool {
     matches!(
         c,
         '\u{061C}'

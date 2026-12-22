@@ -1,3 +1,4 @@
+pub(crate) mod cast;
 pub(crate) mod client_comm;
 pub(crate) mod dump;
 pub(crate) mod outbox;
@@ -7,20 +8,23 @@ pub(crate) mod session;
 pub(crate) mod speaker_bridge;
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::PlayerBridgeEvent;
 use crate::connect::mdns::advertiser::{AdvertiseConfig, MdnsAdvertiser};
+use crate::connect::mdns::peer_name::NameSearch;
 use crate::connect::runtime::TaskGroup;
 use crate::connect::types::{ReceiverConfig, RequestResult};
 use crate::connect::ws::server::{ClientEvent, WsServer};
 use cef::*;
 
 use crate::connect::bridge::{BridgeRx, BridgeTx, Tick};
+use cast::{Cast, CastBoard};
 use client_comm::{ClientCommunicator, DispatchedCommand, classify_command};
 use outbox::{Effect, Outbox};
 use playback::{PlaybackController, PlaybackInternalEvent, PlaybackNotifyEvent};
@@ -35,6 +39,10 @@ pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 pub(crate) struct ConnectReceiver {
     tasks: Arc<TaskGroup>,
     advertiser: Option<MdnsAdvertiser>,
+    /// The cast shown, as the routing loop last set it.
+    cast: watch::Receiver<Option<Cast>>,
+    /// Taken by `start`, once there is a daemon to search through.
+    name_search: Option<NameSearch>,
 }
 
 impl ConnectReceiver {
@@ -49,6 +57,7 @@ impl ConnectReceiver {
 
         // Last, after every fallible step: a refused start leaves no daemon behind.
         receiver.advertiser = Self::advertise(&config);
+        receiver.search_names();
 
         crate::vprintln!(
             "[connect::receiver] Started on port {} as '{}'",
@@ -82,6 +91,23 @@ impl ConnectReceiver {
         Some(advertiser)
     }
 
+    /// Searches the names of the casting devices through the advertiser's daemon. Without one, or
+    /// if the task is refused, a cast is shown unnamed.
+    fn search_names(&mut self) {
+        let search = self.name_search.take();
+        if let Some((search, advertiser)) = search.zip(self.advertiser.as_ref()) {
+            let run = search.run(advertiser.daemon(), self.tasks.cancel_token());
+            if let Err(e) = self.tasks.spawn("receiver-peer-name", run) {
+                crate::verr!("[connect::receiver] Casting devices will not be named: {e}");
+            }
+        }
+    }
+
+    /// The cast to show, `None` when no phone casts to this PC.
+    pub(crate) fn cast(&self) -> Option<Cast> {
+        self.cast.borrow().clone()
+    }
+
     /// The services and the routing task over a started server. The queue's HTTP clients are
     /// taken as given so a test can point them at a server of its own.
     fn launch(
@@ -101,6 +127,8 @@ impl ConnectReceiver {
         let playback_ctrl = PlaybackController::new(bridge, outbox.clone());
         let queue_mgr = QueueManager::new(http, outbox.clone());
         let client_comm = ClientCommunicator::new(server);
+        let (name_search, wanted, found) = NameSearch::new();
+        let (board, cast) = CastBoard::new(wanted, found);
 
         let routing_cancel = cancel.clone();
         tasks.spawn(
@@ -110,9 +138,12 @@ impl ConnectReceiver {
                 session_mgr,
                 playback_ctrl,
                 queue_mgr,
+                board,
                 outbox,
-                bridge_rx,
-                client_rx,
+                Inlets {
+                    bridge: bridge_rx,
+                    clients: client_rx,
+                },
                 routing_cancel,
             ),
         )?;
@@ -121,6 +152,8 @@ impl ConnectReceiver {
             Self {
                 tasks,
                 advertiser: None,
+                cast,
+                name_search: Some(name_search),
             },
             bridge_tx,
         ))
@@ -159,14 +192,20 @@ impl ConnectReceiver {
     }
 }
 
+/// What the routing loop hears from: this host's player and page, and the phones.
+struct Inlets {
+    bridge: BridgeRx,
+    clients: mpsc::Receiver<ClientEvent>,
+}
+
 async fn routing_loop(
     mut client_comm: ClientCommunicator,
     mut session_mgr: ReceiverSession,
     mut playback_ctrl: PlaybackController,
     mut queue_mgr: QueueManager,
+    mut board: CastBoard,
     outbox: Outbox,
-    bridge_rx: BridgeRx,
-    mut client_rx: mpsc::Receiver<ClientEvent>,
+    inlets: Inlets,
     cancel: CancellationToken,
 ) {
     crate::vprintln!("[connect::receiver] Routing loop started");
@@ -181,10 +220,13 @@ async fn routing_loop(
     // stale value from a previous receiver session can't leak in.
     let mut connected_sockets: std::collections::HashSet<u32> = std::collections::HashSet::new();
     crate::connect::bridge::set_client_connected(false);
-    let BridgeRx {
-        events: mut bridge_rx,
-        mut progress,
-    } = bridge_rx;
+    let Inlets {
+        bridge: BridgeRx {
+            events: mut bridge_rx,
+            mut progress,
+        },
+        clients: mut client_rx,
+    } = inlets;
 
     // The token is raced against each turn as a whole, the arm's work included, not read only
     // between turns: an arm awaits the network (queue HTTP, up to HTTP_TIMEOUT_SECS). A turn the
@@ -255,6 +297,8 @@ async fn routing_loop(
                     playback_ctrl.on_progress_updated(progress_ms, 0, from);
                 }
             }
+
+            Some(found) = board.next_found() => board.name(found),
 
             // Bridge events: the local player's, and the loads the SDK asks for during a cast
             Some(event) = bridge_rx.recv() => {
@@ -330,7 +374,8 @@ async fn routing_loop(
 
             else => return false,
         }
-        settle(&outbox, &client_comm, &session_mgr, &mut playback_ctrl, &mut queue_mgr).await;
+        settle(&outbox, &client_comm, &session_mgr, &mut playback_ctrl, &mut queue_mgr, &board).await;
+        show_cast(&mut board, &session_mgr, &client_comm).await;
         true
         })
         .await;
@@ -356,9 +401,32 @@ async fn routing_loop(
     // `reset` stops only a cast (`StopScope::Cast`), leaving local music alone.
     playback_ctrl.reset();
     crate::connect::ipc::post_emit("connect.receiver.modes_released");
+    drop(board);
 
     client_comm.shutdown().await;
     crate::vprintln!("[connect::receiver] Routing loop ended");
+}
+
+/// Shows the live session's cast, or none, when the turn changed it.
+async fn show_cast(
+    board: &mut CastBoard,
+    session_mgr: &ReceiverSession,
+    client_comm: &ClientCommunicator,
+) {
+    let session = session_mgr.live();
+    if board.follows(session) {
+        return;
+    }
+    let peer = match session_mgr.members().first() {
+        Some(&socket_id) => client_comm.peer_of(socket_id).await,
+        None => None,
+    };
+    // The server listens on IPv4 alone.
+    let ip = peer.and_then(|peer| match peer {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    });
+    board.show(session, ip);
 }
 
 /// The services' effects of a turn, applied before it ends: a phone hears its session start before
@@ -370,6 +438,7 @@ async fn settle(
     session_mgr: &ReceiverSession,
     playback_ctrl: &mut PlaybackController,
     queue_mgr: &mut QueueManager,
+    board: &CastBoard,
 ) {
     let mut waiting = VecDeque::new();
     loop {
@@ -420,22 +489,32 @@ async fn settle(
                 }
             }
             Effect::Queue(event) => {
-                apply_queue_effect(*event, client_comm, session_mgr, playback_ctrl, queue_mgr).await
+                apply_queue_effect(
+                    *event,
+                    client_comm,
+                    session_mgr,
+                    playback_ctrl,
+                    queue_mgr,
+                    board,
+                )
+                .await
             }
         }
     }
 }
 
-/// What the queue asks of the routing loop: a word for the session's phones, work for playback,
-/// or its own work once the words queued ahead of it are out.
+/// What the queue asks of the routing loop: a word for the session's phones or for this host's
+/// page, work for playback, or its own work once the words queued ahead of it are out.
 async fn apply_queue_effect(
     event: QueueNotifyEvent,
     client_comm: &ClientCommunicator,
     session_mgr: &ReceiverSession,
     playback_ctrl: &mut PlaybackController,
     queue_mgr: &mut QueueManager,
+    board: &CastBoard,
 ) {
     match event {
+        QueueNotifyEvent::DeviceKnown { device } => board.identify(device),
         QueueNotifyEvent::ToSession(msg) => {
             client_comm.send_to_each(&session_mgr.members(), &msg).await;
         }

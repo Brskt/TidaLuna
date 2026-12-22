@@ -218,6 +218,8 @@ fn receiver_whose_routing_panics(server: WsServer) -> ConnectReceiver {
     ConnectReceiver {
         tasks,
         advertiser: None,
+        cast: watch::channel(None).1,
+        name_search: None,
     }
 }
 

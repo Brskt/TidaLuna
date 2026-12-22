@@ -16,6 +16,7 @@ use std::num::NonZeroU32;
 use base64::Engine as _;
 
 use crate::connect::consts;
+use crate::connect::receiver::cast::DeviceKey;
 use crate::connect::types::{
     LoadSource, MediaInfo, MediaMetadata, NamedMedia, QueueItem, ResolvedStream, ServerInfo,
 };
@@ -86,6 +87,8 @@ pub(super) enum Resolution {
     Resolved {
         media: MediaInfo,
         source: LoadSource,
+        /// The casting device, known only here: TIDAL has accepted the token that names it.
+        device: Option<DeviceKey>,
     },
     /// `playbackinfo` answered 401: the track waits for the controller's next token. `body` is
     /// TIDAL's answer, for the controller to read the expiry from.
@@ -185,7 +188,12 @@ pub(super) async fn resolve_media_url(
 ) -> Resolution {
     let mut media = MediaInfo::from(named.clone());
     match fetch_stream(http, content_server, &mut media).await {
-        Ok(source) => Resolution::Resolved { media, source },
+        Ok(source) => Resolution::Resolved {
+            media,
+            source,
+            device: content_server
+                .and_then(|cs| own_session::device_of(&cs.server_url, &resolve_auth_header(cs))),
+        },
         Err(Unresolvable::Refused(by_server)) => Resolution::Refused { media, by_server },
         Err(Unresolvable::TokenExpired(body)) => Resolution::TokenExpired { media, body },
     }

@@ -1,7 +1,7 @@
 use futures_util::StreamExt;
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,7 @@ pub(crate) enum ClientEvent {
 /// cancels `closing` for every registered client, whose read loop observes it even parked in
 /// a send.
 struct ClientHandle {
+    peer: IpAddr,
     write_tx: mpsc::Sender<WsMessage>,
     cancel: DropGuard,
     /// Cancelled by `shutdown` and `close_after_drain`: the read loop stops serving, then reads to
@@ -266,6 +267,12 @@ impl WsServer {
         }
     }
 
+    /// The address `socket_id` connected from, while it is connected.
+    pub async fn peer_of(&self, socket_id: u32) -> Option<IpAddr> {
+        let clients = self.clients.read().await;
+        clients.get(&socket_id).map(|client| client.peer)
+    }
+
     /// Closes the client `socket_id` once what is queued for it is written, as `shutdown` does for
     /// all of them: a notice sent just before reaches the peer ahead of the Close. The client leaves
     /// the map at once; its read loop reports the disconnect at the end of its stream, or at the
@@ -275,6 +282,7 @@ impl WsServer {
             return;
         };
         let ClientHandle {
+            peer: _,
             write_tx,
             cancel,
             closing,
@@ -616,6 +624,7 @@ async fn serve_socket(
     registry.insert(
         socket_id,
         ClientHandle {
+            peer: addr.ip(),
             write_tx,
             cancel: client_cancel.drop_guard(),
             closing,
@@ -896,6 +905,7 @@ fn test_client(
     });
     let closing = CancellationToken::new();
     let client = ClientHandle {
+        peer: std::net::Ipv4Addr::LOCALHOST.into(),
         write_tx,
         cancel: client_cancel.drop_guard(),
         closing: closing.clone(),

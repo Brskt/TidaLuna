@@ -33,3 +33,14 @@ fn this_pcs_session_is_lent_to_its_own_account_alone() {
         );
     }
 }
+
+/// The page, which plugins read, gets the key of this account's devices, never a guest's.
+#[test]
+fn a_device_is_known_by_its_key_on_this_pcs_account_alone() {
+    let own = Some(token(json!({ "uid": 42 }), "pc"));
+    let phone = |uid| token(json!({ "uid": uid, "cuk": "a-key" }), "phone");
+
+    let known = known_device(own.clone(), &server(), &phone(42));
+    assert!(known == Some(DeviceKey::new("a-key")));
+    assert!(known_device(own, &server(), &phone(43)).is_none());
+}

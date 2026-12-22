@@ -6,6 +6,7 @@
 
 use base64::Engine as _;
 
+use crate::connect::receiver::cast::DeviceKey;
 use crate::ui::nav::{HOST_API, PATH_CONTENT};
 
 /// The server this PC's session asks.
@@ -23,11 +24,27 @@ pub(super) async fn token_for(asked: &str, phone: &str) -> Result<String, &'stat
     held_for(asked, phone)
 }
 
+/// The key of the device `phone`'s token was issued to, once the server `asked` has answered it.
+/// `None` for a phone this PC's session is not lent to: a guest's key is not the page's to read,
+/// and a forged one would pass for a device of this account.
+pub(super) fn device_of(asked: &str, phone: &str) -> Option<DeviceKey> {
+    known_device(own_token(), asked, phone)
+}
+
+fn known_device(own: Option<String>, asked: &str, phone: &str) -> Option<DeviceKey> {
+    lend(own, asked, phone).ok()?;
+    let claims = claims_of(phone)?;
+    let key = claims.get("cuk")?.as_str().filter(|key| !key.is_empty())?;
+    Some(DeviceKey::new(key))
+}
+
 /// The token held now, if it may be lent to `phone`.
 fn held_for(asked: &str, phone: &str) -> Result<String, &'static str> {
-    let own =
-        crate::app_state::with_state(|state| state.lendable_access_token().map(str::to_owned));
-    lend(own.flatten(), asked, phone)
+    lend(own_token(), asked, phone)
+}
+
+fn own_token() -> Option<String> {
+    crate::app_state::with_state(|state| state.lendable_access_token().map(str::to_owned)).flatten()
 }
 
 /// Only called once `asked` has answered a request made with `phone`. At the server this PC asks,
@@ -44,19 +61,22 @@ fn lend(own: Option<String>, asked: &str, phone: &str) -> Result<String, &'stati
     }
 }
 
-/// The account a TIDAL token was issued to, from its `uid` claim, a number or its text. The
-/// signature is not checked.
+/// The account a TIDAL token was issued to, from its `uid` claim, a number or its text.
 fn account_of(token: &str) -> Option<String> {
-    let claims = token.split('.').nth(1)?.trim_end_matches('=');
-    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(claims)
-        .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&claims).ok()?;
-    match claims.get("uid")? {
+    match claims_of(token)?.get("uid")? {
         serde_json::Value::Number(uid) => Some(uid.to_string()),
         serde_json::Value::String(uid) if !uid.is_empty() => Some(uid.clone()),
         _ => None,
     }
+}
+
+/// What a TIDAL token says of itself. The signature is not checked.
+fn claims_of(token: &str) -> Option<serde_json::Value> {
+    let claims = token.split('.').nth(1)?.trim_end_matches('=');
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(claims)
+        .ok()?;
+    serde_json::from_slice(&claims).ok()
 }
 
 #[cfg(test)]
