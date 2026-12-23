@@ -212,6 +212,43 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         })
     }
 
+    /// A released DASH track has no source to load again, and its bytes are still in memory:
+    /// a Play starts a bypass decoder on them. `false`: nothing of this kind is held.
+    #[cfg(target_os = "windows")]
+    pub(super) fn play_released_buffer(&mut self) -> bool {
+        let SwitchRearm::Reuse(buffer) = self.switch_rearm(None) else {
+            return false;
+        };
+        // Behind a parked ASIO switch, or a driver draining past the wait, a start gives ASIO up
+        // and plays nothing: the switch parked here starts the track instead, playing.
+        let owed_to_switch = self.is_asio_mode
+            && self.asio_handle.is_none()
+            && match self.pending_device_switch.as_ref().map(|(_, mode)| *mode) {
+                Some(mode) => mode == OutputMode::Asio,
+                None => !self.reap_asio_teardown_within(super::bypass::ASIO_DRAIN_WAIT),
+            };
+        if owed_to_switch && let Some(device) = self.current_device_id.clone() {
+            self.pending_device_switch
+                .get_or_insert((device, OutputMode::Asio));
+            self.is_playing = true;
+            self.governor.buffer_progress().set_playback_active(true);
+            return true;
+        }
+        // Where the release left it: a queued seek outranks this slot.
+        self.pending_resume_seek = if self.is_asio_mode {
+            self.last_asio_pos
+        } else {
+            self.last_exclusive_pos
+        };
+        let idle = super::bypass::BypassStart::NotEngaged;
+        let started = self.start_asio_playback(buffer.clone(), false) != idle
+            || self.start_exclusive_playback(buffer, false) != idle;
+        if started {
+            self.governor.buffer_progress().set_playback_active(true);
+        }
+        started
+    }
+
     /// `SwitchRearm::Reuse` into shared output, a released track included: its pipeline is gone
     /// and the rebuild installs it again, paused at its position. A released track whose rebuild is
     /// refused ends, else the listener's Play would meet nothing to resume.

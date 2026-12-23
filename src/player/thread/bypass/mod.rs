@@ -20,6 +20,10 @@ pub(super) enum BypassStart {
     Refused,
 }
 
+/// How long a start waits on a draining ASIO teardown before leaving it to drain.
+#[cfg(target_os = "windows")]
+pub(super) const ASIO_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Does a seek queued while no bypass decoder was live still apply to the track a load is
 /// about to open? Its tag is the only thing that can answer. A restart answers no whatever
 /// the tag holds: its contract is position 0.

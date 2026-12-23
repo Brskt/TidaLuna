@@ -117,7 +117,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 crate::vprintln!("[ASIO] a device switch is parked; this load plays shared");
                 return super::BypassStart::NotEngaged;
             }
-            if !self.reap_asio_teardown_within(std::time::Duration::from_secs(2)) {
+            if !self.reap_asio_teardown_within(super::ASIO_DRAIN_WAIT) {
                 // Leave ASIO mode: the shared pipeline this load falls back to is then
                 // actually played and polled; the next devices.set re-assert
                 // re-engages ASIO (parked behind the teardown if still draining).
@@ -478,7 +478,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// driver NOW (self-heal load). False on timeout: the driver is wedged,
     /// do not double-open it.
     #[cfg(target_os = "windows")]
-    pub(super) fn reap_asio_teardown_within(&mut self, timeout: std::time::Duration) -> bool {
+    pub(in crate::player::thread) fn reap_asio_teardown_within(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> bool {
         let Some(handle) = self.asio_teardown.take() else {
             return true;
         };

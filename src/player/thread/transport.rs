@@ -210,6 +210,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 return;
             }
             PlayAction::Ignore => {
+                #[cfg(target_os = "windows")]
+                if self.play_released_buffer() {
+                    return;
+                }
                 crate::vprintln!("[PLAY]   play with no track and no retained source; ignoring");
                 return;
             }
