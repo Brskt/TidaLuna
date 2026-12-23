@@ -26,7 +26,7 @@ use std::time::Duration;
 // `cfg(windows)` blocks and ungated it reads as an unused import on Linux, where clippy runs
 // with `-D warnings`; it was dropped once for exactly that reason, breaking only the Windows
 // build, the sole platform whose compiler can see those call sites.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use std::sync::atomic::Ordering::Relaxed;
 
 #[cfg(target_os = "windows")]
@@ -359,7 +359,7 @@ pub(super) struct PlayerThread<F> {
     volume_rx: Option<mpsc::Receiver<crate::platform::volume_sync::SessionState>>,
     #[cfg(target_os = "windows")]
     volume_sync_enabled: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     pending_unmute: bool,
     // Seek state
     seeking: bool,
@@ -543,7 +543,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             volume_rx: None,
             #[cfg(target_os = "windows")]
             volume_sync_enabled,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", test))]
             pending_unmute: false,
             seeking: false,
             seek_target: None,
@@ -680,8 +680,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             #[cfg(target_os = "windows")]
             self.drain_session_events();
 
-            #[cfg(target_os = "windows")]
+            // A seek in flight holds the same mute and lifts it with its answer.
+            #[cfg(any(target_os = "windows", test))]
             if self.pending_unmute
+                && !self.seeking
                 && let Some(ref ack) = self.cpal_mute_ack
                 && ack.load(Relaxed)
             {
@@ -690,6 +692,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     muted.store(false, Relaxed);
                 }
                 self.pending_unmute = false;
+                // The mute held the played count still: the drain check starts over.
+                self.drain_watch = Default::default();
             }
 
             // Poll playback state

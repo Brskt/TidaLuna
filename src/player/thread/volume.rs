@@ -247,7 +247,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // The level may be at 1.0 already, with only the unmute failed: back to the app's.
             let _ = vs.set(level);
             self.volume.store(f32::to_bits(1.0), Relaxed);
-            if let Some(ref muted) = self.cpal_muted {
+            // A seek in flight holds the same mute and lifts it with its answer.
+            if !self.seeking
+                && let Some(ref muted) = self.cpal_muted
+            {
                 muted.store(false, Relaxed);
             }
             crate::vprintln!("[VOLUME] Cannot disable sync: set(1.0) failed: {e}");

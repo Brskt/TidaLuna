@@ -1,7 +1,8 @@
 //! Tests for `src/player/thread/volume.rs`, attached to it by `#[path]`.
 
 use crate::player::thread::PlayerThread;
-use crate::player::thread::harness::Callback;
+use crate::player::thread::harness::{Callback, Driven, driven, held_count};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -30,4 +31,42 @@ fn the_thread_starts_at_the_restored_level() {
         assert_eq!(f32::from_bits(player.last_volume.load(Relaxed)), 0.4);
         assert_eq!(f32::from_bits(player.exclusive_gain.load(Relaxed)), 0.4);
     }
+}
+
+/// One pass of `run()` over a player whose volume sync toggle muted the output and has had its
+/// silent callback.
+fn lifting_the_toggle_mute(
+    before: impl FnOnce(&mut PlayerThread<Callback>),
+) -> (Driven, Arc<AtomicBool>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let mut driven = driven(cmd_rx, Box::new(|_| {}));
+    let muted = Arc::new(AtomicBool::new(true));
+    driven.player.cpal_muted = Some(muted.clone());
+    driven.player.cpal_mute_ack = Some(Arc::new(AtomicBool::new(true)));
+    driven.player.pending_unmute = true;
+    before(&mut driven.player);
+    drop(cmd_tx);
+    driven.player.run();
+    (driven, muted)
+}
+
+/// A seek holds the same mute until it is answered. If the toggle lifts it first, the ring plays
+/// the old position.
+#[test]
+fn the_volume_toggle_leaves_a_seek_muted() {
+    let (_driven, muted) = lifting_the_toggle_mute(|player| player.handle_seek(30.0));
+    assert!(muted.load(Relaxed), "audible with a seek in flight");
+}
+
+/// The mute froze the played count. If the drain check counts that time, a track in its tail ends
+/// with the ring full.
+#[test]
+fn lifting_the_volume_toggle_mute_does_not_end_the_track() {
+    let (driven, muted) = lifting_the_toggle_mute(|player| {
+        player.pending_complete = true;
+        player.played_samples.store(100, Relaxed);
+        held_count(player, 100);
+    });
+    assert!(!muted.load(Relaxed), "the toggle's mute stayed");
+    assert!(driven.player.has_track, "the track ended");
 }
