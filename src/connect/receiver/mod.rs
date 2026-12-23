@@ -19,7 +19,7 @@ use crate::bridge::PlayerBridgeEvent;
 use crate::connect::mdns::advertiser::{AdvertiseConfig, MdnsAdvertiser};
 use crate::connect::mdns::peer_name::NameSearch;
 use crate::connect::runtime::TaskGroup;
-use crate::connect::types::{ReceiverConfig, RequestResult};
+use crate::connect::types::{ReceiverConfig, RequestResult, position_ms};
 use crate::connect::ws::server::{ClientEvent, WsServer};
 use cef::*;
 
@@ -629,7 +629,7 @@ fn dispatch_playback(
         }
         "seek" => {
             crate::vprintln!("[connect::playback] seek payload: {}", payload);
-            let Some(pos) = position_of(payload) else {
+            let Some(pos) = payload.get("position").and_then(position_ms) else {
                 crate::verr!("[connect::playback] seek refused: no position in milliseconds");
                 return;
             };
@@ -639,18 +639,6 @@ fn dispatch_playback(
         }
         _ => {}
     }
-}
-
-/// The position a command names, in milliseconds: a number, finite and not negative. Anything else
-/// names none, rather than the start of the track.
-fn position_of(payload: &serde_json::Value) -> Option<u64> {
-    let position = payload.get("position")?;
-    position.as_u64().or_else(|| {
-        position
-            .as_f64()
-            .filter(|ms| ms.is_finite() && *ms >= 0.0)
-            .map(|ms| ms as u64)
-    })
 }
 
 /// Push track metadata to the local frontend when a Connect receiver loads a new track.

@@ -23,7 +23,7 @@ pub(crate) use media::{
     LoadSource, MediaInfo, MediaMetadata, NamedMedia, ResolvedStream, default_policy,
 };
 pub(crate) use playback::{
-    Opening, PbPlayState, PbState, PlaybackNotification, PlayerState, RequestResult,
+    Opening, PbPlayState, PbState, PlaybackNotification, PlayerState, RequestResult, position_ms,
 };
 pub(crate) use queue::{
     HttpFailure, QueueChangeReason, QueueInfo, QueueItem, QueueNotification, RepeatMode,

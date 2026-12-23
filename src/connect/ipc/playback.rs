@@ -3,6 +3,8 @@
 //! command and delegates to `send_device_cmd`.
 
 use crate::app_state::{IpcCallback, IpcMessage};
+use crate::connect::types::position_ms;
+use crate::ipc::plugin::ipc_callback_err;
 
 use super::helpers::{device_is_playing, send_device_cmd, send_device_cmd_simple};
 
@@ -25,7 +27,11 @@ pub(super) fn refresh_queue(callback: IpcCallback) {
 }
 
 pub(super) fn seek(msg: &IpcMessage, callback: IpcCallback) {
-    let position = msg.args.first().and_then(|v| v.as_u64()).unwrap_or(0);
+    let Some(position) = msg.args.first().and_then(position_ms) else {
+        crate::verr!("[connect::ipc] seek refused: no position in milliseconds");
+        ipc_callback_err(&callback, 400, "no position in milliseconds");
+        return;
+    };
     send_device_cmd(
         serde_json::json!({"command": "seek", "position": position}),
         callback,

@@ -1,4 +1,16 @@
 use serde::Serialize;
+use serde_json::Value;
+
+/// The position a command names, cut to whole milliseconds: a number, finite and not negative.
+/// Anything else names none: a seek refuses it, a load starts at 0.
+pub(crate) fn position_ms(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map(|ms| ms as u64)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PbState {

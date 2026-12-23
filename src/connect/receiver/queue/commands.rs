@@ -16,6 +16,7 @@ use super::{
     NamedMedia, Opening, PendingChange, QueueChange, QueueChangeReason, QueueInfo, QueueManager,
     QueueNotification, QueueNotifyEvent, QueueState, RequestResult, http,
 };
+use crate::connect::types::position_ms;
 
 impl QueueManager {
     /// Everything is parsed before anything changes, then the queue held is dropped whole, even
@@ -76,7 +77,7 @@ impl QueueManager {
 
         if let Some(named) = current {
             let opening = Opening::of_cast(
-                crate::connect::receiver::position_of(payload),
+                payload.get("position").and_then(position_ms),
                 payload.get("autoplay").and_then(|v| v.as_bool()),
                 named.metadata.as_ref().and_then(|m| m.duration),
             );

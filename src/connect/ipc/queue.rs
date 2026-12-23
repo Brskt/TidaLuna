@@ -4,6 +4,7 @@
 
 use crate::app_state::{IpcCallback, IpcMessage};
 use crate::connect::controller::server_info::ServerInfoClaim;
+use crate::connect::types::position_ms;
 use crate::ipc::plugin::{ipc_callback_err, ipc_callback_ok};
 
 use super::helpers::{answer_queued, prepare_load, prepare_update, send_device_cmd};
@@ -32,7 +33,7 @@ pub(super) fn load_queue(msg: &IpcMessage, callback: IpcCallback) {
     let cmd = serde_json::json!({
         "command": "loadCloudQueue",
         "autoplay": data.get("autoplay").and_then(|v| v.as_bool()).unwrap_or(false),
-        "position": data.get("position").and_then(|v| v.as_u64()).unwrap_or(0),
+        "position": data.get("position").and_then(position_ms).unwrap_or(0),
         "currentMediaInfo": data.get("currentMediaInfo"),
         "queueInfo": {
             "queueId": data.get("queueId").and_then(|v| v.as_str()).unwrap_or(""),
