@@ -82,9 +82,11 @@ fn prepare(data_dir: &Path) -> io::Result<String> {
 /// Removes what Windows keeps of a plugin's container. Its folder stays, with an entry that names
 /// the same container if the plugin comes back.
 pub(crate) fn forget(data_dir: &Path) -> io::Result<()> {
-    let Ok(data_dir) = std::fs::canonicalize(data_dir) else {
+    let data_dir = match std::fs::canonicalize(data_dir) {
+        Ok(data_dir) => data_dir,
         // Never started: no container.
-        return Ok(());
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
     let name = wide(name_for(&data_dir).as_ref())?;
     // SAFETY: the name ends with a NUL. A container that is not there is a success.
