@@ -20,17 +20,16 @@ fn labels(source_bps: u32) -> Vec<String> {
         .collect()
 }
 
-/// A source is never re-offered its own width as a container: a 16-bit one asks for 32-bit first.
+/// A driver may take a source's depth in the packed container alone, and 16-bit truncates a
+/// deeper one: every shape that holds 24 bits whole comes first.
 #[test]
-fn a_source_is_offered_wider_containers_first_and_never_a_no_op_re_offer() {
-    for (source_bps, expected) in [
-        (16, vec!["32c/16v Int", "24c/24v Int", "32c/32v Float"]),
-        (24, vec!["32c/24v Int", "16c/16v Int", "32c/32v Float"]),
-        (
-            32,
-            vec!["32c/32v Int", "24c/24v Int", "16c/16v Int", "32c/32v Float"],
-        ),
+fn a_source_is_offered_16_bits_only_after_every_wider_shape() {
+    for (source_bps, first) in [
+        (16, "32c/16v Int"),
+        (24, "32c/24v Int"),
+        (32, "32c/32v Int"),
     ] {
+        let expected = [first, "24c/24v Int", "32c/32v Float", "16c/16v Int"];
         assert_eq!(labels(source_bps), expected, "{source_bps}-bit source");
     }
 }

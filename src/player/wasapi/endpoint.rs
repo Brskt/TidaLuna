@@ -34,24 +34,20 @@ fn negotiate_format(
         WaveFormat::new(32, bps.min(32), SampleType::Int, sr, ch, channel_mask),
         format!("32c/{}v Int", bps.min(32)),
     ));
-    // Priority 2: 24-bit container with 24 valid bits
-    if bps != 24 {
-        candidates.push((
-            WaveFormat::new(24, 24, SampleType::Int, sr, ch, channel_mask),
-            "24c/24v Int".to_string(),
-        ));
-    }
-    // Priority 3: 16-bit container with 16 valid bits
-    if bps != 16 {
-        candidates.push((
-            WaveFormat::new(16, 16, SampleType::Int, sr, ch, channel_mask),
-            "16c/16v Int".to_string(),
-        ));
-    }
-    // Priority 4: 32-bit float
+    // Priority 2: 24-bit packed, the only container some drivers accept at 24 bits
+    candidates.push((
+        WaveFormat::new(24, 24, SampleType::Int, sr, ch, channel_mask),
+        "24c/24v Int".to_string(),
+    ));
+    // Priority 3: 32-bit float, which holds 24 bits whole
     candidates.push((
         WaveFormat::new(32, 32, SampleType::Float, sr, ch, channel_mask),
         "32c/32v Float".to_string(),
+    ));
+    // Priority 4: 16-bit. Last because it truncates a deeper source and the digital gain
+    candidates.push((
+        WaveFormat::new(16, 16, SampleType::Int, sr, ch, channel_mask),
+        "16c/16v Int".to_string(),
     ));
 
     // 20ms exclusive period: the 10ms minimum leaves no scheduling slack (one
