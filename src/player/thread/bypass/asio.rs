@@ -327,14 +327,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         crate::vprintln!(
                             "[ASIO] No ASIO driver found, falling back to shared mode"
                         );
-                        super::super::retire_reader(
-                            &mut self.asio_stream_cancel,
-                            self.current_buffer.as_ref(),
-                        );
-                        self.is_asio_mode = false;
-                        let kind = DeviceErrorKind::AsioDriverNotFound;
-                        (self.callback)(PlayerEvent::DeviceError(kind));
-                        self.rearm_shared_after_asio_failure(kind);
+                        self.fall_back_from_asio(DeviceErrorKind::AsioDriverNotFound);
                     }
                     AsioEvent::FormatUnsupported { stream_id } => {
                         // Scoped like `RateUnsupported` below: the channel-count half of this
@@ -345,14 +338,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             crate::vprintln!(
                                 "[ASIO] Driver rejects the track format, falling back to shared"
                             );
-                            super::super::retire_reader(
-                                &mut self.asio_stream_cancel,
-                                self.current_buffer.as_ref(),
-                            );
-                            self.is_asio_mode = false;
-                            let kind = DeviceErrorKind::AsioFormatUnsupported;
-                            (self.callback)(PlayerEvent::DeviceError(kind));
-                            self.rearm_shared_after_asio_failure(kind);
+                            self.fall_back_from_asio(DeviceErrorKind::AsioFormatUnsupported);
                         } else {
                             crate::vprintln!(
                                 "[ASIO] format refused for superseded stream {stream_id:?} (current {:?}); the live track keeps ASIO",
@@ -367,10 +353,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         // a superseded verdict would cancel a live decoder and demote a track
                         // the driver never refused.
                         if verdict_names_current_stream(self.current_asio_stream_id, stream_id) {
-                            super::super::retire_reader(
-                                &mut self.asio_stream_cancel,
-                                self.current_buffer.as_ref(),
-                            );
                             // Per-track skip: remember this track; its shared re-arm must NOT
                             // re-engage ASIO (loop), but keep ASIO on globally (no sticky clear:
                             // `AsioRateUnsupported` is not in the frontend's disable list).
@@ -378,10 +360,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                 "[ASIO] device can't clock this track's rate; this track plays shared (ASIO stays on for other rates)"
                             );
                             self.asio_skip_track = self.current_track_id.clone();
-                            self.is_asio_mode = false;
-                            let kind = DeviceErrorKind::AsioRateUnsupported;
-                            (self.callback)(PlayerEvent::DeviceError(kind));
-                            self.rearm_shared_after_asio_failure(kind);
+                            self.fall_back_from_asio(DeviceErrorKind::AsioRateUnsupported);
                         } else {
                             crate::vprintln!(
                                 "[ASIO] rate refused for superseded stream {stream_id:?} (current {:?}); the live track keeps ASIO",
@@ -391,14 +370,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     }
                     AsioEvent::InitFailed(e) => {
                         crate::vprintln!("[ASIO] Init failed, falling back to shared mode: {e}");
-                        super::super::retire_reader(
-                            &mut self.asio_stream_cancel,
-                            self.current_buffer.as_ref(),
-                        );
-                        self.is_asio_mode = false;
-                        let kind = DeviceErrorKind::AsioInitFailed;
-                        (self.callback)(PlayerEvent::DeviceError(kind));
-                        self.rearm_shared_after_asio_failure(kind);
+                        self.fall_back_from_asio(DeviceErrorKind::AsioInitFailed);
                     }
                 }
             }
@@ -414,13 +386,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // while paused). The real-time callback stays out of reach: `extern "system"` aborts.
         if backend_died && self.current_asio_stream_id.is_some() {
             crate::verr!("[ASIO] control thread died; re-arming shared");
-            // The decoder outlives it and would park forever against `consumed`, which
-            // only the thread that just died advances.
-            super::super::retire_reader(&mut self.asio_stream_cancel, self.current_buffer.as_ref());
-            self.is_asio_mode = false;
-            let kind = DeviceErrorKind::AsioBackendDied;
-            (self.callback)(PlayerEvent::DeviceError(kind));
-            self.rearm_shared_after_asio_failure(kind);
+            self.fall_back_from_asio(DeviceErrorKind::AsioBackendDied);
             self.asio_handle = None;
             return;
         }
@@ -439,16 +405,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             crate::vprintln!(
                 "[ASIO] watchdog: no playback progress for 2s; this track plays shared (ASIO stays on)"
             );
-            super::super::retire_reader(&mut self.asio_stream_cancel, self.current_buffer.as_ref());
             // Mirror the RateUnsupported exit: remember the track; its shared re-arm must not
             // loop back into ASIO, and emit AsioRateUnsupported (not in the frontend's disable
             // list) to keep ASIO enabled.
             self.asio_skip_track = self.current_track_id.clone();
-            self.is_asio_mode = false;
             self.asio_watchdog_at = None;
-            let kind = DeviceErrorKind::AsioRateUnsupported;
-            (self.callback)(PlayerEvent::DeviceError(kind));
-            self.rearm_shared_after_asio_failure(kind);
+            self.fall_back_from_asio(DeviceErrorKind::AsioRateUnsupported);
         }
 
         // Debounced idle release (sustained pause or terminal stop): free the
@@ -516,6 +478,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         let _ = handle.join();
         true
+    }
+
+    /// Leaves ASIO for shared output after `kind`, which the page hears first. The reader is
+    /// retired: its decoder throttles against a control thread that no longer consumes.
+    #[cfg(target_os = "windows")]
+    fn fall_back_from_asio(&mut self, kind: DeviceErrorKind) {
+        super::super::retire_reader(&mut self.asio_stream_cancel, self.current_buffer.as_ref());
+        self.is_asio_mode = false;
+        (self.callback)(PlayerEvent::DeviceError(kind));
+        self.rearm_shared_after_asio_failure(kind);
     }
 
     /// ASIO failed: re-arm a fresh shared load at the live position; the current track

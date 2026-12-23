@@ -296,31 +296,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             crate::vprintln!(
                                 "[WASAPI] Init failed, falling back to shared mode: {e}"
                             );
-                            super::super::retire_reader(
-                                &mut self.exclusive_stream_cancel,
-                                self.current_buffer.as_ref(),
-                            );
-                            self.is_exclusive_mode = false;
-                            let kind = DeviceErrorKind::ExclusiveModeNotAllowed;
-                            (self.callback)(PlayerEvent::DeviceError(kind));
-                            self.rearm_shared_after_exclusive_failure(kind);
+                            self.fall_back_from_exclusive(DeviceErrorKind::ExclusiveModeNotAllowed);
                         }
                         ExclusiveEvent::DeviceLocked(e) => {
                             crate::vprintln!("[WASAPI] Device locked by another process: {e}");
-                            super::super::retire_reader(
-                                &mut self.exclusive_stream_cancel,
-                                self.current_buffer.as_ref(),
-                            );
-                            self.is_exclusive_mode = false;
-                            let kind = DeviceErrorKind::Locked;
-                            (self.callback)(PlayerEvent::DeviceError(kind));
-                            self.rearm_shared_after_exclusive_failure(kind);
+                            self.fall_back_from_exclusive(DeviceErrorKind::Locked);
                         }
                         ExclusiveEvent::FormatUnsupported { stream_id } => {
-                            super::super::retire_reader(
-                                &mut self.exclusive_stream_cancel,
-                                self.current_buffer.as_ref(),
-                            );
                             // Per-track skip: remember this track; its shared re-arm must not
                             // loop back into exclusive, but keep exclusive on globally
                             // (ExclusiveFormatUnsupported is not in the frontend disable list).
@@ -341,10 +323,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                     self.current_exclusive_stream_id
                                 );
                             }
-                            self.is_exclusive_mode = false;
-                            let kind = DeviceErrorKind::ExclusiveFormatUnsupported;
-                            (self.callback)(PlayerEvent::DeviceError(kind));
-                            self.rearm_shared_after_exclusive_failure(kind);
+                            self.fall_back_from_exclusive(
+                                DeviceErrorKind::ExclusiveFormatUnsupported,
+                            );
                         }
                         ExclusiveEvent::EndpointFailed(failure) => match failure {
                             // The device went while the stream played: paused and reported once.
@@ -363,14 +344,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             }
                             EndpointFailure::Broken(e) => {
                                 crate::verr!("[WASAPI] endpoint failed, re-arming shared: {e}");
-                                super::super::retire_reader(
-                                    &mut self.exclusive_stream_cancel,
-                                    self.current_buffer.as_ref(),
-                                );
-                                self.is_exclusive_mode = false;
-                                let kind = DeviceErrorKind::Unknown;
-                                (self.callback)(PlayerEvent::DeviceError(kind));
-                                self.rearm_shared_after_exclusive_failure(kind);
+                                self.fall_back_from_exclusive(DeviceErrorKind::Unknown);
                             }
                         },
                     }
@@ -388,18 +362,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // where a timer would not be.
             if backend_died && self.is_exclusive_mode {
                 crate::verr!("[WASAPI] render thread died; re-arming shared");
-                // The decoder outlives it and would park forever: it throttles against
-                // `consumed`, which only the thread that just died advances. Cancelling
-                // first is what the idle release already owes and documents; skipping it
-                // leaks the thread AND its whole-track buffer.
-                super::super::retire_reader(
-                    &mut self.exclusive_stream_cancel,
-                    self.current_buffer.as_ref(),
-                );
-                self.is_exclusive_mode = false;
-                let kind = DeviceErrorKind::ExclusiveBackendDied;
-                (self.callback)(PlayerEvent::DeviceError(kind));
-                self.rearm_shared_after_exclusive_failure(kind);
+                self.fall_back_from_exclusive(DeviceErrorKind::ExclusiveBackendDied);
             }
 
             if !self.is_exclusive_mode {
@@ -430,6 +393,19 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 );
             }
         }
+    }
+
+    /// Leaves exclusive for shared output after `kind`, which the page hears first. The reader
+    /// is retired: its decoder throttles against a render that no longer consumes.
+    #[cfg(target_os = "windows")]
+    fn fall_back_from_exclusive(&mut self, kind: DeviceErrorKind) {
+        super::super::retire_reader(
+            &mut self.exclusive_stream_cancel,
+            self.current_buffer.as_ref(),
+        );
+        self.is_exclusive_mode = false;
+        (self.callback)(PlayerEvent::DeviceError(kind));
+        self.rearm_shared_after_exclusive_failure(kind);
     }
 
     /// Exclusive WASAPI failed (OS denied exclusive, or the device is locked): re-arm a
