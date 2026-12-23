@@ -251,9 +251,19 @@ impl AudioCache {
         }
     }
 
+    /// [`touch`](Self::touch) from a thread that must not wait for the cache lock.
+    pub(crate) fn touch_detached(track_id: String) {
+        // A refused thread only leaves the entry as old as it was.
+        let _ = spawn_detached("cache-touch", move || {
+            if let Ok(cache) = crate::state::AUDIO_CACHE.lock() {
+                cache.touch(&track_id);
+            }
+        });
+    }
+
     /// Retire an entry from a thread that must not wait for the cache lock.
     ///
-    /// Both decode-failure sites run on the player control thread, which cannot afford this
+    /// Every decode-failure site runs on the player control thread, which cannot afford this
     /// mutex: its holders (a store's row, a step of an eviction or a Clear) can stall behind the
     /// disk, and an inline drop parks the transport as long. Skipping is not open to them either,
     /// nothing else retiring an entry whose header sniffs fine and whose bitstream does not

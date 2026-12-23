@@ -75,6 +75,8 @@ pub(super) struct CrossfadeState {
     /// The source publication this fade leaves. A load published since then owns the slot.
     armed_over: crate::state::Publication,
     buffer: RamBuffer,
+    /// The disk entry `buffer` was read from, `None` for the preload record's own bytes.
+    cached: Option<crate::player::cache::Generation>,
     /// Probed at arm time and carried; promotion rebases the clock and the
     /// format badge without a second probe. Both must keep describing the outgoing
     /// track until the swap is final.

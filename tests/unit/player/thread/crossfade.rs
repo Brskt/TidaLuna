@@ -51,6 +51,7 @@ fn arm_for_promotion(
             .unwrap_or_else(|e| e.into_inner())
             .publication(),
         buffer: crate::player::buffer::RamBuffer::from_complete(vec![0u8; 64]),
+        cached: None,
         duration: incoming_secs,
         media_format: None,
         incoming_finished: false,

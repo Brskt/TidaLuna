@@ -58,25 +58,27 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     fn read_cached_track(
         &self,
         track: &crate::state::TrackInfo,
-    ) -> Option<crate::player::buffer::RamBuffer> {
+    ) -> Option<(
+        crate::player::buffer::RamBuffer,
+        crate::player::cache::Generation,
+    )> {
         let id = crate::player::canonical_track_id(&track.url);
-        let path = crate::state::AUDIO_CACHE
+        let seen = crate::state::AUDIO_CACHE
             .try_lock()
             .ok()
-            .and_then(|cache| cache.lookup_path(id))?;
-        match crate::player::read_cache_entry(&path, &track.key) {
+            .and_then(|cache| cache.lookup_seen(id))?;
+        match crate::player::read_cache_entry(&seen.path, &track.key) {
             Ok(data) => {
                 crate::vprintln!(
                     "[XFADE] incoming track read from the cache ({})",
                     crate::player::format_bytes(data.len() as u64)
                 );
-                Some(crate::player::buffer::RamBuffer::from_complete(data))
+                let buffer = crate::player::buffer::RamBuffer::from_complete(data);
+                Some((buffer, seen.generation))
             }
-            // Leave the entry alone whatever the reason: the ordinary load path owns
-            // the decision to drop or keep a bad one, and it will meet this same
-            // entry moments later with the context to judge it. But SAY WHY, and
-            // ungated. A cut where a fade was expected is otherwise indistinguishable
-            // from the feature simply not working, and the reason is the diagnosis.
+            // SAY WHY, and ungated. A cut where a fade was expected is otherwise
+            // indistinguishable from the feature simply not working, and the reason is
+            // the diagnosis.
             Err(crate::player::CacheReadError::Orphaned) => {
                 crate::verr!("[XFADE] no cached file behind the index row for {id}");
                 None
@@ -85,8 +87,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 crate::verr!("[XFADE] the cached entry could not be read: {why}");
                 None
             }
+            // Retired as the load path retires it, or every tick of the tail reads and
+            // decrypts the whole file again on this thread.
             Err(crate::player::CacheReadError::Corrupt(why)) => {
                 crate::verr!("[XFADE] the cached entry did not decrypt to audio: {why}");
+                crate::player::cache::AudioCache::drop_entry_detached(
+                    id.to_string(),
+                    seen.generation,
+                );
                 None
             }
         }
@@ -169,15 +177,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.xfade_refused_url = Some(next.url);
             return;
         };
-        // `staged` says whether the bytes are the preload record's own, which the fade is bound to.
-        let (peek, staged) = match crate::audio::preload::peek_preloaded() {
-            Some(peek) => (peek, true),
+        // `cached` names the disk entry the bytes came from; `None` for the preload record's
+        // own, which the fade is bound to.
+        let (peek, cached) = match crate::audio::preload::peek_preloaded() {
+            Some(peek) => (peek, None),
             None => {
                 // Read it off disk here rather than teaching the preload to stage
                 // cached tracks: this keeps the bytes off the heap for everyone who
                 // has crossfade off, and the read lands on the control thread, never
                 // on the audio callback or the decoder.
-                let Some(buffer) = self.read_cached_track(&next) else {
+                let Some((buffer, generation)) = self.read_cached_track(&next) else {
                     // The one refusal that used to be silent while the three below all
                     // announce themselves, and the most common: it is where a track
                     // whose head has not landed yet, and which is not on disk, ends up.
@@ -198,7 +207,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         track: next,
                         buffer,
                     },
-                    false,
+                    Some(generation),
                 )
             }
         };
@@ -273,7 +282,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // of the same track since the peek keeps the name and swaps the bytes. Not a recorded
         // refusal: the record can come back, and the next tick asks again.
         let Some(name_revoked) =
-            crate::audio::preload::bind_fade(&peek.track, staged.then_some(&peek.buffer))
+            crate::audio::preload::bind_fade(&peek.track, cached.is_none().then_some(&peek.buffer))
         else {
             return;
         };
@@ -349,6 +358,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             next: crate::state::RetainedTrack { track, load_gen },
             armed_over,
             buffer,
+            cached,
             duration,
             media_format,
             incoming_finished: false,
@@ -448,10 +458,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             id: track_id,
             format: state.next.track.format.clone(),
         }));
-        // A preloaded track is a fresh network fetch, never a disk-cache hit. None
-        // is the safe direction: it lets the completion path store it, which is
-        // idempotent, rather than skip a track that was never cached.
-        self.cached = None;
+        // As after a load: a decode failure may retire this row, and a listen renews its age.
+        self.cached = state.cached;
+        if state.cached.is_some() {
+            crate::player::cache::AudioCache::touch_detached(
+                crate::player::canonical_track_id(&state.next.track.url).to_string(),
+            );
+        }
         // This pair is ordered, and the order is the fix. `commit_peeked` flips the staged
         // buffer's owner to `Playback`, and from that instant a download restart resolves its
         // url through `CURRENT_TRACK`. Published second, a restart landing in between reads the
