@@ -54,7 +54,8 @@ async fn a_network_error_carries_no_request_url() {
     let text = network_error_text(err);
     assert!(!text.contains("SECRET"), "the credential survived: {text}");
     assert!(!text.contains("127.0.0.1"), "the url survived: {text}");
-    assert!(!text.is_empty(), "the failure still has to say something");
+    // The causes go to the log alone: they can name a redirect's host and a certificate's names.
+    assert_eq!(text, "error sending request");
 }
 
 /// hls.js logs each segment URL it fetches, and a TIDAL clip URL carries its CloudFront

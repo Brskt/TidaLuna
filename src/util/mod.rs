@@ -143,7 +143,10 @@ pub(crate) fn refused_host(url: &str) -> String {
 /// out over the Connect socket to every controller on the network. Every one of those sinks
 /// branches off the same `String`; the URL has to go here, at its origin.
 pub(crate) fn network_error_text(e: reqwest::Error) -> String {
-    e.without_url().to_string()
+    let e = anyhow::Error::new(e.without_url());
+    // The causes are logged here and stay out of the text: one can name a host.
+    crate::vprintln!("[NET]    {e:#}");
+    e.to_string()
 }
 
 /// A deliberate refusal as a type, not a message: a classifier finds it anywhere in an error

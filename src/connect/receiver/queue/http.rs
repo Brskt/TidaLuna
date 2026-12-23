@@ -188,7 +188,7 @@ pub(super) fn send_error(e: reqwest::Error) -> QueueError {
         }
         source = cause.source();
     }
-    QueueError::Network(e.to_string())
+    QueueError::Network(crate::util::network_error_text(e))
 }
 
 /// GET a JSON resource on the queue server, using the server's auth header.
@@ -274,7 +274,7 @@ pub(super) async fn put_with_auth(
     let body = response
         .text()
         .await
-        .map_err(|e| QueueError::Network(e.to_string()))?;
+        .map_err(|e| QueueError::Network(crate::util::network_error_text(e)))?;
     Ok(PutReply::sort(status, body))
 }
 

@@ -161,10 +161,8 @@ impl SentRefresh {
         {
             Ok(r) => r,
             Err(e) => {
-                crate::verr!(
-                    "[AUTH]   Refresh failed: {}",
-                    crate::util::network_error_text(e)
-                );
+                let e = anyhow::Error::new(e.without_url());
+                crate::verr!("[AUTH]   Refresh failed: {e:#}");
                 return RefreshVerdict::Inconclusive;
             }
         };

@@ -123,7 +123,7 @@ pub(super) async fn fetch_cover(url: &str) -> Option<Picture> {
     let resp = match DOWNLOAD_CLIENT.get(url).timeout(COVER_TIMEOUT).send().await {
         Ok(resp) => resp,
         Err(e) => {
-            crate::vprintln!("[DOWNLOAD] Cover fetch failed: {e}");
+            crate::vprintln!("[DOWNLOAD] Cover fetch failed: {:#}", anyhow::Error::new(e));
             return None;
         }
     };
