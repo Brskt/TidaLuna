@@ -338,11 +338,8 @@ fn read_notice(conn: &Connection) -> rusqlite::Result<Option<RepairNotice>> {
 /// A read that fails for what the row holds or for damage fails the same way at every
 /// launch; a busy or an I/O error is gone at the next.
 fn permanently_unreadable(e: &rusqlite::Error) -> bool {
-    corruption(e)
-        || matches!(
-            e,
-            rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::InvalidColumnType(..)
-        )
+    // Without a SQLite code, the fault is in what the store holds, not in the moment it was read.
+    corruption(e) || e.sqlite_error_code().is_none()
 }
 
 /// The repair the user has not been told of yet, from this launch or an earlier one. A row that

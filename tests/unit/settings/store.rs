@@ -725,9 +725,10 @@ fn delete_schema_rows(path: &Path, table: &str) {
         .unwrap();
 }
 
-fn set_notice_row(path: &Path, json: &str) {
+/// Stores `json` as text, whatever its bytes are.
+fn set_notice_row(path: &Path, json: &[u8]) {
     let conn = Connection::open(path).unwrap();
-    conn.execute("UPDATE repair_notice SET notice = ?1", [json])
+    conn.execute("UPDATE repair_notice SET notice = CAST(?1 AS TEXT)", [json])
         .unwrap();
 }
 
@@ -770,20 +771,23 @@ fn an_earlier_notice_that_cannot_be_read_is_told_as_a_wider_loss_by_the_next_rep
 #[test]
 fn a_notice_row_that_cannot_be_parsed_is_still_owed_as_a_wider_loss() {
     for json in [
-        "{not json",
-        r#"{"turnedOff":["video.codec_enabled"],"trust":"partial","saved":true}"#,
-        r#"{"turnedOff":["video.codec_enabled"],"trust":"dropped"}"#,
+        &b"{not json"[..],
+        br#"{"turnedOff":["video.codec_enabled"],"trust":"partial","saved":true}"#,
+        br#"{"turnedOff":["video.codec_enabled"],"trust":"dropped"}"#,
+        // Not UTF-8.
+        b"\xff{}",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = repaired_untold(dir.path());
         set_notice_row(&path, json);
+        let case = json.escape_ascii();
 
         let (conn, opened) = open(&path).unwrap();
 
-        assert_eq!(opened, Opened::Healthy, "{json}");
-        assert_eq!(pending_notice(&conn), the_wider_notice(), "{json}");
+        assert_eq!(opened, Opened::Healthy, "{case}");
+        assert_eq!(pending_notice(&conn), the_wider_notice(), "{case}");
         acknowledge_repair_notice(&conn);
-        assert_eq!(pending_notice(&conn), None, "{json}");
+        assert_eq!(pending_notice(&conn), None, "{case}");
     }
 }
 
@@ -793,7 +797,7 @@ fn a_notice_row_from_a_later_build_keeps_what_this_build_can_tell() {
     let path = repaired_untold(dir.path());
     set_notice_row(
         &path,
-        r#"{"turnedOff":["video.codec_enabled","future.key"],"trust":"dropped","saved":true,"extra":1}"#,
+        br#"{"turnedOff":["video.codec_enabled","future.key"],"trust":"dropped","saved":true,"extra":1}"#,
     );
 
     let (conn, _) = open(&path).unwrap();
@@ -808,7 +812,7 @@ fn a_notice_row_from_a_later_build_keeps_what_this_build_can_tell() {
 fn a_reindex_replaces_an_unreadable_earlier_notice_instead_of_leaving_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = repaired_untold(dir.path());
-    set_notice_row(&path, "{not json");
+    set_notice_row(&path, b"{not json");
     corrupt_index_byte(&path);
 
     let (conn, opened) = open(&path).unwrap();
