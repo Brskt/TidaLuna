@@ -843,7 +843,7 @@ fn end_music_for_quit(
     let _ = player.stop(crate::player::StopScope::Cast);
 }
 
-pub(crate) static APP_STATE: std::sync::OnceLock<Arc<Mutex<AppState>>> = std::sync::OnceLock::new();
+pub(crate) static APP_STATE: std::sync::OnceLock<Mutex<AppState>> = std::sync::OnceLock::new();
 
 /// Whether CEF's UI thread exists, letting a task posted to it still be taken.
 ///

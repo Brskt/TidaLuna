@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::current_track_fixture;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 
 /// A retained source: what to fetch it with, and the id the frontend knows it by. The id lives
 /// here because the paths that replay a retained source (a re-arm, a recover) are handed no id
@@ -66,8 +66,8 @@ pub struct TrackMetadata {
     pub id: Option<String>,
 }
 
-pub static CURRENT_METADATA: LazyLock<Arc<Mutex<Option<TrackMetadata>>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(None)));
+pub static CURRENT_METADATA: LazyLock<Mutex<Option<TrackMetadata>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 /// A retained source together with the load generation it was published under.
 ///
@@ -170,8 +170,8 @@ impl CurrentSource {
     }
 }
 
-pub static CURRENT_TRACK: LazyLock<Arc<Mutex<CurrentSource>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(CurrentSource::new())));
+pub static CURRENT_TRACK: LazyLock<Mutex<CurrentSource>> =
+    LazyLock::new(|| Mutex::new(CurrentSource::new()));
 
 pub struct PreloadedTrack {
     pub track: TrackInfo,

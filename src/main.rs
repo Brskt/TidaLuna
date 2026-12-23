@@ -503,7 +503,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     crate::player::asio::driver::log_asio_drivers();
 
-    let _ = APP_STATE.set(Arc::new(Mutex::new(AppState::new(player))));
+    let _ = APP_STATE.set(Mutex::new(AppState::new(player)));
 
     let root_cache = state::cache_data_dir().join("cef");
     let profile_cache = root_cache.join("Default");
