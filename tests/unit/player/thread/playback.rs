@@ -3,6 +3,43 @@
 use super::decode_failure_needs_settle;
 use super::{relays_backend_state, stream_state_seq};
 use crate::player::PlaybackState::{Active, Paused, Stopped};
+use crate::player::thread::DecodeEvent;
+use crate::player::thread::harness::{harness, held_count};
+use std::sync::atomic::Ordering::Relaxed;
+
+/// Every command wakes the loop: two polls can come closer together than the device pulls.
+#[test]
+fn polls_with_no_device_buffer_between_them_do_not_end_the_track() {
+    let mut h = harness();
+    h.player.played_samples.store(1_000, Relaxed);
+    // A hold from before this end of file, left by a seek answered late, must not count.
+    held_count(&mut h.player, 1_000);
+    h.decode_events.send(DecodeEvent::Finished).unwrap();
+
+    h.player.poll_playback();
+    h.player.poll_playback();
+
+    assert!(h.player.has_track, "the end of the track was cut off");
+}
+
+#[test]
+fn a_pause_does_not_count_toward_the_drain() {
+    let mut h = harness();
+    h.player.pending_complete = true;
+    h.player.played_samples.store(1_000, Relaxed);
+    held_count(&mut h.player, 1_000);
+
+    h.player.handle_pause();
+    h.player.poll_playback();
+    // Resumed without `handle_play`, which opens a real output.
+    h.player.is_playing = true;
+    h.player.poll_playback();
+
+    assert!(
+        h.player.has_track,
+        "the resume completed a track whose count the pause had frozen"
+    );
+}
 
 /// A stop's late pause ack, or an `active` that raced it, lands after `stopped` and leaves the page
 /// on it. A play since the stop makes both the page's again, a pause since it its pause; a retired

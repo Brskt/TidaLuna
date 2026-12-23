@@ -36,6 +36,10 @@ use super::wasapi;
 #[cfg(target_os = "windows")]
 use wasapi::ExclusiveHandle;
 
+/// How often the loop polls with nothing to do, and how long the played count must hold before
+/// the drain check calls the ring empty: longer than a device buffer of the size asked for.
+const IDLE_POLL: Duration = Duration::from_millis(250);
+
 /// How long exclusive output stays paused before the device is released back to
 /// other apps. A short pause/resume within this window keeps the device (instant
 /// resume, no DAC pop); a sustained pause frees it. TIDAL has no stop button, so
@@ -381,7 +385,7 @@ pub(super) struct PlayerThread<F> {
     // a same-track re-assert instead of rebuilding (the reconcile idempotency
     // signal), keyed on the committed track rather than the requested one.
     committed_track: Arc<std::sync::Mutex<Option<CommittedTrack>>>,
-    last_played_snapshot: u64,
+    drain_watch: playback::DrainWatch,
     version_emitted: bool,
     // Received commands not yet handled, in arrival order. Only the seek fold pushes during a
     // pass, and only a non-seek: that keeps a pass bounded.
@@ -554,7 +558,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             buffer_stalled: false,
             pending_complete: false,
             committed_track,
-            last_played_snapshot: 0,
+            drain_watch: playback::DrainWatch::default(),
             version_emitted: false,
             pending_cmds: VecDeque::new(),
             governor,
@@ -699,7 +703,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             let timeout = if self.seeking || self.reposition.is_some() {
                 Duration::from_millis(1)
             } else {
-                Duration::from_millis(250)
+                IDLE_POLL
             };
             match self.cmd_rx.recv_timeout(timeout) {
                 Ok(cmd) => {

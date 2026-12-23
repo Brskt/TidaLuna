@@ -2,7 +2,7 @@
 //! test comes from the `harness` fixture the sidecars of `thread/` share.
 
 use super::IncomingFailure;
-use crate::player::thread::harness::{Harness, fault_flag, harness};
+use crate::player::thread::harness::{Harness, fault_flag, harness, held_count};
 use crate::player::thread::{DecodeCommand, DecodeEvent};
 use crate::player::{LoadRequest, PlaybackState, PlayerEvent, ResumePolicy};
 use crate::state::current_track_fixture::CurrentTrackSlot;
@@ -525,7 +525,8 @@ fn a_stalled_counter_does_not_complete_a_track_that_is_still_fading() {
     // The outgoing decoder has finished and the counter has stopped moving: exactly
     // the state the drain check completes a track on.
     h.player.pending_complete = true;
-    h.player.last_played_snapshot = h.player.played_samples.load(Relaxed);
+    let played = h.player.played_samples.load(Relaxed);
+    held_count(&mut h.player, played);
 
     h.player.poll_playback();
 
@@ -545,7 +546,7 @@ fn a_stalled_counter_does_not_complete_a_track_that_is_still_fading() {
 
 /// A swap only happens once the outgoing decoder has reported `Finished`, which also sets
 /// `pending_complete`. Carried onto the incoming track it suppresses every resume-store write for
-/// it and turns two stalled poll ticks into a false completion. The clock is the other half and
+/// it and turns a stalled count into a false completion. The clock is the other half and
 /// NOT this thread's to move: the callback rebased it in the tick that swapped and has credited
 /// the promoted ring since, so a store here can only throw that interval away. Both halves are
 /// checked against the state a real fade leaves behind.
@@ -556,7 +557,6 @@ fn a_promotion_keeps_the_clock_the_swap_set_and_clears_the_completion_state() {
     let _incoming_cmds = arm_for_promotion(&mut h, 246.0);
     // What a real fade leaves behind: the outgoing track finished.
     h.player.pending_complete = true;
-    h.player.last_played_snapshot = 44_100 * 2 * 195;
 
     // And what the callback leaves behind: the base it set at the swap, with one
     // poll's worth of the promoted ring already on top. The fixture's outgoing total
@@ -583,7 +583,6 @@ fn a_promotion_keeps_the_clock_the_swap_set_and_clears_the_completion_state() {
         !h.player.pending_complete,
         "the outgoing track's completion was inherited by the incoming one"
     );
-    assert_eq!(h.player.last_played_snapshot, 0);
     assert!(
         h.player.pending_crossfade.is_none(),
         "the fade must be retired by its own promotion"

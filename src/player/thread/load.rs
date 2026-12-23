@@ -211,7 +211,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.duration_announced = false;
         self.buffer_stalled = false;
         self.pending_complete = false;
-        self.last_played_snapshot = 0;
+        self.drain_watch = Default::default();
         // A fresh load announces Ready; a seek settled on it must put Ready back, not the
         // Stopped or Paused the previous track left behind.
         self.idle_state = PlaybackState::Ready;

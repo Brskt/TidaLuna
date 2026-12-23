@@ -91,6 +91,13 @@ pub(super) fn driven(cmd_rx: mpsc::Receiver<PlayerCommand>, callback: Callback) 
     }
 }
 
+/// Makes the drain check see `played` as held for longer than an idle poll.
+pub(super) fn held_count(player: &mut PlayerThread<Callback>, played: u64) {
+    let since = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    player.drain_watch = Default::default();
+    player.drain_watch.held(played, since);
+}
+
 /// A stop of this host's own music, in this host's name.
 pub(super) fn local_stop() -> crate::player::StopOwners {
     use crate::player::LoadOrigin::Local;

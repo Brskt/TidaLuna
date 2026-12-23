@@ -4,7 +4,7 @@
 
 use super::{PlayAction, decide_play};
 use crate::player::thread::harness::{
-    Callback, driven, fault_flag, harness, last_state, load_req, local_stop,
+    Callback, driven, fault_flag, harness, held_count, last_state, load_req, local_stop,
 };
 use crate::player::thread::{DecodeCommand, DecodeEvent};
 use crate::player::{DeviceErrorKind, PlaybackState, PlayerCommand, PlayerEvent};
@@ -604,7 +604,7 @@ fn a_seek_in_flight_holds_off_the_drain() {
     // Decode reported EOF, and the seek's mute has frozen the played count since.
     h.player.pending_complete = true;
     h.player.played_samples.store(100, Relaxed);
-    h.player.last_played_snapshot = 100;
+    held_count(&mut h.player, 100);
     h.player.handle_seek(30.0);
     h.player.poll_playback();
 
@@ -668,6 +668,7 @@ fn a_seek_after_a_deferred_decode_error_still_lets_the_track_finish() {
     h.player.handle_seek(30.0);
     assert!(!h.player.seeking, "nothing is left to answer that seek");
 
+    held_count(&mut h.player, 1_000);
     h.player.poll_playback();
     assert!(
         !h.player.has_track,
@@ -682,7 +683,7 @@ fn a_completed_track_leaves_no_decoder_behind() {
     // The ring has drained: decode reported EOF and the played count stopped moving.
     h.player.pending_complete = true;
     h.player.played_samples.store(100, Relaxed);
-    h.player.last_played_snapshot = 100;
+    held_count(&mut h.player, 100);
     h.player.poll_playback();
 
     assert!(!h.player.has_track, "the drain commits the completion");

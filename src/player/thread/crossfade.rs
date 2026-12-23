@@ -404,9 +404,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Clear the completion state, exactly as a load does. It is GUARANTEED to be set
         // here: the swap waits on `out_eof`, raised only by the outgoing decoder's own
         // `Finished`, which sets these two. Carried onto the incoming track they suppress
-        // every resume-store write for it and turn two stalled ticks into a false completion.
+        // every resume-store write for it and turn a stalled count into a false completion.
         self.pending_complete = false;
-        self.last_played_snapshot = 0;
+        self.drain_watch = Default::default();
 
         // The governor's totals describe whichever track is current. `written` and
         // `read_pos` are refreshed by the poll loop anyway, but `total_len` and
@@ -478,7 +478,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if state.incoming_finished {
             self.store_finished_ciphertext();
             self.pending_complete = true;
-            self.last_played_snapshot = self.played_samples.load(Relaxed).wrapping_sub(1);
+            self.drain_watch = Default::default();
             crate::vprintln!("[XFADE] promoted track had already finished, awaiting its drain");
         }
 

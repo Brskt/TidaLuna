@@ -2,10 +2,29 @@ use super::crossfade::IncomingFailure;
 use super::output::{
     STREAM_ERR_DEFAULT_GONE, STREAM_ERR_DEVICE_LOST, STREAM_ERR_NONE, STREAM_ERR_UNKNOWN,
 };
-use super::{DecodeCommand, DecodeEvent, PlayerThread};
+use super::{DecodeCommand, DecodeEvent, IDLE_POLL, PlayerThread};
 use crate::player::{DeviceErrorKind, MediaErrorCode, PlaybackState, PlayerEvent, format_ms};
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::mpsc;
+use std::time::Instant;
+
+/// The played count the drain check follows, and when it first read it.
+#[derive(Default)]
+pub(super) struct DrainWatch(Option<(u64, Instant)>);
+
+impl DrainWatch {
+    /// Whether `played` has held for an idle poll. Commands wake the loop at any time: two equal
+    /// reads alone do not show that a device buffer came and went between them.
+    pub(super) fn held(&mut self, played: u64, now: Instant) -> bool {
+        match self.0 {
+            Some((count, since)) if count == played => now.duration_since(since) >= IDLE_POLL,
+            _ => {
+                self.0 = Some((played, now));
+                false
+            }
+        }
+    }
+}
 
 /// What the control thread reads for a decode thread that hung up before it was retired.
 const DECODER_LOST: &str = "the decoder stopped unexpectedly";
@@ -212,8 +231,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         self.store_finished_ciphertext();
 
                         self.pending_complete = true;
-                        self.last_played_snapshot =
-                            self.played_samples.load(Relaxed).wrapping_sub(1);
+                        self.drain_watch = DrainWatch::default();
                         crate::vprintln!(
                             "[DRAIN]  Waiting for ring buffer drain (decoded={}, played={}, duration={:.2}s)",
                             self.decoded_samples.load(Relaxed),
@@ -512,7 +530,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.cancel_crossfade();
             self.stop_decode();
             self.pending_complete = false;
-            self.last_played_snapshot = 0;
+            self.drain_watch = DrainWatch::default();
             self.has_track = false;
             self.is_playing = false;
             self.current_track_id = None;
@@ -526,9 +544,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return;
         }
 
-        // The drain check below compares played_samples against its own previous snapshot;
-        // a paused stream freezes that counter, and the track then reads as completed.
+        // The drain check below takes a played count that stops moving for a finished track. A
+        // paused stream stops it too: that time must not count.
         if !self.is_playing {
+            self.drain_watch = DrainWatch::default();
             return;
         }
 
@@ -536,6 +555,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // asked for another position: the track is not over.
         if self.pending_complete && !self.seeking {
             let played = self.played_samples.load(Relaxed);
+            let drained = played > 0 && self.drain_watch.held(played, Instant::now());
             // A fade in flight owns this transition, and this counter cannot describe it:
             // `fade_pos` advances on the callback's own clock while `played_samples`
             // advances only by what the outgoing ring supplied. One underrun parts them for
@@ -545,20 +565,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // leaving silence and a dead queue with 2.0s undelivered. A promotion is what
             // ends a faded track; the fade ends by its own swap or by a cancel, never here.
             // The comment below calls that unreachable, on a clamp this counter does not keep.
-            if played > 0 && played == self.last_played_snapshot && self.pending_crossfade.is_some()
-            {
+            if drained && self.pending_crossfade.is_some() {
                 crate::vprintln!(
                     "[XFADE] the outgoing counter stalled at {played} (decoded={}) with a fade in flight; leaving the transition to the promotion",
                     self.decoded_samples.load(Relaxed),
                 );
-            } else if played > 0 && played == self.last_played_snapshot {
+            } else if drained {
                 crate::vprintln!(
                     "[DRAIN]  Ring buffer drained (played={}, decoded={})",
                     played,
                     self.decoded_samples.load(Relaxed),
                 );
                 self.pending_complete = false;
-                self.last_played_snapshot = 0;
                 // No fade can be in flight here, the branch above having taken that case, so
                 // `stop_decode` below is free to drop the cpal stream. A played-out track owns
                 // no resume position, and a same-URL reload must rebuild rather than resume in
@@ -588,7 +606,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.current_duration = 0.0;
                 return;
             }
-            self.last_played_snapshot = played;
         }
 
         // Emit time update
