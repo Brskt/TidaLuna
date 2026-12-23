@@ -64,9 +64,6 @@ fn schema_version(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 pub(crate) fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", ROUTINE_SYNC)?;
-
     // The stamp lands with the tables it vouches for, or not at all. The write lock is taken up
     // front when the stamp is owed: a snapshot that began as a read cannot be upgraded once another
     // writer has committed.
@@ -83,7 +80,12 @@ pub(crate) fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     if owed {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
-    tx.commit()
+    tx.commit()?;
+
+    // After the tables: the switch alone writes a page with no schema, and a launch killed there
+    // would leave a file that `table_vanished` reads as damage.
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", ROUTINE_SYNC)
 }
 
 /// What opening the store found. Each outcome is announced differently, hence named.
