@@ -1025,6 +1025,10 @@ fn render_thread_inner(
                             }
                         }
 
+                        // This wake starts the last PCM: one more, and Stop() no longer cuts it.
+                        if let Some(ref ev) = ctx.h_event {
+                            let _ = ev.wait_for_event(EVENT_WAIT_RUNNING_MS);
+                        }
                         ctx.stop_audio_client();
                         ctx.client_started = false;
                         ctx.current_stream_id = None;
