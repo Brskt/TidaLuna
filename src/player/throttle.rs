@@ -28,7 +28,7 @@ pub(crate) enum Throttled {
 /// instead of decoding the whole track into the command channel. Escapes:
 /// cancel, drain, or a seek on `seek_rx`, handed back as `Seek`. A pending
 /// live seek skips the wait (it must reach the buffer-flushing seek handler),
-/// a retried failed initial seek does not (it re-arms every iteration).
+/// the initial seek does not (it may re-arm every iteration).
 pub(crate) fn throttle_decode_ahead(
     sent: u64,
     consumed: &AtomicU64,

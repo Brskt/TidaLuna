@@ -10,7 +10,8 @@ use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::audio::AudioCodecParameters;
 
 use super::{Closed, Feed, FeedSink, run};
-use crate::player::buffer::RamBuffer;
+use crate::player::buffer::{DownloadFailure, RamBuffer, RamBufferWriter};
+use crate::player::dash_fixture::{Durations, dash_track, seconds};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::seek_request::SeekRequest;
 use crate::player::thread::wav_fixture::wav_s16_mono;
@@ -42,7 +43,8 @@ enum Seen {
     },
 }
 
-struct FakeSink(mpsc::Sender<Seen>);
+/// With a writer, the download is lost as `StartStream` goes out, ahead of the initial seek.
+struct FakeSink(mpsc::Sender<Seen>, Option<RamBufferWriter>);
 
 impl FeedSink for FakeSink {
     const TAG: &'static str = "[TEST]";
@@ -60,6 +62,11 @@ impl FeedSink for FakeSink {
     }
 
     fn send(&self, feed: Feed) -> Result<(), Closed> {
+        if matches!(feed, Feed::StartStream { .. })
+            && let Some(writer) = &self.1
+        {
+            writer.finish_with_error(DownloadFailure::Source, "gone".into());
+        }
         let seen = match feed {
             Feed::StartupFailed { error, cause } | Feed::DecodeFailed { error, cause } => {
                 Seen::Failed { error, cause }
@@ -101,18 +108,25 @@ struct Feeding {
 
 impl Feeding {
     fn start() -> Self {
-        let wav = wav_s16_mono(RATE, &[0; FRAMES]);
+        Self::over(wav_s16_mono(RATE, &[0; FRAMES]))
+    }
+
+    fn over(source: Vec<u8>) -> Self {
+        Self::opening(source, None)
+    }
+
+    fn opening(source: Vec<u8>, seek_to: Option<f64>) -> Self {
         let (seen_tx, seen) = mpsc::channel();
         let (seek_tx, seek_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let reader = RamBuffer::from_complete(wav);
+            let reader = RamBuffer::from_complete(source);
             let whole = reader.clone();
             run(
-                FakeSink(seen_tx),
+                FakeSink(seen_tx, None),
                 Box::new(reader),
                 &whole,
                 &AtomicBool::new(false),
-                None,
+                seek_to,
                 0,
                 &seek_rx,
                 &AtomicU64::new(0),
@@ -221,4 +235,45 @@ fn an_out_of_range_seek_is_refused_not_dropped() {
         "the refusal must leave the loop parked"
     );
     feeding.finish();
+}
+
+/// An initial seek the source refuses is answered, not run again before every packet.
+#[test]
+fn an_initial_seek_past_the_end_is_refused() {
+    let feeding = Feeding::opening(wav_s16_mono(RATE, &[0; FRAMES]), Some(500.0));
+    feeding.assert_started();
+    assert_eq!(feeding.next(), (Seen::SeekFailed { gen_id: 0 }, 0));
+    let (end, played) = feeding.next();
+    assert_eq!(end, Seen::EndStream);
+    assert!(played > 0, "the track did not play after the refusal");
+    feeding.finish();
+}
+
+/// A lost download says nothing about the target. Refusing the seek would erase the stored resume
+/// position.
+#[test]
+fn a_download_lost_before_the_initial_seek_refuses_nothing() {
+    // A shorter track would sit whole in the read-ahead and hide the loss.
+    let data = dash_track(&[1000; 4], Durations::PerSample);
+    let (source, writer) = RamBuffer::new_for_test(data.len() as u64);
+    writer.write_counted(&data);
+    let (seen_tx, seen) = mpsc::channel();
+    let (_, seek_rx) = mpsc::channel();
+    let whole = source.clone();
+    let result = run(
+        FakeSink(seen_tx, Some(writer)),
+        Box::new(source),
+        &whole,
+        &AtomicBool::new(false),
+        Some(seconds(&[2500])),
+        0,
+        &seek_rx,
+        &AtomicU64::new(0),
+    );
+    assert!(result.is_err(), "the decode survived the lost download");
+    assert!(
+        !seen
+            .iter()
+            .any(|event| event == Seen::SeekFailed { gen_id: 0 })
+    );
 }

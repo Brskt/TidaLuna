@@ -499,7 +499,7 @@ impl RenderContext {
             );
             return;
         }
-        // Splits the gap between the decoder's `live seek` and the return to active: this
+        // Splits the gap between the decoder's `seek to` and the return to active: this
         // line is the render side receiving it, the cushion line below is real PCM
         // resuming. Without both, that interval is one unattributed block.
         crate::vprintln!("[WASAPI] seek reset received at {start_secs:.1}s");

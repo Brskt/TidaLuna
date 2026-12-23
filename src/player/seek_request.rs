@@ -11,14 +11,15 @@ pub(crate) struct SeekRequest {
 #[derive(Debug)]
 pub(crate) enum PendingSeek {
     Idle,
-    /// The initial seek failed on data not downloaded yet: retried every pass, never refused.
-    Retry(SeekRequest),
+    /// The initial seek, the only one a miss may keep armed.
+    Initial(SeekRequest),
     /// A live seek that arrived while throttled or parked: applied on the next pass.
     Live(SeekRequest),
 }
 
 impl PendingSeek {
-    /// A pending live seek skips the wait (it must reach the flushing handler); a retry does not.
+    /// A pending live seek skips the wait (it must reach the flushing handler); the initial one
+    /// does not.
     pub(crate) fn throttles(&self) -> bool {
         !matches!(self, Self::Live(_))
     }
@@ -30,20 +31,20 @@ impl PendingSeek {
     pub(crate) fn take(&mut self) -> Option<Attempt> {
         match std::mem::replace(self, Self::Idle) {
             Self::Idle => None,
-            Self::Retry(request) => Some(Attempt {
+            Self::Initial(request) => Some(Attempt {
                 request,
-                retry: true,
+                initial: true,
             }),
             Self::Live(request) => Some(Attempt::live(request)),
         }
     }
 }
 
-/// One seek about to be applied, and whether it came from the retry slot.
+/// One seek about to be applied.
 #[derive(Debug)]
 pub(crate) struct Attempt {
     pub(crate) request: SeekRequest,
-    retry: bool,
+    initial: bool,
 }
 
 /// What a failed attempt becomes.
@@ -57,13 +58,14 @@ impl Attempt {
     pub(crate) fn live(request: SeekRequest) -> Self {
         Self {
             request,
-            retry: false,
+            initial: false,
         }
     }
 
-    /// A failed retry stays armed; a failed live seek is refused to its own caller.
-    pub(crate) fn miss(self) -> Miss {
-        if self.retry {
+    /// An initial seek the download failed stays armed. Any other miss is a verdict on the target,
+    /// refused to its caller: bytes not downloaded yet block a read, they do not fail it.
+    pub(crate) fn miss(self, download_failed: bool) -> Miss {
+        if self.initial && download_failed {
             Miss::Retry(self.request)
         } else {
             Miss::Refuse(self.request)

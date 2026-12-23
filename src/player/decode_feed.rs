@@ -163,61 +163,13 @@ pub(super) fn run<S: FeedSink>(
     })
     .map_err(|_| "failed to send StartStream".to_string())?;
 
-    // Source seek AFTER StartStream, letting a forward seek past the buffered PCM move
-    // (mirrors do_decode_seek). On success re-base the backend via ResetForSeek; on
-    // failure (offset not yet downloaded) seed an initial seek the decode loop
-    // retries, rather than playing from 0.
-    let mut pending = PendingSeek::Idle;
-    if let Some(t) = seek_to
-        && t > 0.0
-    {
-        if let Some(time_pos) = symphonia::core::units::Time::try_from_secs_f64(t) {
-            match format_reader.seek(
-                symphonia::core::formats::SeekMode::Coarse,
-                symphonia::core::formats::SeekTo::Time {
-                    time: time_pos,
-                    track_id: Some(track.id),
-                },
-            ) {
-                Ok(seeked) => {
-                    let actual = if sample_rate > 0 {
-                        seeked.actual_ts.get() as f64 / sample_rate as f64
-                    } else {
-                        t
-                    };
-                    crate::vprintln!("{tag} decoder seek to {t:.1}s (actual {actual:.1}s)");
-                    if sink
-                        .send(Feed::ResetForSeek {
-                            gen_id: seek_gen_id,
-                            start_secs: actual,
-                        })
-                        .is_err()
-                    {
-                        return Ok(());
-                    }
-                }
-                Err(e) => {
-                    crate::vprintln!("{tag} decoder seek to {t:.1}s failed, will retry: {e}");
-                    pending = PendingSeek::Retry(SeekRequest {
-                        secs: t,
-                        gen_id: seek_gen_id,
-                    });
-                }
-            }
-        } else {
-            // A target that `Time` cannot represent will not become representable: refuse it
-            // rather than arm a retry that can only fail the same way.
-            crate::vprintln!("{tag} decoder seek to {t:.1}s is out of range");
-            if sink
-                .send(Feed::SeekFailed {
-                    gen_id: seek_gen_id,
-                })
-                .is_err()
-            {
-                return Ok(());
-            }
-        }
-    }
+    let mut pending = match seek_to {
+        Some(secs) if secs > 0.0 => PendingSeek::Initial(SeekRequest {
+            secs,
+            gen_id: seek_gen_id,
+        }),
+        _ => PendingSeek::Idle,
+    };
 
     // Past StartStream, the backend already holds this stream and `DecodeFailed` is the
     // right carrier. Unreported, the device stays open on a stream that never yields a
@@ -256,10 +208,9 @@ pub(super) fn run<S: FeedSink>(
             Throttled::Proceed => {}
         }
 
-        // Apply the pending seek in place (no re-probe), mirroring do_decode_seek.
-        // Start from a seeded initial seek, then let a newer live seek win. On
-        // success the backend flushes between old and new PCM (channel order is the
-        // epoch); a failed initial seek re-seeds for a later retry.
+        // Apply the pending seek in place (no re-probe), mirroring do_decode_seek. Start from a
+        // seeded initial seek, then let a newer live seek win. On success the backend flushes
+        // between old and new PCM (channel order is the epoch).
         let mut attempt = pending.take();
         while let Ok(request) = seek_rx.try_recv() {
             attempt = Some(Attempt::live(request));
@@ -270,7 +221,7 @@ pub(super) fn run<S: FeedSink>(
             && symphonia::core::units::Time::try_from_secs_f64(a.request.secs).is_none()
         {
             let SeekRequest { secs: t, gen_id } = a.request;
-            crate::vprintln!("{tag} live seek to {t:.1}s is out of range");
+            crate::vprintln!("{tag} seek to {t:.1}s is out of range");
             attempt = None;
             if sink.send(Feed::SeekFailed { gen_id }).is_err() {
                 return Ok(());
@@ -295,7 +246,7 @@ pub(super) fn run<S: FeedSink>(
                     } else {
                         t
                     };
-                    crate::vprintln!("{tag} live seek to {t:.1}s (actual {actual:.1}s)");
+                    crate::vprintln!("{tag} seek to {t:.1}s (actual {actual:.1}s)");
                     if sink
                         .send(Feed::ResetForSeek {
                             gen_id,
@@ -307,9 +258,13 @@ pub(super) fn run<S: FeedSink>(
                     }
                 }
                 Err(e) => {
-                    crate::vprintln!("{tag} live seek to {t:.1}s failed: {e}");
-                    match attempt.miss() {
-                        Miss::Retry(request) => pending = PendingSeek::Retry(request),
+                    crate::vprintln!("{tag} seek to {t:.1}s failed: {e}");
+                    // A download the server refuses is classified `Source`: only `has_failed`
+                    // tells it apart.
+                    let download_failed =
+                        whole.has_failed() || classify_packet_failure(&e) == PacketFailure::Network;
+                    match attempt.miss(download_failed) {
+                        Miss::Retry(request) => pending = PendingSeek::Initial(request),
                         Miss::Refuse(request) => {
                             if sink
                                 .send(Feed::SeekFailed {

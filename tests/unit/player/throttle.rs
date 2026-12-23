@@ -90,7 +90,7 @@ fn failed_initial_seek_retry_stays_throttled() {
         10,
         &cancel,
         &rx,
-        &PendingSeek::Retry(request(5.0)),
+        &PendingSeek::Initial(request(5.0)),
     );
     assert!(matches!(result, Throttled::Seek(r) if r == request(42.0)));
 }
