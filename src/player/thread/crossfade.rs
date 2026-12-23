@@ -158,23 +158,22 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         else {
             return;
         };
-        // Refusing is final for this staged track. The arming predicate stays true
-        // once it trips. Re-deciding every poll tick would repeat the work for
-        // the whole tail of the track and log the same refusal dozens of times.
+        // A recorded refusal is a fact about the staged track itself, final for it. Re-deciding
+        // every poll tick would repeat the work and the log for the whole tail of the track.
         if self.xfade_refused_url.as_deref() == Some(next.url.as_str()) {
             return;
         }
         let Some(len_samples) =
-        // Decided here, once the track is known, to let a refusal be recorded: the
-        // arming predicate stays true for the rest of the track, and an unrecorded
-        // refusal repeats on every poll tick.
             crate::player::crossfade::fade_len_samples(per_second, self.crossfade_secs, remaining)
         else {
-            crate::vprintln!(
-                "[XFADE] only {:.2}s of the track left, falling back to a cut",
-                remaining as f64 / per_second.max(1) as f64
-            );
-            self.xfade_refused_url = Some(next.url);
+            // Never recorded: a seek back gives the track its time again. Said once.
+            if self.xfade_waiting_url.as_deref() != Some(next.url.as_str()) {
+                crate::vprintln!(
+                    "[XFADE] only {:.2}s of the track left, falling back to a cut",
+                    remaining as f64 / per_second.max(1) as f64
+                );
+                self.xfade_waiting_url = Some(next.url);
+            }
             return;
         };
         // `cached` names the disk entry the bytes came from; `None` for the preload record's
