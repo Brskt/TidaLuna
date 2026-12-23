@@ -59,11 +59,13 @@ const REFUSED: &[c_long] = &[
     libc::SYS_inotify_init1,
     libc::SYS_inotify_add_watch,
     libc::SYS_fanotify_init,
-    // A file's attributes by its path. One of them is its access list, which sets its mode.
+    // A file's attributes. One of them is its access list, which sets its mode.
     libc::SYS_setxattr,
     libc::SYS_lsetxattr,
+    libc::SYS_fsetxattr,
     libc::SYS_removexattr,
     libc::SYS_lremovexattr,
+    libc::SYS_fremovexattr,
     libc::SYS_getxattr,
     libc::SYS_lgetxattr,
     libc::SYS_listxattr,
@@ -99,22 +101,32 @@ const OPENS: &[(c_long, u32)] = &[(libc::SYS_open, ARG1_AT), (libc::SYS_openat, 
 #[cfg(target_arch = "aarch64")]
 const OPENS: &[(c_long, u32)] = &[(libc::SYS_openat, ARG2_AT)];
 
-/// Change a file's mode, owner or times by its path, which no Landlock right covers. The forms that
-/// take an open descriptor stay.
+/// Change a file's mode, owner or times, by path or by descriptor. No Landlock right covers them,
+/// and the descriptor of a file granted for reading only is enough for the kernel.
 #[cfg(target_arch = "x86_64")]
-const METADATA_BY_PATH: &[c_long] = &[
+const METADATA: &[c_long] = &[
     libc::SYS_chmod,
+    libc::SYS_fchmod,
     libc::SYS_fchmodat,
     SYS_FCHMODAT2,
     libc::SYS_chown,
+    libc::SYS_fchown,
     libc::SYS_lchown,
     libc::SYS_fchownat,
     libc::SYS_utime,
     libc::SYS_utimes,
     libc::SYS_futimesat,
+    libc::SYS_utimensat,
 ];
 #[cfg(target_arch = "aarch64")]
-const METADATA_BY_PATH: &[c_long] = &[libc::SYS_fchmodat, SYS_FCHMODAT2, libc::SYS_fchownat];
+const METADATA: &[c_long] = &[
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    SYS_FCHMODAT2,
+    libc::SYS_fchown,
+    libc::SYS_fchownat,
+    libc::SYS_utimensat,
+];
 
 /// Offsets in `struct seccomp_data`. An argument takes eight bytes, its low half first.
 const NR_AT: u32 = 0;
@@ -249,19 +261,9 @@ fn program(reach: Reach, abi: u32) -> Vec<sock_filter> {
     }
     // Its flags are in memory, out of the filter's reach. On ENOSYS, Bun opens with `openat`.
     program.extend(answer(libc::SYS_openat2, UNKNOWN));
-    for nr in METADATA_BY_PATH {
+    for nr in METADATA {
         program.extend(answer(*nr, REFUSE));
     }
-    program.extend([
-        // A null path means the descriptor, which is how `futimens` calls it.
-        jump(BPF_JEQ, libc::SYS_utimensat as u32, 0, 6),
-        load(ARG1_AT),
-        jump(BPF_JEQ, 0, 0, 2),
-        load(ARG1_AT + 4),
-        jump(BPF_JEQ, 0, 1, 0),
-        verdict(REFUSE),
-        load(NR_AT),
-    ]);
     if abi < 3 {
         program.extend(answer(libc::SYS_truncate, REFUSE));
     }

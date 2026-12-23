@@ -237,8 +237,8 @@ async fn a_process_reaches_its_folder_and_the_network_it_was_granted() {
     }
 }
 
-// What the filter itself answers, asked in the forked child: Bun never runs. A null path or a
-// size of 0 makes the kernel answer something else wherever a rule is gone.
+// What the filter itself answers, asked in the forked child: Bun never runs. A null path, a size
+// of 0 or a descriptor of -1 makes the kernel answer something else wherever a rule is gone.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_call_the_filter_answers_gets_that_answer() {
@@ -252,6 +252,9 @@ async fn a_call_the_filter_answers_gets_that_answer() {
         (3, openat, [AT_CWD, 0, MODE_3], libc::EPERM),
         #[cfg(target_arch = "x86_64")]
         (3, libc::SYS_open, [0, MODE_3, 0], libc::EPERM),
+        (3, libc::SYS_fchmod, [-1, 0, 0], libc::EPERM),
+        (3, libc::SYS_utimensat, [-1, 0, 0], libc::EPERM),
+        (3, libc::SYS_fsetxattr, [-1, 0, 0], libc::EPERM),
         (2, openat, [AT_CWD, 0, TRUNCATING_READ], libc::EPERM),
         (2, openat, [AT_CWD, 0, 0], libc::EFAULT),
     ] {
