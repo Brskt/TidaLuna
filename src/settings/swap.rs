@@ -27,8 +27,9 @@ pub(crate) fn aside_name(path: &Path) -> PathBuf {
         .expect("an unused name exists")
 }
 
-/// Drops all but the newest `KEPT_ASIDES` copies, each with its companions.
-fn prune_asides(path: &Path) {
+/// Keeps `made`, the copy just written, and the newest others, `KEPT_ASIDES` in all. The names
+/// carry the clock, which may have gone back since an earlier copy.
+fn prune_asides(path: &Path, made: &Path) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return;
     };
@@ -38,6 +39,7 @@ fn prune_asides(path: &Path) {
     };
     let mut asides: Vec<(u128, u32, PathBuf)> = entries
         .flatten()
+        .filter(|entry| Some(entry.file_name().as_os_str()) != made.file_name())
         .filter_map(|entry| {
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let (ms, n) = file_name.strip_prefix(&prefix)?.split_once('-')?;
@@ -45,7 +47,7 @@ fn prune_asides(path: &Path) {
         })
         .collect();
     asides.sort();
-    let surplus = asides.len().saturating_sub(KEPT_ASIDES);
+    let surplus = asides.len().saturating_sub(KEPT_ASIDES - 1);
     for (_, _, aside) in asides.into_iter().take(surplus) {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(beside(&aside, suffix));
@@ -135,7 +137,7 @@ pub(crate) fn promote(path: &Path, new: &Path, aside: &Path) -> Result<(), Strin
         let _ = std::fs::remove_file(new);
         return Err(format!("rename over: {e}"));
     }
-    prune_asides(path);
+    prune_asides(path, aside);
     Ok(())
 }
 

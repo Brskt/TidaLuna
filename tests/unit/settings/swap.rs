@@ -180,9 +180,9 @@ fn a_damaged_store_is_copied_aside_byte_for_byte_with_no_companions() {
 fn the_copies_of_damaged_stores_are_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let path = seeded(dir.path());
-    for _ in 0..(KEPT_ASIDES + 3) {
-        ruin_page(&path, root_page(&path, "settings"));
-        drop(open(&path).unwrap());
+    // Copies named while the clock was ahead of where it is now.
+    for n in 0..KEPT_ASIDES {
+        std::fs::write(beside(&path, &format!(".corrupt-{}-{n}", u64::MAX)), b"x").unwrap();
     }
     let before = asides(&path);
     ruin_page(&path, root_page(&path, "settings"));
