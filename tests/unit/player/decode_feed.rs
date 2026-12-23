@@ -237,6 +237,23 @@ fn an_out_of_range_seek_is_refused_not_dropped() {
     feeding.finish();
 }
 
+/// The fixture's payloads decode to no sample: only the events tell.
+#[test]
+fn a_seek_back_after_the_end_of_an_mp4_does_not_fail_the_track() {
+    let feeding = Feeding::over(dash_track(&[4, 4], Durations::PerSample));
+    assert!(matches!(feeding.next().0, Seen::StartStream { .. }));
+    assert_eq!(feeding.next().0, Seen::EndStream);
+
+    let seek = SeekRequest {
+        secs: 0.0,
+        gen_id: 1,
+    };
+    feeding.seek_tx.send(seek).unwrap();
+    assert!(matches!(feeding.next().0, Seen::ResetForSeek { .. }));
+    assert_eq!(feeding.next().0, Seen::EndStream);
+    feeding.finish();
+}
+
 /// An initial seek the source refuses is answered, not run again before every packet.
 #[test]
 fn an_initial_seek_past_the_end_is_refused() {

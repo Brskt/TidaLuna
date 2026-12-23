@@ -3,6 +3,7 @@ use super::seek_epoch::SeekEpoch;
 use super::{DecodeCommand, DecodeEvent};
 use crate::player::buffer::{RamBuffer, ReadStop};
 use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
+use crate::player::rewindable::rewindable;
 use crate::player::source_format::SourceFormat;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -363,6 +364,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                 return;
             }
         };
+    format = rewindable(format, &stop_state);
 
     let Some((track, audio_params)) = format.tracks().iter().find_map(|t| match &t.codec_params {
         Some(CodecParameters::Audio(p)) => Some((t, p)),

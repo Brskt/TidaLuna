@@ -20,6 +20,7 @@ pub(crate) mod normalization;
 mod packet_failure;
 mod protocol;
 mod resume;
+mod rewindable;
 // The seek state the shared bypass decode loop keeps, compiled wherever that loop is.
 #[cfg(any(target_os = "windows", test))]
 mod seek_request;

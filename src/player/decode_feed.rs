@@ -15,6 +15,7 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::player::buffer::RamBuffer;
 use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
+use crate::player::rewindable::rewindable;
 use crate::player::seek_request::{Attempt, Miss, PendingSeek, SeekRequest};
 use crate::player::throttle::{DECODE_AHEAD_SECS, Throttled, throttle_decode_ahead};
 
@@ -121,6 +122,7 @@ pub(super) fn run<S: FeedSink>(
                 classify_packet_failure(&e),
             )
         })?;
+    format_reader = rewindable(format_reader, whole);
 
     // Everything past the probe reads what it already holds: the bytes arrived and say
     // something unusable, which is the source's fault however the connection behaved.

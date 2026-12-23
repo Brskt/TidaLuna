@@ -18,6 +18,7 @@ use super::{
     push_samples, push_until_settled, spawn_decode_thread,
 };
 use crate::player::buffer::RamBuffer;
+use crate::player::dash_fixture::{Durations, SAMPLE_RATE, dash_track};
 use crate::player::thread::seek_epoch::SeekEpoch;
 use crate::player::thread::wav_fixture::wav_s16_mono;
 use std::sync::Arc;
@@ -685,6 +686,22 @@ fn a_refused_seek_while_parked_announces_the_completion_again() {
         decoding.completions, 2,
         "the refused seek left the track with no completion to end on"
     );
+}
+
+/// The fixture's payloads decode to no sample: only the events tell.
+#[test]
+fn a_seek_back_after_the_end_of_an_mp4_does_not_fail_the_track() {
+    let track = dash_track(&[4, 4], Durations::PerSample);
+    let mut decoding = Decoding::start(track, 8_192, SAMPLE_RATE);
+    let mut received: Vec<f32> = Vec::new();
+    decoding.send(DecodeCommand::Resume);
+    decoding.drain_until_complete(&mut received);
+
+    decoding.completions = 0;
+    decoding.send(DecodeCommand::Seek(0.0, 1));
+    decoding.drain_until_complete(&mut received);
+    decoding.stop();
+    assert_eq!(decoding.acks, vec![(1, false)]);
 }
 
 #[test]
