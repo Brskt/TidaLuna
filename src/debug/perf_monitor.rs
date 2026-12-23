@@ -89,7 +89,9 @@ fn run() {
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
+            // Linux lists each thread as a process carrying the whole process's memory.
             ProcessRefreshKind::nothing()
+                .without_tasks()
                 .with_cpu()
                 .with_memory()
                 .with_cmd(UpdateKind::OnlyIfNotSet),
