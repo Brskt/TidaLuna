@@ -252,6 +252,8 @@ async fn a_call_the_filter_answers_gets_that_answer() {
         (3, openat, [AT_CWD, 0, MODE_3], libc::EPERM),
         #[cfg(target_arch = "x86_64")]
         (3, libc::SYS_open, [0, MODE_3, 0], libc::EPERM),
+        (3, libc::SYS_mq_open, [0, 0, 0], libc::EPERM),
+        (3, libc::SYS_mq_unlink, [0, 0, 0], libc::EPERM),
         (3, libc::SYS_fchmod, [-1, 0, 0], libc::EPERM),
         (3, libc::SYS_utimensat, [-1, 0, 0], libc::EPERM),
         (3, libc::SYS_fsetxattr, [-1, 0, 0], libc::EPERM),

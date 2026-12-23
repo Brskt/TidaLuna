@@ -39,6 +39,9 @@ const REFUSED: &[c_long] = &[
     libc::SYS_keyctl,
     libc::SYS_add_key,
     libc::SYS_request_key,
+    // The message queues programs share by name.
+    libc::SYS_mq_open,
+    libc::SYS_mq_unlink,
     // The memory, queues and semaphores programs share by number.
     libc::SYS_shmget,
     libc::SYS_shmat,
