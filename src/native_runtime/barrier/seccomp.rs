@@ -4,9 +4,10 @@
 use std::io;
 
 use libc::{
-    BPF_ABS, BPF_JEQ, BPF_JGT, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W, CLONE_THREAD,
-    PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
-    SECCOMP_RET_KILL_PROCESS, c_long, sock_filter, sock_fprog,
+    BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JGT, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
+    CLONE_THREAD, O_RDWR, O_TRUNC, O_WRONLY, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP,
+    SECCOMP_MODE_FILTER, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, c_long,
+    sock_filter, sock_fprog,
 };
 use tokio::process::Command;
 
@@ -91,6 +92,12 @@ const OWNERS: [(c_long, u32); 4] = [
 const FORKS: &[c_long] = &[libc::SYS_fork, libc::SYS_vfork];
 #[cfg(target_arch = "aarch64")]
 const FORKS: &[c_long] = &[];
+
+/// The calls that open a file, with where each takes its flags. aarch64 has no `open`.
+#[cfg(target_arch = "x86_64")]
+const OPENS: &[(c_long, u32)] = &[(libc::SYS_open, ARG1_AT), (libc::SYS_openat, ARG2_AT)];
+#[cfg(target_arch = "aarch64")]
+const OPENS: &[(c_long, u32)] = &[(libc::SYS_openat, ARG2_AT)];
 
 /// Change a file's mode, owner or times by its path, which no Landlock right covers. The forms that
 /// take an open descriptor stay.
@@ -191,6 +198,18 @@ fn refuse_unless(nr: c_long, at: u32, value: u32) -> [sock_filter; 5] {
     steps
 }
 
+/// Refuses `nr` when the bits of `mask` in its argument at `at` are `value`.
+fn refuse_bits(nr: c_long, at: u32, mask: u32, value: u32) -> [sock_filter; 6] {
+    [
+        jump(BPF_JEQ, nr as u32, 0, 5),
+        load(at),
+        step(BPF_ALU | BPF_AND | BPF_K, 0, 0, mask),
+        jump(BPF_JEQ, value, 0, 1),
+        verdict(REFUSE),
+        load(NR_AT),
+    ]
+}
+
 /// `execve` stays, Bun itself starts with it. The filter outlives it and cannot be lifted.
 fn program(reach: Reach, abi: u32) -> Vec<sock_filter> {
     let mut program = vec![
@@ -217,6 +236,19 @@ fn program(reach: Reach, abi: u32) -> Vec<sock_filter> {
     ]);
     // It opens sockets on its own, past the tests below. Bun never asks for it.
     program.extend(answer(libc::SYS_io_uring_setup, UNKNOWN));
+    // Landlock asks no right for access mode 3: its descriptor takes `ioctl`s and reads attributes
+    // of a file no rule grants, and `O_TRUNC` empties that file before ABI 3.
+    // Not `O_ACCMODE`: musl's takes `O_PATH` in too.
+    const MODE: u32 = (O_WRONLY | O_RDWR) as u32;
+    for (nr, at) in OPENS {
+        program.extend(refuse_bits(*nr, *at, MODE, MODE));
+        if abi < 3 {
+            // This Landlock asks nothing for truncating a file opened to read.
+            program.extend(refuse_bits(*nr, *at, MODE | O_TRUNC as u32, O_TRUNC as u32));
+        }
+    }
+    // Its flags are in memory, out of the filter's reach. On ENOSYS, Bun opens with `openat`.
+    program.extend(answer(libc::SYS_openat2, UNKNOWN));
     for nr in METADATA_BY_PATH {
         program.extend(answer(*nr, REFUSE));
     }

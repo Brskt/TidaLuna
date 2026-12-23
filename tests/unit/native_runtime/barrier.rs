@@ -237,6 +237,38 @@ async fn a_process_reaches_its_folder_and_the_network_it_was_granted() {
     }
 }
 
+// What the filter itself answers, asked in the forked child: Bun never runs. A null path or a
+// size of 0 makes the kernel answer something else wherever a rule is gone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_call_the_filter_answers_gets_that_answer() {
+    const AT_CWD: libc::c_long = libc::AT_FDCWD as libc::c_long;
+    const MODE_3: libc::c_long = 3;
+    const TRUNCATING_READ: libc::c_long = libc::O_TRUNC as libc::c_long;
+    let openat = libc::SYS_openat;
+    for (abi, nr, args, expected) in [
+        (3, libc::SYS_clone3, [0, 0, 0], libc::ENOSYS),
+        (3, libc::SYS_openat2, [AT_CWD, 0, 0], libc::ENOSYS),
+        (3, openat, [AT_CWD, 0, MODE_3], libc::EPERM),
+        #[cfg(target_arch = "x86_64")]
+        (3, libc::SYS_open, [0, MODE_3, 0], libc::EPERM),
+        (2, openat, [AT_CWD, 0, TRUNCATING_READ], libc::EPERM),
+        (2, openat, [AT_CWD, 0, 0], libc::EFAULT),
+    ] {
+        let mut cmd = Command::new(bun());
+        seccomp::confine(&mut cmd, Reach::Nothing, abi);
+        // SAFETY: a bare system call in the forked child, whose arguments the kernel refuses.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::syscall(nr, args[0], args[1], args[2], 0 as libc::c_long);
+                Err(io::Error::last_os_error())
+            });
+        }
+        let answer = cmd.spawn().unwrap_err().raw_os_error();
+        assert_eq!(answer, Some(expected), "abi {abi}, call {nr}, {args:?}");
+    }
+}
+
 // Bun watches the app to end with it, and its profile keeps other processes from it: one that stops
 // seeing the app would leave every plugin running after a crash.
 #[cfg(target_os = "macos")]
