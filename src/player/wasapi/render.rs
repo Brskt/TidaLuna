@@ -443,14 +443,13 @@ impl RenderContext {
         });
     }
 
-    /// What a `Pause` means to the playing render loop, apart from `apply_play` for the seam
-    /// it gives a test. Stream-scoped: a stale pause from a superseded track must not stop the
-    /// live stream; one for a not-yet-adopted stream is latched, making its StartStream start
-    /// paused.
+    /// What a `Pause` means wherever it reaches the render loop. Stream-scoped: a stale pause
+    /// from a superseded track must not stop the live stream; one for a not-yet-adopted stream
+    /// is latched, making its StartStream start paused.
     fn apply_pause(&mut self, event_tx: &mpsc::Sender<ExclusiveEvent>, stream_id: u32) {
         if self.current_stream_id != Some(stream_id) {
             self.pending_transport = Some((stream_id, false));
-        } else {
+        } else if self.state == RenderState::Playing {
             // The clock stops for real here, and `pending_start` makes
             // resume re-prime a full period before Start(): a bare restart
             // over a stale tail saturates. A pause before the first write
@@ -745,9 +744,7 @@ fn render_thread_inner(
                     // race is certain: dropping them started a track after a pause request.
                     Ok(ExclusiveCommand::Play { stream_id }) => ctx.apply_play(event_tx, stream_id),
                     Ok(ExclusiveCommand::Pause { stream_id }) => {
-                        if ctx.current_stream_id != Some(stream_id) {
-                            ctx.pending_transport = Some((stream_id, false));
-                        }
+                        ctx.apply_pause(event_tx, stream_id)
                     }
                     // Idle is where a startup death is EXPECTED to land: the decoder gave up
                     // before the StartStream that would have left this state. Relaying it is
@@ -1160,11 +1157,7 @@ fn render_thread_inner(
                         ctx.apply_play(event_tx, stream_id)
                     }
                     Ok(ExclusiveCommand::Pause { stream_id }) => {
-                        // Already paused; only a pause for a not-yet-adopted stream
-                        // matters. Latching it makes its StartStream start paused.
-                        if ctx.current_stream_id != Some(stream_id) {
-                            ctx.pending_transport = Some((stream_id, false));
-                        }
+                        ctx.apply_pause(event_tx, stream_id)
                     }
                     Ok(ExclusiveCommand::StartStream(start)) => {
                         ctx.handle_start_stream(&device, event_tx, start)?;
