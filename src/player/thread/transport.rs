@@ -350,6 +350,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             PlaybackState::Active,
             self.current_seq,
         ));
+        // The page holds this `active` now: a reader still starved is announced on the next tick.
+        self.buffer_stalled = false;
 
         // The intent is spent either way. The position is the poll's to report: the played count
         // holds the landing once the seek is answered.
