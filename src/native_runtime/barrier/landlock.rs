@@ -237,7 +237,8 @@ fn holds_private_files(dir: &Path) -> bool {
 
 /// What Bun reads of itself in `/proc`. The whole folder would show the sockets of every process; a
 /// file of `task` would too, and Bun only lists that one.
-const OWN_PROC: [(&str, u64); 4] = [
+const OWN_PROC: [(&str, u64); 5] = [
+    ("stat", READ_FILE),
     ("statm", READ_FILE),
     ("maps", READ_FILE),
     ("cgroup", READ_FILE),
