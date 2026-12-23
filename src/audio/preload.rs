@@ -14,7 +14,7 @@ use crate::util::fmt::format_bytes;
 /// probes on the PLAYER thread, where a read that waits costs up to thirty seconds of frozen
 /// transport. The load path's own measured figure, and not sized to a whole fade: a larger
 /// "safety" margin threw away heads that were nearly there (188 KB arriving where 256 KB was
-/// demanded), and arming clamps the fade to whatever landed anyway.
+/// demanded), and arming waits for what its fade needs anyway.
 const HEAD_TARGET_BYTES: u64 = 64 * 1024;
 /// Generous on purpose, and nothing waits on it: this runs in its own task, seconds
 /// before any fade needs the bytes. Two seconds came from the load path, where a

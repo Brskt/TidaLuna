@@ -164,10 +164,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if self.xfade_refused_url.as_deref() == Some(next.url.as_str()) {
             return;
         }
+        let Some(len_samples) =
         // Decided here, once the track is known, to let a refusal be recorded: the
         // arming predicate stays true for the rest of the track, and an unrecorded
         // refusal repeats on every poll tick.
-        let Some(mut len_samples) =
             crate::player::crossfade::fade_len_samples(per_second, self.crossfade_secs, remaining)
         else {
             crate::vprintln!(
@@ -253,26 +253,25 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 }
             };
         // The head, not the whole track, is what a fade consumes, and the staged buffer is
-        // published while still filling: what has landed NOW is the real limit. Refusing
-        // instead made a 71 MB track a hard cut for want of the 1.2 MB six seconds of CD
+        // published while still filling: what has landed NOW is the real limit. Asking for the
+        // whole track made a 71 MB one a hard cut for want of the 1.2 MB six seconds of CD
         // FLAC uses. Bytes per second comes from the track's own size and duration.
-        len_samples = crate::player::crossfade::fade_len_from_staged(
+        let staged = crate::player::crossfade::fade_len_from_staged(
             len_samples,
             peek.buffer.written(),
             peek.buffer.total_len(),
             duration,
             per_second,
         );
-        if len_samples < per_second as usize {
-            // Under a second is not a fade. NOT recorded as a refusal: the bytes are
-            // still arriving, and the next poll tick may well have enough. Announced
-            // once for the same reason as the wait above: the poll runs four times a
-            // second for the whole tail of the track.
+        // A fade shorter than the outgoing tail mutes the rest of that tail until the swap.
+        // Not recorded as a refusal: a later tick finds less tail and, as a rule, more bytes.
+        if staged < len_samples {
+            // Said once, as the wait above: the poll runs four times a second for the whole tail.
             if self.xfade_waiting_url.as_deref() != Some(peek.track.url.as_str()) {
                 self.xfade_waiting_url = Some(peek.track.url.clone());
                 crate::vprintln!(
                     "[XFADE] only {:.2}s of the incoming track buffered, waiting",
-                    len_samples as f64 / per_second.max(1) as f64
+                    staged as f64 / per_second.max(1) as f64
                 );
             }
             return;

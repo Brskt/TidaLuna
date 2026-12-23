@@ -26,7 +26,7 @@ pub(crate) fn xfade_in_env(pos: usize, len: usize) -> f32 {
     (t * std::f32::consts::FRAC_PI_2).sin()
 }
 
-/// Shorten a fade to the audio the incoming track has actually staged.
+/// How much of a fade the incoming track can feed from the audio it has staged.
 ///
 /// The staged buffer is published while it is still filling: what has landed by
 /// arming time is the real limit rather than the track's size. Bytes per second is taken
