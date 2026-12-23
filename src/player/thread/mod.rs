@@ -190,10 +190,11 @@ pub(super) struct PlayerThread<F> {
     // ready state: a play racing ahead of the async load is not dropped, and
     // never applied to a track the user has since skipped past.
     pending_play: Option<u32>,
-    // Generation of the in-flight load (set by LoadStarted, cleared by
-    // LoadSettled/handle_stop). The signal that a no-track play should defer
-    // (a load is coming) rather than re-arm the retained source.
+    // Generation of the in-flight load (set by LoadStarted, cleared by LoadSettled, a stop and
+    // a device rebuild). A no-track play defers to it rather than re-arm the retained source.
     loading_gen: Option<u32>,
+    // What the latest stop minted, until a load starts: a Play after it re-arms from there.
+    stopped_gen: Option<u32>,
     // The load announced and not handled yet, with the latest seek made while it fetches.
     awaited_load: Option<load::AwaitedLoad>,
     current_duration: f64,
@@ -459,6 +460,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             orphaned: false,
             pending_play: None,
             loading_gen: None,
+            stopped_gen: None,
             awaited_load: None,
             current_duration: 0.0,
             crossfade_secs,
@@ -596,6 +598,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         stop(self);
         if !self.own_events_of(owners.minted) {
             self.event_owner.set(before);
+        }
+    }
+
+    /// A stop bars the load under way: a Play after it waits for no load and re-arms instead.
+    /// Skipped once something newer minted, which owns both fields.
+    fn retire_load_for_stop(&mut self, minted: u32) {
+        if minted == super::current_gen() {
+            self.loading_gen = None;
+            self.stopped_gen = Some(minted);
         }
     }
 
@@ -753,6 +764,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             PlayerCommand::Pause => self.handle_pause(),
             PlayerCommand::Stop(event_seq, owners) => {
                 self.stop_as(owners, |thread| thread.handle_stop(event_seq));
+                self.retire_load_for_stop(owners.minted);
             }
             PlayerCommand::Release(event_seq, owners) => {
                 self.stop_as(owners, |thread| thread.handle_release(event_seq));

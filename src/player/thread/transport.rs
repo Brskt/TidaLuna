@@ -209,7 +209,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // track to flush.rs (avoids a second CURRENT_TRACK lock).
                 crate::vprintln!("[PLAY]   no live pipeline; re-arming retained source");
                 if let Some(retained) = retained {
-                    self.request_replay(retained.track, retained.load_gen, true);
+                    // A stop after that load took a newer generation: this Play goes by that one.
+                    let expected = self.stopped_gen.unwrap_or(retained.load_gen);
+                    self.request_replay(retained.track, expected, true);
                 }
                 return;
             }

@@ -482,6 +482,47 @@ async fn a_seek_made_while_a_load_fetches_opens_that_load_there() {
     );
 }
 
+/// A stop bars the load under way: a Play after it that waits for that load is lost, and a
+/// re-arm under that load's stamp is refused.
+#[tokio::test]
+async fn a_play_after_a_stop_during_a_load_re_arms_from_the_stop() {
+    use crate::player::LoadOrigin::Local;
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let load_gen = crate::player::begin_load(Local);
+    let _slot = crate::state::current_track_fixture::CurrentTrackSlot::holding(
+        crate::state::RetainedTrack {
+            track: crate::state::TrackInfo {
+                url: "https://example.invalid/loading.flac".to_string(),
+                key: String::new(),
+                format: "flac".to_string(),
+                product_id: None,
+                gains: crate::player::normalization::TrackGains::UNITY,
+            },
+            load_gen,
+        },
+    );
+    let mut h = harness();
+    h.player.has_track = false;
+    h.player.is_playing = false;
+    h.player.handle_load_started(load_gen);
+
+    let stop_gen = crate::player::begin_load(Local);
+    h.player.handle_command(PlayerCommand::Stop(
+        3,
+        crate::player::StopOwners::of(Local, Local, stop_gen),
+    ));
+    h.player.handle_command(PlayerCommand::Play);
+
+    let events = h.events.lock().unwrap();
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            PlayerEvent::ReplayRequest { expected_gen, play: true, .. } if *expected_gen == stop_gen
+        )),
+        "the Play was lost: {events:?}"
+    );
+}
+
 #[test]
 fn a_seek_onto_a_dead_pipeline_puts_the_real_position_back() {
     let mut h = harness();
