@@ -21,6 +21,8 @@ fn log_of(cache: &AudioCache) -> (i64, i64) {
 fn a_log_past_the_threshold_is_checkpointed_by_the_cache_thread() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cache = AudioCache::open_with_capacity(tmp.path(), 1 << 40).unwrap();
+    // Without the thread SQLite checkpoints inside the commit, and the wait below passes.
+    assert!(cache.checkpointer.is_some(), "no checkpoint thread started");
 
     // The commit that brings the log to the threshold rings the thread, and only the next write
     // restarts the log: writing on past it races the checkpoint, which fast storage wins.

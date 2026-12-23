@@ -117,22 +117,36 @@ fn a_pause_for_a_stream_not_yet_adopted_is_latched_and_reports_nothing() {
     );
 }
 
-/// A superseding StartStream during a deferred rebuild re-targets the adopted identity, and the
-/// settle that follows reports the load that superseded, not the one it replaced.
+/// A superseding StartStream during a deferred rebuild re-targets the adopted identity and keeps
+/// the armed deadline, and the settle that follows reports the load that superseded.
 #[test]
 fn a_superseded_adoption_reports_the_load_that_replaced_it() {
     let (mut ctx, event_tx, event_rx) = adopted();
+    let armed = Instant::now() + Duration::from_secs(60);
+    ctx.state = AsioState::Rebuilding {
+        deadline: armed,
+        start_paused: true,
+    };
 
-    ctx.adopt_stream_identity(
+    ctx.dispatch(
+        AsioCommand::StartStream {
+            stream_id: STREAM + 1,
+            opened_under: OPENED_UNDER + 1,
+            sample_rate: 48_000,
+            channels: 2,
+            duration_secs: 180.0,
+            start_secs: 0.0,
+            start_paused: false,
+            consumed: Arc::new(AtomicU64::new(0)),
+            gains: TrackGains::UNITY,
+        },
         &event_tx,
-        STREAM + 1,
-        OPENED_UNDER + 1,
-        44_100,
-        2,
-        180.0,
-        0.0,
-        Arc::new(AtomicU64::new(0)),
     );
+
+    assert!(matches!(
+        ctx.state,
+        AsioState::Rebuilding { deadline, start_paused: false } if deadline == armed
+    ));
     while event_rx.try_recv().is_ok() {}
     ctx.settle_transport(false, &event_tx);
 

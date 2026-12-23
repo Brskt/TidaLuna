@@ -466,15 +466,25 @@ fn a_seek_queued_behind_a_load_answers_the_played_position() {
 #[tokio::test]
 async fn a_seek_made_while_a_load_fetches_opens_that_load_there() {
     let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
-    let mut h = harness();
+    let (_tx, cmd_rx) = mpsc::channel();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let callback: Callback = Box::new(move |ev| sink.lock().unwrap().push(ev));
+    let mut h = driven(cmd_rx, callback);
     let load_gen = crate::player::begin_load(crate::player::LoadOrigin::Local);
     h.player.handle_load_started(load_gen);
 
     h.player.handle_seek(120.0);
+    assert!(
+        !h.decode_cmds
+            .try_iter()
+            .any(|cmd| matches!(cmd, DecodeCommand::Seek(..))),
+        "the outgoing track was moved too"
+    );
     h.player.handle_load(load_req(2, "track-2"), false);
 
     assert!(
-        h.events
+        events
             .lock()
             .unwrap()
             .iter()
