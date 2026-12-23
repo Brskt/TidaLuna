@@ -244,9 +244,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         position,
                         refused,
                     } => {
-                        // A superseded seek's answer changes nothing here. Unmuting on one made
+                        // A superseded seek's answer settles nothing. Unmuting on one made
                         // the ring audible while a newer seek was still on its way.
                         if gen_id != self.seek_ack_gen {
+                            // The newer seek may be refused, which leaves the reader on this
+                            // landing: the played count follows every move of the decoder.
+                            if !refused {
+                                self.played_samples
+                                    .store(self.decoded_samples.load(Relaxed), Relaxed);
+                            }
                             continue;
                         }
                         // Only a decoder parked at EOF leaves a completion pending here, since
@@ -254,7 +260,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         // played count the drain check reads, which would take this for the end.
                         self.pending_complete = false;
                         // Ring accounting: where decode stands now, not `position`. An accepted
-                        // seek flushed the ring onto its landing, and a held decoder pushed nothing.
+                        // seek's old ring is dropped uncounted, and a held decoder pushed nothing.
                         // Any other refusal leaves decode a ring ahead: rebasing there teleports.
                         let repositioned = self.reposition.take().is_some();
                         if !refused || repositioned {

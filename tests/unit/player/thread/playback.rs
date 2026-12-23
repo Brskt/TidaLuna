@@ -41,6 +41,26 @@ fn a_pause_does_not_count_toward_the_drain() {
     );
 }
 
+/// The decoder took the first seek and refused the second: the position follows the first.
+#[test]
+fn a_superseded_seek_the_decoder_took_still_rebases_the_position() {
+    let mut h = harness();
+    h.player.seek_ack_gen = 2;
+    h.player.seeking = true;
+    h.player.decoded_samples.store(882_000, Relaxed);
+    for (gen_id, refused) in [(1, false), (2, true)] {
+        h.decode_events
+            .send(DecodeEvent::SeekComplete {
+                gen_id,
+                position: 10.0,
+                refused,
+            })
+            .unwrap();
+    }
+    h.player.poll_playback();
+    assert_eq!(h.player.played_samples.load(Relaxed), 882_000);
+}
+
 /// A stop's late pause ack, or an `active` that raced it, lands after `stopped` and leaves the page
 /// on it. A play since the stop makes both the page's again, a pause since it its pause; a retired
 /// stream's states keep relaying, its pause being the page's only NOT_PLAYING for it.

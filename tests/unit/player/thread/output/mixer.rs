@@ -126,7 +126,7 @@ fn offer_fade_gained(
 }
 
 /// A seek is adopted on the first unmuted tick, after that tick drained the audio decoded
-/// before it: adopted while muted, the decoder's gate would open onto a tick that discards.
+/// before it. Adopting while muted would let the decoder push before the position is rebased.
 #[test]
 fn a_seek_is_adopted_only_by_an_unmuted_tick_that_drained_its_stale_audio() {
     let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(CB_FRAMES * 4);
@@ -155,6 +155,36 @@ fn a_seek_is_adopted_only_by_an_unmuted_tick_that_drained_its_stale_audio() {
     callback(&mut data, &callback_info());
     assert!(epoch.caught_up(), "the unmuted tick left the gate shut");
     assert_eq!(peak(&data), 0.0, "pre-seek audio reached the device");
+}
+
+/// A seek mutes before the decoder has answered: a refused one plays on from what the ring holds.
+#[test]
+fn a_muted_tick_keeps_the_ring_for_a_refused_seek() {
+    let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(CB_FRAMES);
+    for _ in 0..CB_FRAMES {
+        producer.push(0.5).expect("the ring was sized for this");
+    }
+    let muted = Arc::new(AtomicBool::new(true));
+    let played = Arc::new(AtomicU64::new(0));
+    let mut callback = build_cpal_callback(
+        consumer,
+        full_level(TrackGains::UNITY, &Normalization::default()),
+        Arc::new(SeekEpoch::default()),
+        Arc::clone(&muted),
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&played),
+        CrossfadeLink::new(),
+    );
+    // Not zeroed: the muted tick has to write the silence itself.
+    let mut data = vec![1.0f32; CB_FRAMES];
+
+    callback(&mut data, &callback_info());
+    assert_eq!(peak(&data), 0.0, "a muted tick reached the device");
+
+    muted.store(false, Relaxed);
+    callback(&mut data, &callback_info());
+    assert_eq!(peak(&data), 0.5, "the muted tick emptied the ring");
+    assert_eq!(played.load(Relaxed), CB_FRAMES as u64);
 }
 
 #[test]

@@ -236,9 +236,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return;
         };
         let level = f32::from_bits(self.last_volume.load(Relaxed));
-        // Mute cpal: the audio buffer has samples produced with software_gain=1.0.
-        // Setting session to 1.0 would spike those to max. Muting lets at least
-        // one callback drain the stale buffer before unmute (via mute_ack).
+        // Mute cpal across the handover from the session level to software gain, and unmute only
+        // after one silent callback (via mute_ack).
         if let Some(ref muted) = self.cpal_muted {
             muted.store(true, Relaxed);
         }

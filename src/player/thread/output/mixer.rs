@@ -168,13 +168,9 @@ pub(super) fn build_cpal_callback(
         // Read before `muted`: a user seek stores the mute before the decoder can bump; a tick
         // that sees the bump and then an unmuted output cannot be adopting a seek still muted.
         let pending_seek = epoch.pending();
+        // A muted tick keeps the ring: a refused seek plays on from it, and an accepted one has
+        // its stale audio drained by the adoption below.
         if muted.load(Relaxed) {
-            let n = consumer.slots();
-            if n > 0
-                && let Ok(chunk) = consumer.read_chunk(n)
-            {
-                chunk.commit_all();
-            }
             for s in data.iter_mut() {
                 *s = 0.0;
             }
@@ -183,8 +179,8 @@ pub(super) fn build_cpal_callback(
         }
 
         // A seek moved the source: drain what was decoded before it, then open the decoder's gate.
-        // Only an unmuted tick adopts; a muted one discards whatever it is handed, and adopting
-        // there would feed it the post-seek audio.
+        // Only an unmuted tick adopts: a seek's answer unmutes once the position is rebased, and
+        // the decoder pushes nothing before the adoption.
         if let Some(generation) = pending_seek {
             let n = consumer.slots();
             if n > 0
