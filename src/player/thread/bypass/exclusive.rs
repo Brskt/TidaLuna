@@ -1,6 +1,8 @@
 use super::{seek_ack_is_current, verdict_names_current_stream};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::thread::PlayerThread;
+#[cfg(target_os = "windows")]
+use crate::player::thread::device::Held;
 use crate::player::thread::playback::{relays_backend_state, stream_state_seq};
 use crate::player::wasapi::{EndpointFailure, ExclusiveEvent};
 use crate::player::{
@@ -414,6 +416,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// `kind` is the failure just reported, which ends a track nothing can re-arm.
     #[cfg(target_os = "windows")]
     pub(super) fn rearm_shared_after_exclusive_failure(&mut self, kind: DeviceErrorKind) {
+        // An ended track is not played again. Asked before the reset below, which makes a
+        // live one read the same.
+        if matches!(self.held(), Held::Gone) {
+            return;
+        }
         let (had_track, was_playing) = self.release_failed_exclusive_track();
 
         // Prefer the live exclusive position (floor-free); fall back to resume_store.

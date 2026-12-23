@@ -2,6 +2,8 @@ use super::{seek_ack_is_current, verdict_names_current_stream};
 use crate::player::asio::host::{AsioEvent, AsioHandle};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::thread::PlayerThread;
+#[cfg(target_os = "windows")]
+use crate::player::thread::device::Held;
 use crate::player::thread::playback::{relays_backend_state, stream_state_seq};
 use crate::player::{ASIO_STREAM_SEQ, DeviceErrorKind, MediaErrorCode, PlaybackState, PlayerEvent};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -496,6 +498,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// `kind` is the failure just reported, which ends a track nothing can re-arm.
     #[cfg(target_os = "windows")]
     pub(super) fn rearm_shared_after_asio_failure(&mut self, kind: DeviceErrorKind) {
+        // An ended track is not played again. Asked before the reset below, which makes a
+        // live one read the same.
+        if matches!(self.held(), Held::Gone) {
+            return;
+        }
         let had_track = self.has_track;
         let was_playing = self.is_playing;
         self.has_track = false;

@@ -198,14 +198,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// load's beside a stamp that still matches this buffer.
     #[cfg(target_os = "windows")]
     fn switch_rearm(&self, retained: Option<RetainedTrack>) -> SwitchRearm {
-        let held = Held::of(HeldFacts {
+        SwitchRearm::for_held(self.held(), retained)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn held(&self) -> Held<'_> {
+        Held::of(HeldFacts {
             buffer: self.current_buffer.as_ref(),
             has_track: self.has_track,
             has_identity: self.current_track_id.is_some(),
             load_in_flight: self.loading_gen.is_some(),
             published_by_buffer: self.buffer_load_gen.is_some_and(super::is_published_by),
-        });
-        SwitchRearm::for_held(held, retained)
+        })
     }
 
     /// `SwitchRearm::Reuse` into shared output, a released track included: its pipeline is gone
