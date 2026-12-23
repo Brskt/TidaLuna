@@ -161,26 +161,23 @@ pub(super) async fn try_preload_hit(
 ) -> LoadStep {
     let preload_t0 = std::time::Instant::now();
     if let Some(preloaded) = preload::take_preloaded_if_match(track).await {
+        // The take spent the record and adopted this download onto the playback queue; nothing
+        // else names it any more. A guard: the next load can abort this task mid-wait.
+        let unplayed = preloaded.buffer.download_guard();
         let preload_ms = preload_t0.elapsed().as_secs_f64() * 1000.0;
         if ctx.is_stale() {
             crate::vprintln!(
                 "[LOAD #{}] stale after preload check, dropping",
                 ctx.load_gen
             );
-            // The take spent the record and adopted this download onto the playback queue;
-            // nothing else names it any more. Dropped without this it runs to the end of the
-            // file, competing for bandwidth with the track the listener actually skipped to.
-            preloaded.buffer.cancel_download();
             return LoadStep::Handled;
         }
         // Adopted is not the same as usable: the slot is filled the instant the download
         // starts, and these bytes may still be in flight. The player thread probes this buffer
         // with a blocking read: the wait belongs here, in this task, and not there.
         if !preload::head_has_landed(&preloaded.buffer, || !ctx.is_stale()).await {
-            // Spent and unusable: the record is gone, and nothing else will stop this
-            // download. A stale load wanted nothing anyway; otherwise the ordinary path
-            // below opens the copy that will actually be listened to.
-            preloaded.buffer.cancel_download();
+            // A stale load wanted nothing anyway; otherwise the ordinary path below opens
+            // the copy that will actually be listened to.
             if ctx.is_stale() {
                 return LoadStep::Handled;
             }
@@ -194,6 +191,7 @@ pub(super) async fn try_preload_hit(
             format_ms(ctx.load_start.elapsed().as_secs_f64() * 1000.0)
         );
         let buffer = preloaded.buffer;
+        unplayed.disarm();
         ctx.publish_load(buffer, None, track_id.to_string());
         return LoadStep::Handled;
     }
@@ -293,6 +291,8 @@ pub(super) async fn start_stream_load(ctx: &LoadContext, url: &str, key: &str, t
         ctx.cancel_token.clone(),
         ctx.governor.clone(),
     );
+    // A DASH load aborts this task without cancelling its token.
+    let unplayed = buffer.download_guard();
 
     download::start_download(resp, url.to_string(), key.to_string(), writer);
 
@@ -343,6 +343,7 @@ pub(super) async fn start_stream_load(ctx: &LoadContext, url: &str, key: &str, t
         buffer.written() / 1024,
         prebuf_start.elapsed().as_secs_f64() * 1000.0
     );
+    unplayed.disarm();
     ctx.publish_load(buffer, None, track_id.to_string());
 }
 

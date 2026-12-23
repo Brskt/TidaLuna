@@ -410,6 +410,11 @@ impl RamBuffer {
         self.shared.download.cancel.cancel();
     }
 
+    /// Stops the download when dropped, until disarmed: for a buffer nothing plays yet.
+    pub(crate) fn download_guard(&self) -> tokio_util::sync::DropGuard {
+        self.shared.download.cancel.clone().drop_guard()
+    }
+
     /// Hand the download filling this buffer over to playback. Called where a staged
     /// track becomes the track being listened to, while its bytes are still arriving:
     /// from here its traffic is the listener's, and a reconnect re-reads the credential

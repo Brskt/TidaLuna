@@ -163,6 +163,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         } = req;
         if load_gen != current_gen() {
             crate::vprintln!("[LOAD #{load_gen}] stale Load, ignoring");
+            // Nothing else will ever read this buffer, and an adopted preload's download is
+            // held by no one else.
+            buffer.cancel_download();
             return false;
         }
         self.own_events_of(load_gen);
@@ -356,6 +359,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         // Shared mode: symphonia + cpal
         let total_len = buffer.total_len();
+        // A load that fails below never installs the buffer: its download ends with it.
+        let unplayed = buffer.download_guard();
 
         let probe = match probe_audio_format(&buffer) {
             Ok(p) => p,
@@ -491,6 +496,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.decode_cmd_tx = Some(decode_cmd_tx);
         self.decode_event_rx = Some(decode_event_rx);
         self.decode_handle = Some(decode_handle);
+        unplayed.disarm();
         self.set_current_buffer(buffer);
         self.has_track = true;
         self.is_playing = false;
