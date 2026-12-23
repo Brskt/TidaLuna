@@ -274,11 +274,14 @@ pub(super) fn run_bun(mut args: impl Iterator<Item = OsString>) -> io::Result<i3
         return Err(io::Error::other("an argument is missing"));
     };
     let reach = launcher::reach(&reach)?;
-    let job = Job::for_one()?;
-    let sid = find(&container)?;
+    let job = at("job", Job::for_one())?;
+    let sid = at("container", find(&container))?;
     // Held until Bun ends. If this fails, no plugin starts: never one on the user's desktop.
-    let mut desktop = Desktop::for_container(&container, sid.0)?;
-    let process = start_in(&job, &bun, args, &sid, reach, &mut desktop)?;
+    let mut desktop = at("desktop", Desktop::for_container(&container, sid.0))?;
+    let process = at(
+        "start Bun",
+        start_in(&job, &bun, args, &sid, reach, &mut desktop),
+    )?;
     let mut status = 0;
     // SAFETY: the handle is live.
     let ended = unsafe {
@@ -286,9 +289,14 @@ pub(super) fn run_bun(mut args: impl Iterator<Item = OsString>) -> io::Result<i3
             && GetExitCodeProcess(process.as_raw_handle(), &raw mut status) != 0
     };
     if !ended {
-        return Err(io::Error::last_os_error());
+        return at("wait for Bun", Err(io::Error::last_os_error()));
     }
     Ok(status as i32)
+}
+
+/// Names the step of a failure, which the app only logs as text.
+fn at<T>(step: &str, done: io::Result<T>) -> io::Result<T> {
+    done.map_err(|e| io::Error::other(format!("{step}: {e}")))
 }
 
 /// The attributes of a process to be, in a buffer aligned as Windows wants.
