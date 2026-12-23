@@ -574,7 +574,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // then `stop_decode` dropping the cpal stream BOTH tracks play through),
             // leaving silence and a dead queue with 2.0s undelivered. A promotion is what
             // ends a faded track; the fade ends by its own swap or by a cancel, never here.
-            // The comment below calls that unreachable, on a clamp this counter does not keep.
+            // `crossfade.rs` calls that unreachable, on a clamp this counter does not keep.
             if drained && self.pending_crossfade.is_some() {
                 crate::vprintln!(
                     "[XFADE] the outgoing counter stalled at {played} (decoded={}) with a fade in flight; leaving the transition to the promotion",

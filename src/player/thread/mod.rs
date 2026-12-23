@@ -22,10 +22,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 // Alone in its own group so this note stays attached to it: rustfmt sorts a contiguous run of
-// imports and leaves a leading comment where it was. Gated, because all three uses sit inside
-// `cfg(windows)` blocks and ungated it reads as an unused import on Linux, where clippy runs
-// with `-D warnings`; it was dropped once for exactly that reason, breaking only the Windows
-// build, the sole platform whose compiler can see those call sites.
+// imports and leaves a leading comment where it was. Gated like its uses: without the gate Linux
+// reports it unused, and removing it breaks the Windows build.
 #[cfg(any(target_os = "windows", test))]
 use std::sync::atomic::Ordering::Relaxed;
 

@@ -556,7 +556,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 enum LostEndpoint {
     /// Before the stream opened: NotFound once, as the shared open reports it.
     GoneAtOpen,
-    /// While the stream played: a device loss, which arms the default reopen.
+    /// While the stream played: a device loss that drops the track and arms no default reopen.
+    /// A Play reloads it from its retained source; a DASH track has none.
     LostInPlay,
 }
 
