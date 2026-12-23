@@ -379,6 +379,8 @@ impl RamBuffer {
     /// Wake any reader blocked in `read` to re-check its stop signal. Setting the signal
     /// without this leaves the reader parked until its own timeout expires.
     pub fn wake_readers(&self) {
+        // Under the lock, or the wake can fall between a reader's check and its wait.
+        let _inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.cvar.notify_all();
     }
 
@@ -649,6 +651,8 @@ impl Read for RamBuffer {
                             governor.buffer_progress().request_seek_boost();
                         }
                         inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        // The lock was free meanwhile: a stop or an end may have landed.
+                        continue;
                     }
                 }
             }
