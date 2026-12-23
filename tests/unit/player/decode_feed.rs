@@ -53,9 +53,7 @@ impl FeedSink for FakeSink {
         1
     }
 
-    fn adopt_format(&mut self, _params: &AudioCodecParameters) -> Result<(), String> {
-        Ok(())
-    }
+    fn adopt_format(&mut self, _params: &AudioCodecParameters) {}
 
     fn units_per_sample(&self) -> u64 {
         1

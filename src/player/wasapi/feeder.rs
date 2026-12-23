@@ -89,10 +89,9 @@ impl FeedSink for WasapiFeed {
         self.stream_id
     }
 
-    fn adopt_format(&mut self, params: &AudioCodecParameters) -> Result<(), String> {
-        let bits_per_sample = params
-            .bits_per_sample
-            .ok_or_else(|| "no bits_per_sample".to_string())?;
+    fn adopt_format(&mut self, params: &AudioCodecParameters) {
+        // A lossy codec declares no depth, its decoder giving floats: 24 bits hold them.
+        let bits_per_sample = params.bits_per_sample.unwrap_or(24);
         self.bits_per_sample = bits_per_sample;
         self.stored_bps = if bits_per_sample <= 16 {
             16
@@ -101,7 +100,6 @@ impl FeedSink for WasapiFeed {
         } else {
             32
         };
-        Ok(())
     }
 
     fn units_per_sample(&self) -> u64 {

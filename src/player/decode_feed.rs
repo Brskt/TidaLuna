@@ -55,9 +55,8 @@ pub(super) trait FeedSink {
     /// The stream this feed opened, for the log lines.
     fn stream_id(&self) -> u32;
 
-    /// Reads what the backend needs from the track before `StartStream`; an `Err` is a
-    /// startup failure of the source.
-    fn adopt_format(&mut self, params: &AudioCodecParameters) -> Result<(), String>;
+    /// Reads what the backend needs from the track before `StartStream`.
+    fn adopt_format(&mut self, params: &AudioCodecParameters);
 
     /// What `consumed` counts per interleaved sample, the throttle's unit.
     fn units_per_sample(&self) -> u64;
@@ -148,9 +147,7 @@ pub(super) fn run<S: FeedSink>(
         .as_ref()
         .ok_or_else(|| source_failed(&sink, "no channel info"))?
         .count() as u32;
-    if let Err(error) = sink.adopt_format(codec_params) {
-        return Err(source_failed(&sink, &error));
-    }
+    sink.adopt_format(codec_params);
     let duration_secs = crate::player::length::track_secs(&track, sample_rate, whole);
 
     // StartStream FIRST at offset 0 makes the backend adopt this stream_id and open the
