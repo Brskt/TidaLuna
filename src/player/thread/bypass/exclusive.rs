@@ -4,6 +4,8 @@ use crate::player::thread::PlayerThread;
 #[cfg(target_os = "windows")]
 use crate::player::thread::device::Held;
 use crate::player::thread::playback::{relays_backend_state, stream_state_seq};
+#[cfg(target_os = "windows")]
+use crate::player::wasapi::ExclusiveCommand;
 use crate::player::wasapi::{EndpointFailure, ExclusiveEvent};
 use crate::player::{
     DeviceErrorKind, EXCLUSIVE_STREAM_SEQ, MediaErrorCode, PlaybackState, PlayerEvent, wasapi,
@@ -11,6 +13,27 @@ use crate::player::{
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::thread;
+
+/// Reports a decoder that died of a panic: the player keeps a sender, and the render would play
+/// silence for good. As `StartupFailed`, which the render relays whatever stream it holds.
+#[cfg(target_os = "windows")]
+struct PanicReport {
+    cmd_tx: mpsc::Sender<ExclusiveCommand>,
+    stream_id: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PanicReport {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = self.cmd_tx.send(ExclusiveCommand::StartupFailed {
+                stream_id: self.stream_id,
+                error: "the decoder stopped unexpectedly".to_string(),
+                cause: PacketFailure::Source,
+            });
+        }
+    }
+}
 
 impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// A fresh `stream_id` makes the render drop the prior decoder's stale PushPcm. No `Stop`
@@ -57,6 +80,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let spawned = thread::Builder::new()
             .name("exclusive-decoder".into())
             .spawn(move || {
+                let _report = PanicReport {
+                    cmd_tx: cmd_tx.clone(),
+                    stream_id,
+                };
                 if let Err(e) = wasapi::stream_flac_reader_to_wasapi(
                     reader,
                     total_len,
