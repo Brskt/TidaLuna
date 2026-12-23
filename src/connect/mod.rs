@@ -220,15 +220,11 @@ async fn relay_browser_events(
     cancel: tokio_util::sync::CancellationToken,
 ) {
     while let Some(Some(event)) = cancel.run_until_cancelled(events.recv()).await {
-        let devices = {
-            let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .handle_browser_event(event)
-                .then(|| guard.discovered_devices().to_vec())
-        };
-        // A browse replays every cached device: only a change reaches the page.
-        if let Some(devices) = devices {
-            ipc::post_emit_with_data("connect.devices_received", &devices);
+        let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        // A restarted browse finds the same devices again: only a change reaches the page. Posted
+        // under the lock, or a list read before a refresh could land after the empty one.
+        if guard.handle_browser_event(event) {
+            ipc::post_emit_with_data("connect.devices_received", &guard.discovered_devices());
         }
     }
 }

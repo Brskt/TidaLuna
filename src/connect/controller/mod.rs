@@ -180,7 +180,10 @@ impl TidalConnectController {
         }
     }
 
+    /// Browse again from an empty list: a stopped browse forgets its records, and never reports as
+    /// gone a device that left without goodbye.
     pub fn refresh_devices(&mut self) -> anyhow::Result<()> {
+        self.discovered_devices.clear();
         if let Some(ref mut browser) = self.browser {
             browser.refresh()?;
         }
@@ -433,8 +436,8 @@ impl TidalConnectController {
         changed
     }
 
-    /// A receiver woken by every change of the discovered list. Taken in the same lock hold as
-    /// the lookup it guards. A device resolved after the lookup cannot be missed.
+    /// A receiver woken by every change the browse makes to the discovered list. Taken in the same
+    /// lock hold as the lookup it guards. A device resolved after the lookup cannot be missed.
     pub fn watch_devices(&self) -> watch::Receiver<()> {
         self.device_changes.subscribe()
     }

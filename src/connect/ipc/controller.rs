@@ -54,14 +54,12 @@ fn note_discovery(started: anyhow::Result<()>) {
     }
 }
 
-/// The list as it stands, for a page that may have reloaded since: the restarted browse replays
-/// devices that change nothing, and those are not posted. Sent under the controller lock; the
-/// browser loop, the list's only writer, posts its changes after it. An empty list stays unsent.
+/// The whole list, empty included: a refresh empties it, and the browser loop, which posts only
+/// changes, could leave a reloaded page without it. Posted under the controller lock, which keeps
+/// the lists in the order they were made.
 fn post_device_snapshot(controller: &TidalConnectController) {
     let devices = controller.discovered_devices();
-    if !devices.is_empty() {
-        super::post_emit_with_data("connect.devices_received", &devices);
-    }
+    super::post_emit_with_data("connect.devices_received", &devices);
 }
 
 pub(super) fn discover() {
