@@ -228,7 +228,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                 "from stream"
                             }
                         );
-                        self.store_finished_ciphertext();
+                        // A decoder that failed sends its error first: those bytes stay out
+                        // of the cache.
+                        if !fatal_decode {
+                            self.store_finished_ciphertext();
+                        }
 
                         self.pending_complete = true;
                         self.drain_watch = DrainWatch::default();
