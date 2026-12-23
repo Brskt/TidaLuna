@@ -328,7 +328,7 @@ async fn a_resume_of_a_gone_session_the_device_does_not_confirm_fails_the_connec
             let dialling = tokio::spawn({
                 let ctrl = ctrl.clone();
                 async move {
-                    dial_device(Some(ctrl), device(), &IMPATIENT_LINK)
+                    dial_device(Some(ctrl), device(), Asked::ByPage, &IMPATIENT_LINK)
                         .await
                         .err()
                 }
@@ -404,7 +404,7 @@ async fn a_second_connect_during_a_resume_wait_follows_the_first() {
     let attempt = || {
         flights.run(
             "d",
-            dial_device(Some(ctrl.clone()), device(), &IMPATIENT_LINK),
+            dial_device(Some(ctrl.clone()), device(), Asked::ByPage, &IMPATIENT_LINK),
             |dialled| match dialled {
                 Ok(dialled) => {
                     discard_dialled(dialled);
@@ -457,7 +457,7 @@ async fn a_start_waits_for_the_device_without_a_deadline() {
     let mut dialling = tokio::spawn({
         let ctrl = ctrl.clone();
         async move {
-            dial_device(Some(ctrl), device(), &IMPATIENT_LINK)
+            dial_device(Some(ctrl), device(), Asked::ByPage, &IMPATIENT_LINK)
                 .await
                 .is_ok()
         }
@@ -494,7 +494,7 @@ async fn a_start_the_device_refuses_or_drops_fails_the_connect() {
             let dialling = tokio::spawn({
                 let ctrl = ctrl.clone();
                 async move {
-                    dial_device(Some(ctrl), other_device(1), &IMPATIENT_LINK)
+                    dial_device(Some(ctrl), other_device(1), Asked::ByPage, &IMPATIENT_LINK)
                         .await
                         .err()
                 }
@@ -544,7 +544,7 @@ async fn a_second_connect_during_a_start_follows_the_first() {
     let attempt = || {
         flights.run(
             "d",
-            dial_device(Some(ctrl.clone()), device(), &IMPATIENT_LINK),
+            dial_device(Some(ctrl.clone()), device(), Asked::ByPage, &IMPATIENT_LINK),
             |dialled| {
                 dialled.map(discard_dialled).ok();
                 Verdict::done(true)
@@ -600,7 +600,7 @@ async fn a_credential_set_during_the_wait_reaches_the_start() {
     let dialling = tokio::spawn({
         let ctrl = ctrl.clone();
         async move {
-            dial_device(Some(ctrl), device(), &IMPATIENT_LINK)
+            dial_device(Some(ctrl), device(), Asked::ByPage, &IMPATIENT_LINK)
                 .await
                 .err()
         }
@@ -626,7 +626,7 @@ async fn the_frames_before_a_start_notice_are_kept_and_the_notice_is_not() {
     let mut server = MockWsServer::new().await.unwrap();
     let ctrl = fresh_controller(&server);
     let dialling = tokio::spawn(async move {
-        let dialled = dial_device(Some(ctrl), device(), &IMPATIENT_LINK)
+        let dialled = dial_device(Some(ctrl), device(), Asked::ByPage, &IMPATIENT_LINK)
             .await
             .ok()?;
         dialled.ws.shutdown();
@@ -683,7 +683,7 @@ async fn a_device_flooding_a_wait_fails_the_connect() {
             fresh_controller(&server)
         };
         let dialling = tokio::spawn(async move {
-            dial_device(Some(ctrl), device(), &IMPATIENT_LINK)
+            dial_device(Some(ctrl), device(), Asked::ByPage, &IMPATIENT_LINK)
                 .await
                 .err()
         });
@@ -759,7 +759,7 @@ async fn a_resume_the_device_never_confirms_closes_the_socket_it_dialled() {
     let dialling = tokio::spawn({
         let ctrl = ctrl.clone();
         async move {
-            dial_device(Some(ctrl), device(), &IMPATIENT_LINK)
+            dial_device(Some(ctrl), device(), Asked::ByPage, &IMPATIENT_LINK)
                 .await
                 .err()
         }
@@ -777,4 +777,30 @@ async fn a_resume_the_device_never_confirms_closes_the_socket_it_dialled() {
         matches!(closed, Ok(None)),
         "the dialled socket is closed, not left open"
     );
+}
+
+/// A pick asks for no resume, which a device that let the session go refuses: a click that fails
+/// says nothing to the user.
+#[tokio::test]
+async fn a_pick_starts_a_session_where_one_was_lost() {
+    let mut server = MockWsServer::new().await.unwrap();
+    let (ctrl, _old_conn) = gone_session(&mut server, false).await;
+    let dialling = tokio::spawn(dial_device(
+        Some(ctrl),
+        device(),
+        Asked::ByPick,
+        &IMPATIENT_LINK,
+    ));
+    let mut conn = server.accept().await.expect("dialled");
+    assert_eq!(conn.recv().await.unwrap()["command"], "startSession");
+    dialling.abort();
+}
+
+/// A wrong reading fails a click with no message, or lets the page's own reconnect take a device
+/// over.
+#[test]
+fn only_a_true_second_argument_is_a_pick() {
+    let asked = |picked: bool| Asked::of(&[json!({}), json!(picked)]);
+    assert!(matches!(asked(true), Asked::ByPick));
+    assert!(matches!(asked(false), Asked::ByPage));
 }

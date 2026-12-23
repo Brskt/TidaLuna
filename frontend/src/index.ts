@@ -56,7 +56,7 @@ window.nativeInterface = {
     navigation: createNavigationController(),
     playback: createPlaybackController(),
     remoteDesktop: createRemoteDesktopController(),
-    tidalConnect: createTidalConnectController(),
+    tidalConnect: createTidalConnectController(() => require("../plugins/lib/src/redux/store").store.getState()),
     userSession: createUserSession(),
     userSettings: createUserSettings(),
     window: createWindowController(

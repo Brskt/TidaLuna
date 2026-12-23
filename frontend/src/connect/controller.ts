@@ -1,7 +1,19 @@
+import { isStoreNotPublished } from "../../plugins/lib/src/redux/storeNotPublished";
 import { sendIpc, invokeIpc } from "../ipc";
 import type { MdnsDevice, MediaInfo, QueueLoadRequestData, RepeatMode } from "./types";
 
-export function createTidalConnectController() {
+export function createTidalConnectController(getState: () => any) {
+    // TIDAL holds the device picked in its list as `deviceToConnectTo` until a connect or an end
+    // settles it. Its own reconnect of the persisted device sets none, and can run before the
+    // store is published.
+    const isPicked = (device: MdnsDevice): boolean => {
+        try {
+            return getState().remotePlayback?.deviceToConnectTo?.fullname === device.fullname;
+        } catch (e) {
+            if (!isStoreNotPublished(e)) throw e;
+            return false;
+        }
+    };
     return {
         // TIDAL starts Connect only when this and `initialize` exist; events reach the store
         // through `setupConnectEventListeners`, leaving the delegate unused.
@@ -16,7 +28,7 @@ export function createTidalConnectController() {
             sendIpc("connect.controller.refresh");
         },
         connectToDevice(device: MdnsDevice): Promise<unknown> {
-            return invokeIpc("connect.controller.connect", device);
+            return invokeIpc("connect.controller.connect", device, isPicked(device));
         },
         disconnect(stopCasting: boolean): Promise<void> {
             return invokeIpc("connect.controller.disconnect", stopCasting);

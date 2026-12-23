@@ -216,22 +216,49 @@ impl Drop for Unsettled {
     }
 }
 
+/// Where a connect request came from. Once a session is lost another controller may hold the
+/// device: only a pick may take it back.
+#[derive(Clone, Copy)]
+enum Asked {
+    /// The user picked the device in TIDAL's list.
+    ByPick,
+    /// The page on its own, when TIDAL reconnects its persisted device at boot or at a login.
+    /// Also a switch between devices: the disconnect cleared TIDAL's mark first.
+    ByPage,
+}
+
+impl Asked {
+    /// The request's second argument: only `true` is a pick.
+    fn of(args: &[serde_json::Value]) -> Self {
+        match args.get(1).and_then(serde_json::Value::as_bool) {
+            Some(true) => Self::ByPick,
+            _ => Self::ByPage,
+        }
+    }
+}
+
 /// The part of the attempt that awaits: resolve the device, dial it and have it confirm on the new
-/// socket the resume of its session, or a start when it has none. Nothing is installed, and a
-/// session keeps its old socket until the settle step.
+/// socket the resume of its session, or a start for a pick or a device with none. Nothing is
+/// installed, and a session keeps its old socket until the settle step.
 async fn dial_device(
     ctrl: Option<Arc<Mutex<TidalConnectController>>>,
     requested: MdnsDevice,
+    asked: Asked,
     link: &Link,
 ) -> Result<Dialled, ConnectFailure> {
     let (event_tx, mut events) = mpsc::channel::<WsClientEvent>(64);
     let ctrl = ctrl.ok_or(ConnectFailure::NoController)?;
     // Taken before the dial: a session the device or the user ends meanwhile is not resumed
     // into a new one by a request that asked for the old.
-    let plan = ctrl
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .resume_plan(&requested.fullname);
+    let plan = match asked {
+        // No resume: a device that let the session go would refuse it, failing the click. The
+        // price: a TidaLunar receiver still holding the session closes its other phones.
+        Asked::ByPick => None,
+        Asked::ByPage => ctrl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resume_plan(&requested.fullname),
+    };
     let (ws, device) = dial_requested(
         &ctrl,
         &requested,
@@ -489,6 +516,7 @@ fn relay_event(
 
 pub(super) fn connect(msg: IpcMessage, callback: IpcCallback) {
     let device_json = msg.args.first().cloned().unwrap_or_default();
+    let asked = Asked::of(&msg.args);
     let Some(rt) = crate::state::RT_HANDLE.get() else {
         let failure = ConnectFailure::NoRuntime;
         let announce = settle_failure(existing_controller().as_ref(), &failure, &Renderer);
@@ -522,7 +550,7 @@ pub(super) fn connect(msg: IpcMessage, callback: IpcCallback) {
         let mut settled = CONNECT_FLIGHTS
             .run(
                 &fullname,
-                dial_device(ctrl_arc.clone(), requested, &TIDAL_LINK),
+                dial_device(ctrl_arc.clone(), requested, asked, &TIDAL_LINK),
                 |dialled| settle_attempt(ctrl_arc.as_ref(), dialled),
                 discard_dialled,
                 abort,
