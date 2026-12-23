@@ -203,6 +203,9 @@ impl WsClient {
             let pong_received = pong_received.clone();
             AbortOnDropHandle::new(tokio::spawn(async move {
                 super::heartbeat::run(write_tx, pong_received, connected, move || async move {
+                    // The socket stays open, unlike on the server side: a close would suspend a
+                    // TidaLunar receiver that comes back, and stop its music. The next connect, a
+                    // disconnect that stops the cast or the end of reading closes it.
                     crate::vprintln!("[connect::ws] Ping timeout - connection lost");
                     let _ = event_tx.send(WsClientEvent::ConnectionLost).await;
                 })
