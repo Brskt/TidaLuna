@@ -70,7 +70,7 @@ pub(crate) enum FrontendError {
     NotUtf8(PathBuf),
     Empty(PathBuf),
     EndMarker(PathBuf),
-    BadManifest(PathBuf),
+    BadManifest(PathBuf, serde_json::Error),
     VersionMismatch {
         found: String,
         expected: &'static str,
@@ -90,7 +90,9 @@ impl FrontendError {
                 "The front file {} holds a line reading {END_MARKER}, which would cut the script short.",
                 p.display()
             ),
-            Self::BadManifest(p) => format!("The front file {} names no version.", p.display()),
+            Self::BadManifest(p, e) => {
+                format!("The front file {} names no version: {e}.", p.display())
+            }
             Self::VersionMismatch { found, expected } => {
                 format!("The front files are from version {found}, this build is {expected}.")
             }
@@ -149,10 +151,13 @@ pub(crate) fn load(dir: &FrontendDir) -> Result<Frontend, FrontendError> {
 /// told once in the log.
 fn check_version(dir: &FrontendDir, path: &Path) -> Result<(), FrontendError> {
     let raw = bytes(path)?;
-    let found = serde_json::from_slice::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("version")?.as_str().map(str::to_string))
-        .ok_or_else(|| FrontendError::BadManifest(path.to_path_buf()))?;
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        version: String,
+    }
+    let found = serde_json::from_slice::<Manifest>(&raw)
+        .map_err(|e| FrontendError::BadManifest(path.to_path_buf(), e))?
+        .version;
     let expected = env!("CARGO_PKG_VERSION");
     if found == expected {
         return Ok(());
