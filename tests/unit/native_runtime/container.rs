@@ -45,6 +45,7 @@ const gdi32 = dlopen("gdi32.dll", {
 const advapi32 = dlopen("advapi32.dll", {
     OpenProcessToken: { args: ["i64", "u32", "ptr"], returns: "i32" },
     GetTokenInformation: { args: ["u64", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+    IsWellKnownSid: { args: ["u64", "i32"], returns: "i32" },
 }).symbols;
 const must = (done) => { if (!done) throw new Error("refused"); };
 const clipboard = (use) => {
@@ -91,12 +92,13 @@ const tries = {
     }),
     "open the user's station": () =>
         must(user32.OpenWindowStationW(Buffer.from("WinSta0\0", "utf16le"), 0, 0x02000000)),
-    // Counts the capabilities of its token, which only a container has: no test goes out there.
+    // Reads the capabilities of its token, which only a container has: no test goes out there.
     "reach the internet": () => {
         const token = new BigUint64Array(1), held = new Uint32Array(64), size = new Uint32Array(1);
         must(advapi32.OpenProcessToken(-1, 8, ptr(token)));
         must(advapi32.GetTokenInformation(token[0], 30, ptr(held), 256, ptr(size)));
-        must(held[0] === 1);
+        // Its only one is `internetClient` (85): the pointer to its SID follows the count.
+        must(held[0] === 1 && advapi32.IsWellKnownSid(new BigUint64Array(held.buffer)[1], 85));
     },
     // It could not make it again, and would write nowhere. Takes what is in it too.
     "remove its folder": () => fs.rmSync(dirname(own), { recursive: true }),
