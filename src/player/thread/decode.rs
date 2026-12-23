@@ -615,6 +615,11 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                             {
                                 break;
                             }
+                            // The player drops its pending completion on any answer it acts on:
+                            // announce it again, unless a paused tail is still owed.
+                            if pending_tail.is_empty() {
+                                let _ = event_tx.send(DecodeEvent::Finished);
+                            }
                         }
                         Ok(DecodeCommand::Pause) => paused = true,
                         Ok(DecodeCommand::Resume) => {

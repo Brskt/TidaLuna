@@ -640,9 +640,32 @@ fn a_refused_seek_while_resuming_a_carried_tail_still_delivers_it() {
 }
 
 #[test]
-fn a_refused_seek_while_parked_does_not_announce_a_second_completion() {
-    // A refusal leaves the reader where it was, at end of stream. Leaving the park loop sent it
-    // back through the end-of-stream branch, which announced the track finished a second time.
+fn a_refused_seek_while_a_paused_tail_is_owed_announces_no_completion() {
+    const SOURCE_RATE: u32 = 44_100;
+    const OUTPUT_RATE: u32 = 48_000;
+    const FRAMES: usize = 800;
+    let fixture = wav_s16_mono(SOURCE_RATE, &ramp(FRAMES));
+
+    // Room for part of the flush only: the pause leaves the rest owed.
+    let ring = 64;
+    let mut decoding = Decoding::start(fixture, ring, OUTPUT_RATE);
+    decoding.send(DecodeCommand::Resume);
+    decoding.wait_until_decoded(ring as u64);
+    decoding.send(DecodeCommand::Pause);
+    decoding.send(DecodeCommand::Seek(60.0, 2));
+    decoding.wait_for_refusal();
+    decoding.stop();
+
+    assert_eq!(
+        decoding.completions, 0,
+        "the track was announced finished with its tail still unplayed"
+    );
+}
+
+#[test]
+fn a_refused_seek_while_parked_announces_the_completion_again() {
+    // The player drops the completion it held when a seek is answered. Without a second one the
+    // track never ends and the queue stops there.
     const RATE: u32 = 44_100;
     const FRAMES: usize = 800;
 
@@ -655,14 +678,12 @@ fn a_refused_seek_while_parked_does_not_announce_a_second_completion() {
 
     decoding.send(DecodeCommand::Seek(60.0, 3));
     decoding.wait_for_refusal();
-    // Stop and join before counting: an exited thread cannot announce anything more, which is
-    // what makes the absence provable. Waiting a bounded while instead would pass on a loaded
-    // machine whatever the code did, and stop asserting anything at all.
+    // Stop and join before counting: an exited thread cannot announce anything more.
     decoding.stop();
 
     assert_eq!(
-        decoding.completions, 1,
-        "the refused seek announced the track finished again"
+        decoding.completions, 2,
+        "the refused seek left the track with no completion to end on"
     );
 }
 
