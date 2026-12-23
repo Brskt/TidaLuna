@@ -1191,3 +1191,24 @@ fn a_reader_waiting_on_the_network_holds_the_asio_watchdog() {
         "a network wait was judged a clock the driver cannot run"
     );
 }
+
+/// A Play after a stop cut another track's load opened that track where the held one stood.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_replay_takes_the_held_position_only_for_the_source_it_measured() {
+    let _track = ReplayableTrack::set("https://example.invalid/track-2.flac");
+    let published = crate::player::thread::retained_track().unwrap().load_gen;
+    for (buffer_gen, expected) in [(published, Some(120.0)), (published.wrapping_sub(1), None)] {
+        let mut h = harness();
+        h.player.is_exclusive_mode = true;
+        h.player.has_track = false;
+        h.player.last_exclusive_pos = Some(120.0);
+        h.player.buffer_load_gen = Some(buffer_gen);
+
+        h.player.handle_play();
+
+        assert!(h.events.lock().unwrap().iter().any(
+            |ev| matches!(ev, PlayerEvent::ReplayRequest { position, .. } if *position == expected)
+        ));
+    }
+}

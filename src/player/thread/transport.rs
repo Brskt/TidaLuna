@@ -145,12 +145,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // and starts at 0; the mode's own live position is the floor-free
         // fast-path.
         let replayed = crate::player::canonical_track_id(&track.url);
+        #[cfg(not(target_os = "windows"))]
         let position = self.resume_store.get(replayed);
         #[cfg(target_os = "windows")]
-        let position = if self.is_asio_mode {
-            self.last_asio_pos.or(position)
-        } else {
-            self.last_exclusive_pos.or(position)
+        let position = {
+            let live = if self.is_asio_mode {
+                self.last_asio_pos
+            } else {
+                self.last_exclusive_pos
+            };
+            self.resume_position(live, Some(&track))
         };
         // A seek taken while the device was released outranks both the live
         // mirror and the store: it names where the user asked to be. Read rather

@@ -530,7 +530,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         // Prefer the live ASIO position (floor-free); fall back to resume_store.
         let retained = super::super::retained_track();
-        let position = self.resume_position(self.last_asio_pos, retained.as_ref());
+        let position =
+            self.resume_position(self.last_asio_pos, retained.as_ref().map(|r| &r.track));
         self.last_asio_pos = None;
         if let Some(retained) = retained {
             (self.callback)(PlayerEvent::ReplayRequest {

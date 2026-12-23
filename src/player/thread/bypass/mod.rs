@@ -252,20 +252,21 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         (shared > 0.0).then_some(shared)
     }
 
-    /// Where a track leaving a bypass backend resumes: `live`, the backend's own floor-free
-    /// position, else what `resume_store` holds for `retained`.
+    /// Where `replayed` resumes: `live`, a floor-free position measured on the held buffer, else
+    /// what `resume_store` holds for it. `live` is dropped once a newer load published a source.
     #[cfg(target_os = "windows")]
     pub(super) fn resume_position(
         &self,
         live: Option<f64>,
-        retained: Option<&crate::state::RetainedTrack>,
+        replayed: Option<&crate::state::TrackInfo>,
     ) -> Option<f64> {
-        live.or_else(|| {
-            retained.and_then(|r| {
-                self.resume_store
-                    .get(crate::player::canonical_track_id(&r.track.url))
+        live.filter(|_| self.buffer_load_gen.is_some_and(super::is_published_by))
+            .or_else(|| {
+                replayed.and_then(|track| {
+                    self.resume_store
+                        .get(crate::player::canonical_track_id(&track.url))
+                })
             })
-        })
     }
 }
 

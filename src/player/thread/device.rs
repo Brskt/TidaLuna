@@ -176,6 +176,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.vacate_switched_track();
         self.loading_gen = None;
         self.pending_play = None;
+        // The caller measured the held track; `retained` may be a load still in flight.
+        let position = self.resume_position(position, Some(&retained.track));
         (self.callback)(PlayerEvent::ReplayRequest {
             track: retained.track,
             expected_gen: retained.load_gen,
@@ -254,6 +256,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// refused ends, else the listener's Play would meet nothing to resume.
     #[cfg(target_os = "windows")]
     fn reuse_in_shared(&mut self, position: Option<f64>, was_seeking: bool) {
+        // Neither moves in shared output, and no load follows to clear them: a later Play would
+        // start where the switch happened.
+        self.last_exclusive_pos = None;
+        self.last_asio_pos = None;
         let released = !self.has_track;
         let seek_to = self
             .take_user_seek_override()
@@ -651,12 +657,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.is_exclusive_mode = false;
         self.current_device_id = Some(id);
 
-        // Prefer the live exclusive position (floor-free); fall back to
-        // resume_store only if no TimeUpdate arrived (it floors sub-1s and
-        // can return a stale prior-session offset). Track from CURRENT_TRACK
-        // since a polled Stopped may have nulled current_track_id.
+        // This position is the held buffer's: a reuse takes it as it is, and a replay checks it
+        // first. The source is CURRENT_TRACK's: a polled Stopped may have nulled current_track_id.
+        let position = self.last_exclusive_pos;
         let retained = super::retained_track();
-        let position = self.resume_position(self.last_exclusive_pos, retained.as_ref());
 
         // Reuse the retained buffer when the track is fully in memory: rebuild the
         // shared pipeline on it in place (the device-switch path), no network
@@ -689,9 +693,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.is_asio_mode = false;
         self.current_device_id = Some(id);
 
-        // Prefer the live ASIO position (floor-free); fall back to resume_store.
+        // As in `exclusive_to_shared`.
+        let position = self.last_asio_pos;
         let retained = super::retained_track();
-        let position = self.resume_position(self.last_asio_pos, retained.as_ref());
 
         // Reuse the retained buffer when the track is fully in memory: rebuild the
         // shared pipeline on it in place (the device-switch path), no network
