@@ -39,8 +39,8 @@ const PROFILE: &str = r#"
 (allow process-info* (target self))
 "#;
 
-/// Added for [`Reach::Network`]. The only local socket it opens is the name resolver's. The temporary
-/// folder shows which files it holds: a plugin looks there for a socket before it asks the app.
+/// Added for [`Reach::Network`]. The only local socket it opens is the name resolver's. A name under
+/// the temporary folder can be asked about: a plugin looks for a socket there before it asks the app.
 const NETWORK: &str = r#"
 (allow network-outbound (remote ip))
 (allow network-inbound network-bind (local ip))

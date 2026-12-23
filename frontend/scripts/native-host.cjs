@@ -471,7 +471,7 @@ function connectThroughRust(socket, path, onConnect) {
             sent += LOCAL_CHUNK;
         })();
     } });
-    // A pipe has no half-close: ending one side ends both.
+    // Ending closes both ways and loses a reply not yet received, unlike Bun's own socket.
     own("_final", { value: function(done) {
         close();
         _ReadablePrototypePush(socket, null);

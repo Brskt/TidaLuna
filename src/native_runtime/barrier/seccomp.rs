@@ -1,5 +1,5 @@
 //! The system calls a plugin's process may make: no other process, no socket it was not granted,
-//! and none of what Landlock leaves open.
+//! and none of the calls listed here, which no Landlock right covers.
 
 use std::io;
 
