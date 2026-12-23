@@ -829,7 +829,7 @@ impl ControlCtx {
         if self.client_started && !self.ctx_ptr.is_null() {
             let want = self.flush_gen.load(Ordering::Relaxed);
             // SAFETY: ctx_ptr is the live leaked StreamCtx (valid until dispose_stream);
-            // local_flush_gen is written only by the RT thread, read here (Relaxed).
+            // local_flush_gen is the RT's while the clock runs, which it does here (Relaxed).
             let seen = unsafe { (*self.ctx_ptr).local_flush_gen.load(Ordering::Relaxed) };
             if seen != want {
                 return;
@@ -1010,8 +1010,16 @@ impl ControlCtx {
     /// letting a reset rebuild re-queue it instead of skipping it. ASIOStop first:
     /// no RT callback can race the read; dispose_stream's second stop is a no-op.
     fn drain_ring_leftovers(&mut self) -> Vec<i32> {
+        let was_running = self.client_started;
         self.stop_driver_if_running();
         if self.ctx_ptr.is_null() {
+            return Vec::new();
+        }
+        // A running clock owes a flush to its next callback: the stop leaves in the ring what
+        // was to be dropped. A stopped clock's ring was filled after its bump.
+        // SAFETY: ctx_ptr is the live leaked StreamCtx, and the clock is stopped.
+        let flushed = unsafe { (*self.ctx_ptr).local_flush_gen.load(Ordering::Relaxed) };
+        if was_running && flushed != self.flush_gen.load(Ordering::Relaxed) {
             return Vec::new();
         }
         // SAFETY: the clock is stopped (no RT callback in flight), which leaves the control

@@ -110,7 +110,8 @@ struct StreamCtx {
     /// the ring once when it changes, keeping stale pre-seek audio from being played
     /// (mirrors the cpal `SeekEpoch` drain in `thread/output/mixer.rs`).
     flush_gen: Arc<AtomicU32>,
-    /// The RT thread's last-seen flush generation (touched only on the RT thread).
+    /// The last flush generation the ring saw: the RT writes it while the clock runs, the
+    /// control thread only while it is stopped.
     local_flush_gen: AtomicU32,
     /// Real frames the RT callback has consumed from the ring (excludes underrun
     /// zero-fill); the control thread reads it for position reporting.
