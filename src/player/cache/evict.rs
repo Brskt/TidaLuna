@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use super::store::{MovesHeldOff, Wiping};
 use super::{
-    AudioCache, CacheError, EVICTION_BATCH, EVICTION_FACTOR, HELD, OWNED_MAX, locked, row_names,
-    track_hash,
+    Action, AudioCache, CacheError, EVICTION_BATCH, EVICTION_FACTOR, Failed, HELD, OWNED_MAX,
+    locked, row_names, track_hash,
 };
 
 /// The eviction pass a store's row owes, to run once the lock is let go.
@@ -228,14 +228,16 @@ impl AudioCache {
         remove: &dyn Fn(&Path) -> std::io::Result<()>,
     ) -> Result<(), CacheError> {
         let outcome = Self::drain(cache, keep, unreclaimable, remove);
-        locked(cache).finish_pass(outcome)
+        locked(cache).finish_pass(Action::Trim, outcome)
     }
 
     /// The end of a pass, in one lock section with whatever the caller says next: why the cache
     /// is left over its cap, if it is. Read from the sizes as they are now, whatever the other
     /// passes did meanwhile; each pass ends by restating it and the last to end has the last word.
+    /// `action` is what ran the pass: only a Resize lets the page say the new size is kept.
     pub(super) fn finish_pass(
         &mut self,
+        action: Action,
         outcome: Result<(), CacheError>,
     ) -> Result<(), CacheError> {
         // A pass that stalls on held files is Ok; a store never fails for one.
@@ -243,7 +245,8 @@ impl AudioCache {
             Err(e) => Some(e.phrase()),
             Ok(()) if self.current_size > self.max_bytes => Some(HELD),
             Ok(()) => None,
-        };
+        }
+        .map(|reason| Failed { action, reason });
         if self.trim_blocked != blocked {
             self.trim_blocked = blocked;
             // The page may have been told mid-pass, without the reason.

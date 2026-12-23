@@ -53,7 +53,7 @@ fn an_undeletable_oversized_entry_is_indexed_at_its_true_size() {
     assert!(cache.lookup_path("keeper").is_some());
     assert!(cache.lookup_path("huge").is_some());
     assert_eq!(cache.total_size(), 151);
-    assert_eq!(cache.untrimmed(), Some(HELD));
+    assert_eq!(cache.untrimmed().map(|left| left.reason), Some(HELD));
 }
 
 /// What lands between the reservation and the row decides the store: the switch going off after

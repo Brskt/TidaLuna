@@ -191,7 +191,7 @@ pub struct AudioCache {
     last_failure: Option<Failed>,
     /// Why the last eviction pass left the cache over its cap, `None` if it did not. Only said
     /// while the cache is still over the cap: see [`untrimmed`](Self::untrimmed).
-    trim_blocked: Option<&'static str>,
+    trim_blocked: Option<Failed>,
     /// Ids whose download is being moved onto its cache path, outside the lock. A path with no
     /// row is only ever written by the holder of its reservation.
     pending: std::collections::HashSet<String>,
@@ -268,9 +268,11 @@ pub(crate) enum Request {
 pub(crate) enum Action {
     Clear,
     Resize,
+    /// An eviction nobody asked for: a store's, the open's, or bytes no row accounts for.
+    Trim,
 }
 
-/// A Clear or a Resize that did not complete, as the page is told.
+/// The action that did not complete and why, as sent to the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Failed {
     pub(crate) action: Action,
@@ -374,10 +376,13 @@ impl AudioCache {
     /// that still holds is read from the sizes. A drop, a raised cap or a clear that brings the
     /// cache under needs no word of its own. Every path that pushes the size over the cap
     /// (a store, a lowered cap, the open) runs a pass right after, which restates the reason.
-    fn untrimmed(&self) -> Option<&'static str> {
+    fn untrimmed(&self) -> Option<Failed> {
         // Bytes no row accounts for (no size comparison can show them) are said whatever the size.
         if self.stranded.any() {
-            return Some(INDEX);
+            return Some(Failed {
+                action: Action::Trim,
+                reason: INDEX,
+            });
         }
         self.trim_blocked
             .filter(|_| self.current_size > self.max_bytes)
@@ -393,13 +398,7 @@ impl AudioCache {
             max_bytes: self.max_bytes,
             used_bytes: self.current_size,
             available: self.conn.is_some(),
-            last_failure: self
-                .untrimmed()
-                .map(|reason| Failed {
-                    action: Action::Resize,
-                    reason,
-                })
-                .or(self.last_failure),
+            last_failure: self.untrimmed().or(self.last_failure),
         }
     }
 

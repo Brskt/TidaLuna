@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::checkpoint::Checkpointer;
-use super::{AudioCache, CACHE_FORMAT_VERSION, is_entry_name, locked, row_names};
+use super::{Action, AudioCache, CACHE_FORMAT_VERSION, is_entry_name, locked, row_names};
 
 fn index_path(data_dir: &Path) -> PathBuf {
     data_dir.join("cache").join("index.db")
@@ -147,6 +147,7 @@ impl AudioCache {
     pub(crate) fn settle_after_open(cache: &Mutex<AudioCache>) {
         let outcome = Self::drain(cache, None, 0, &|p| fs::remove_file(p));
         let _ = locked(cache).finish_pass(
+            Action::Trim,
             outcome.inspect_err(|e| crate::verr!("[CACHE]  Eviction at open failed: {e}")),
         );
     }

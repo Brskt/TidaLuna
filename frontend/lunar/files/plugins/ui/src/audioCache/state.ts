@@ -1,7 +1,7 @@
 /** A reason is a constant phrase: no path or OS text reaches the page. */
-export type CacheFailure = { action: "clear" | "resize"; reason: string };
+export type CacheFailure = { action: "clear" | "resize" | "trim"; reason: string };
 
-const ACTIONS: readonly string[] = ["clear", "resize"];
+const ACTIONS: readonly string[] = ["clear", "resize", "trim"];
 
 /**
  * The backend's `CacheState`. `enabled` and `maxBytes` are what the cache applies now. `available`
@@ -151,5 +151,7 @@ export function cacheNote(state: AudioCacheState): string | null {
 		case "resize":
 			// The cap goes down before the eviction runs, which keeps the slider honest.
 			return `The new size is kept, but the cache could not be trimmed to it: ${failure.reason}.`;
+		case "trim":
+			return `The cache may be over its size limit: ${failure.reason}.`;
 	}
 }

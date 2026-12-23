@@ -3,7 +3,7 @@ use std::fs;
 use std::sync::{LazyLock, Mutex, Once};
 
 use super::store::hold_moves_off;
-use super::{AudioCache, CacheError, CacheState, Request, locked};
+use super::{Action, AudioCache, CacheError, CacheState, Request, locked};
 use crate::util::closable::{Closable, CloseOnDrop};
 
 enum Change {
@@ -262,7 +262,7 @@ fn apply_changes(queue: &ChangeQueue, slot: &Mutex<AudioCache>) {
                 // reply is numbered after every snapshot a step of the pass let the publisher
                 // take, and carries the reason the pass left, if it did.
                 apply_one(slot, Request::Resize, completion, move |cache| {
-                    cache.finish_pass(outcome)
+                    cache.finish_pass(Action::Resize, outcome)
                 });
             }
         }
