@@ -14,7 +14,7 @@ import { releaseReceiverModes, showReceiverModes } from "./modes";
 import type {
     ConnectionLostPayload,
     ConnectStateSnapshot,
-    DevicesReceivedPayload,
+    MdnsDevice,
     MediaInfo,
     PlayerStatusChangedPayload,
     QueueInfo,
@@ -34,10 +34,10 @@ type Store = {
 };
 
 export async function setupConnectEventListeners(store: Store, published: () => Promise<void> = storePublished) {
-    onIpcEvent("connect.devices_received", (payload: DevicesReceivedPayload) => {
+    onIpcEvent("connect.devices_received", (devices: MdnsDevice[]) => {
         store.dispatch({
             type: "remotePlayback/DEVICES_RECEIVED",
-            payload: { deviceType: "tidalConnect", devices: payload.devices },
+            payload: { deviceType: "tidalConnect", devices },
         });
     });
 

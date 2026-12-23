@@ -50,10 +50,6 @@ export interface QueueInfo {
     maxBeforeSize: number;
 }
 
-export interface DevicesReceivedPayload {
-    devices: MdnsDevice[];
-}
-
 export interface SessionStartedPayload {
     connectedDevice: MdnsDevice;
     sessionId: string;
