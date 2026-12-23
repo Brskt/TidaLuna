@@ -40,10 +40,8 @@ use wasapi::ExclusiveHandle;
 /// the drain check calls the ring empty: longer than a device buffer of the size asked for.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 
-/// How long exclusive output stays paused before the device is released back to
-/// other apps. A short pause/resume within this window keeps the device (instant
-/// resume, no DAC pop); a sustained pause frees it. TIDAL has no stop button, so
-/// pause is the "stopped listening" signal.
+/// How long an exclusive device is held with nothing playing before other apps get it back. A
+/// resume or a next track within it keeps the device (instant, no DAC pop).
 #[cfg(target_os = "windows")]
 const EXCLUSIVE_PAUSE_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -294,16 +292,15 @@ pub(super) struct PlayerThread<F> {
     // cross-session persistence would lose it or return a stale offset.
     #[cfg(target_os = "windows")]
     last_exclusive_pos: Option<f64>,
-    // Debounced device release: armed (now + EXCLUSIVE_PAUSE_RELEASE) when exclusive
-    // playback pauses; if it elapses still-paused, the IAudioClient is dropped and other
-    // apps regain the device. Cleared on resume/load/re-engage, and a short pause or a
+    // Debounced device release: armed by the poll while the device is held with nothing playing
+    // and no load under way. Cleared on resume/load/re-engage, and a short pause or a
     // track-change stop->load within the window never releases.
     #[cfg(target_os = "windows")]
     exclusive_release_at: Option<std::time::Instant>,
     // ASIO output (parallel to the exclusive fields; mutually exclusive with it).
     #[cfg(target_os = "windows")]
     asio_handle: Option<AsioHandle>,
-    // Debounced driver release: armed by a sustained pause or a terminal stop,
+    // Debounced driver release: armed by the poll while the driver is held with nothing playing,
     // consumed in poll_asio_events once it elapses with no load/play in between.
     // The next ASIO load respawns the handle (start_asio_playback self-heal).
     #[cfg(target_os = "windows")]

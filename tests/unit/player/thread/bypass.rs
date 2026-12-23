@@ -1192,6 +1192,47 @@ fn a_reader_waiting_on_the_network_holds_the_asio_watchdog() {
     );
 }
 
+/// A device held with nothing playing silences every other application. It stays with a load in
+/// flight, and with a stream still opening, which owes the page the length `load()` awaits.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_device_held_with_nothing_playing_arms_its_release() {
+    use crate::player::wasapi::ExclusiveHandle;
+    for asio in [false, true] {
+        for (loading, has_track, announced, armed) in [
+            (None, true, true, true),
+            (Some(1), true, true, false),
+            (None, true, false, false),
+            // It failed before its length: nothing is owed, and the device comes back.
+            (None, false, false, true),
+        ] {
+            let mut h = harness();
+            h.player.is_playing = false;
+            h.player.loading_gen = loading;
+            h.player.has_track = has_track;
+            h.player.duration_announced = announced;
+            let (asio_handle, _driver_events, _driver_cmds) = AsioHandle::for_test();
+            let (exclusive_handle, _events, _commands) = ExclusiveHandle::for_test();
+            let got = if asio {
+                h.player.is_asio_mode = true;
+                h.player.asio_handle = Some(asio_handle);
+                h.player.poll_asio_events();
+                h.player.asio_release_at.is_some()
+            } else {
+                h.player.is_exclusive_mode = true;
+                h.player.exclusive_handle = Some(exclusive_handle);
+                h.player.current_exclusive_stream_id = Some(7);
+                h.player.poll_exclusive_events();
+                h.player.exclusive_release_at.is_some()
+            };
+            assert_eq!(
+                got, armed,
+                "asio {asio}, loading {loading:?}, held {has_track}, announced {announced}"
+            );
+        }
+    }
+}
+
 /// A Play after a stop cut another track's load opened that track where the held one stood.
 #[cfg(target_os = "windows")]
 #[test]

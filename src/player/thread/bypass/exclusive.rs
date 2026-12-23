@@ -398,9 +398,19 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.exclusive_handle = None;
             }
 
-            // Debounced release: once a pause has lingered past EXCLUSIVE_PAUSE_RELEASE
-            // without a resume or track change, hand the exclusive device back, letting
-            // other apps regain it. has_track=false + committed cleared makes the next play
+            // Armed by the state, whatever led there: a pause, a paused open, a track's end.
+            if !self.is_playing
+                && self.loading_gen.is_none()
+                && !self.awaits_length()
+                && self.current_exclusive_stream_id.is_some()
+                && self.exclusive_release_at.is_none()
+            {
+                self.exclusive_release_at =
+                    Some(std::time::Instant::now() + super::super::EXCLUSIVE_PAUSE_RELEASE);
+            }
+
+            // Debounced release: once nothing has played for EXCLUSIVE_PAUSE_RELEASE, hand the
+            // device back to other apps. has_track=false + committed cleared makes the next play
             // re-arm (decide_play ReArm) or a same-track reload reopen (no idempotent
             // skip); both reopen the client. `loading_gen` blocks an in-flight load, LoadStarted
             // landing well before handle_load clears the timer. Re-read each tick rather than
@@ -418,7 +428,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.has_track = false;
                 self.set_committed_track(None);
                 crate::vprintln!(
-                    "[WASAPI] Released exclusive device on stop (other apps can use it)"
+                    "[WASAPI] Released the idle exclusive device (other apps can use it)"
                 );
             }
         }

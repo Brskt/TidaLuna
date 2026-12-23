@@ -401,7 +401,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         #[cfg(target_os = "windows")]
         {
             if self.is_asio_mode {
-                let was_playing = self.is_playing;
                 if let Some(ref handle) = self.asio_handle {
                     match self.current_asio_stream_id {
                         Some(stream_id) => {
@@ -413,14 +412,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     }
                 }
                 self.is_playing = false;
-                // ASIO pause keeps the driver clock, but its exclusive claim blocks
-                // other apps: release it on a sustained pause. A short pause/resume
-                // or a stop->load cancels this in time (handle_play/handle_load);
-                // resume after a release respawns the driver (self-heal).
-                if was_playing && self.asio_handle.is_some() {
-                    self.asio_release_at =
-                        Some(std::time::Instant::now() + super::ASIO_IDLE_RELEASE);
-                }
                 self.governor.buffer_progress().set_playback_active(false);
                 self.resume_store.flush_if_due(true);
                 return;
@@ -430,7 +421,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         #[cfg(target_os = "windows")]
         {
             if self.is_exclusive_mode {
-                let was_playing = self.is_playing;
                 if let Some(ref handle) = self.exclusive_handle {
                     match self.current_exclusive_stream_id {
                         Some(stream_id) => {
@@ -442,14 +432,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     }
                 }
                 self.is_playing = false;
-                // Hold the device, then release it on a sustained pause, letting other
-                // apps regain the DAC (TIDAL has no stop button -> pause is the stop signal).
-                // A short pause/resume or a track-change stop->load cancels this in time
-                // (handle_play/handle_load): only a real lingering pause fires.
-                if was_playing {
-                    self.exclusive_release_at =
-                        Some(std::time::Instant::now() + super::EXCLUSIVE_PAUSE_RELEASE);
-                }
                 self.governor.buffer_progress().set_playback_active(false);
                 self.resume_store.flush_if_due(true);
                 return;
@@ -502,13 +484,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let was_playing = self.is_playing;
         self.pause_transport(false);
         self.resume_on_reassert = was_playing;
-        // The pause above arms the release only when something was playing; a
-        // terminal stop (the SDK's reset(); nothing has to follow) must release
-        // even from an already-paused session: re-arm without a was_playing gate.
-        #[cfg(target_os = "windows")]
-        if self.is_asio_mode && self.asio_handle.is_some() {
-            self.asio_release_at = Some(std::time::Instant::now() + super::ASIO_IDLE_RELEASE);
-        }
         // The only state a stop announces, though the pipeline is retained internally: a
         // `paused` before it would land after the reset and rewrite its IDLE.
         self.idle_state = PlaybackState::Stopped;

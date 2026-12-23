@@ -268,6 +268,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 })
             })
     }
+
+    /// A bypass decoder is still opening its stream: only it sends the length `load()` awaits.
+    /// A track that failed is no longer held, and owes nothing here.
+    #[cfg(target_os = "windows")]
+    pub(super) fn awaits_length(&self) -> bool {
+        self.has_track && !self.duration_announced
+    }
 }
 
 #[cfg(test)]

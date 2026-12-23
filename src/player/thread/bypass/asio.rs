@@ -427,8 +427,20 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.fall_back_from_asio(DeviceErrorKind::AsioRateUnsupported);
         }
 
-        // Debounced idle release (sustained pause or terminal stop): free the
-        // ASIO driver, letting other apps regain it. loading_gen blocks a slow
+        // Armed by the state, whatever led there: a pause, a paused open, a track's end.
+        if self.is_asio_mode
+            && !self.is_playing
+            && self.loading_gen.is_none()
+            && !self.awaits_length()
+            && self.asio_handle.is_some()
+            && self.asio_release_at.is_none()
+        {
+            self.asio_release_at =
+                Some(std::time::Instant::now() + super::super::ASIO_IDLE_RELEASE);
+        }
+
+        // Debounced idle release: free the ASIO driver, letting other apps regain it.
+        // loading_gen blocks a slow
         // in-flight stop->load (a failed load settles it via LoadSettleGuard and
         // the release then proceeds). has_track=false + committed cleared route
         // the next play/load through the full rebuild path (start_asio_playback
