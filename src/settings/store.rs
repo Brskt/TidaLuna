@@ -104,7 +104,7 @@ pub(crate) enum Opened {
         turned_off: Vec<&'static str>,
         trust: Trust,
     },
-    /// The rebuilt file could not be put in place: the damaged one is where it was, and this run
+    /// The rebuilt file could not be put in place, or is in place and does not reopen: this run
     /// keeps its settings in memory.
     Volatile {
         turned_off: Vec<&'static str>,
@@ -519,7 +519,7 @@ pub(super) fn populate(
 }
 
 /// The new store is built in memory, where nothing can fail on a disk, then put in place. When
-/// that fails, the damaged file is still where it was, and this run keeps the same store in memory.
+/// that or its reopen fails, this run keeps the same store in memory.
 fn rebuild(
     path: &Path,
     carried: &[(String, String)],
@@ -536,23 +536,23 @@ fn rebuild(
         trust,
     };
     record_notice(&fresh, &rebuilt, &earlier)?;
-    let placed = replace(path, &fresh).and_then(|aside| {
-        crate::verr!(
-            "[SETTINGS] settings.db was damaged, a copy is kept as {}; {} settings carried over",
-            aside.display(),
-            carried.len()
-        );
-        Connection::open(path)
-            .and_then(|mut conn| init_schema(&mut conn).map(|()| conn))
-            .map_err(|e| format!("reopen: {e}"))
-    });
+    let placed = replace(path, &fresh)
+        .map_err(|e| format!("cannot rebuild settings.db ({e})"))
+        .and_then(|aside| {
+            crate::verr!(
+                "[SETTINGS] settings.db was damaged, a copy is kept as {}; {} settings carried over",
+                aside.display(),
+                carried.len()
+            );
+            Connection::open(path)
+                .and_then(|mut conn| init_schema(&mut conn).map(|()| conn))
+                .map_err(|e| format!("the rebuilt settings.db does not reopen ({e})"))
+        });
     match placed {
         Ok(conn) => Ok((conn, Opened::Rebuilt { turned_off, trust })),
         Err(why) => {
-            crate::verr!(
-                "[SETTINGS] cannot rebuild settings.db ({why}), settings stay in memory this run"
-            );
-            // The row written for the file that was not placed says what this run cannot do.
+            crate::verr!("[SETTINGS] {why}, settings stay in memory this run");
+            // The row of the store kept in memory says what this run cannot do.
             let volatile = Opened::Volatile { turned_off, trust };
             record_notice(&fresh, &volatile, &earlier)?;
             Ok((fresh, volatile))
