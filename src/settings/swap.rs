@@ -1,3 +1,4 @@
+use crate::platform::durable_fs::sync_parent;
 use rusqlite::Connection;
 use rusqlite::backup::{Backup, StepResult};
 use std::path::{Path, PathBuf};
@@ -126,7 +127,7 @@ pub(crate) fn promote(path: &Path, new: &Path, aside: &Path) -> Result<(), Strin
         let _ = std::fs::remove_file(new);
         return Err("the damaged store still holds a -wal".into());
     }
-    if let Err(e) = std::fs::copy(path, aside) {
+    if let Err(e) = copy_synced(path, aside) {
         let _ = std::fs::remove_file(aside);
         let _ = std::fs::remove_file(new);
         return Err(format!("copy aside: {e}"));
@@ -138,6 +139,24 @@ pub(crate) fn promote(path: &Path, new: &Path, aside: &Path) -> Result<(), Strin
         return Err(format!("rename over: {e}"));
     }
     prune_asides(path, aside);
+    Ok(())
+}
+
+/// The copy is on the disk before the original is replaced: a rename can outlive a power cut that
+/// the pages of an unsynced copy do not.
+fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    // Windows flushes only a writable handle; on unix, write access would be refused on the copy
+    // of a read-only store.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(to)?
+        .sync_all()?;
+    // Some filesystems refuse to flush a directory: that refusal does not stop the repair.
+    if let Err(e) = sync_parent(to) {
+        crate::verr!("[DB]     cannot sync the folder of {}: {e}", to.display());
+    }
     Ok(())
 }
 
