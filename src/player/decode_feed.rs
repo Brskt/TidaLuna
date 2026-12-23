@@ -195,6 +195,8 @@ pub(super) fn run<S: FeedSink>(
     let throttle_hi = sample_rate as u64 * channels as u64 * units_per_sample * DECODE_AHEAD_SECS;
     // Units sent so far, throttled against `consumed`.
     let mut sent: u64 = 0;
+    // Packets the decoder refused, each one a hole in what is heard.
+    let mut skipped: u64 = 0;
 
     loop {
         if cancel.load(Relaxed) {
@@ -292,7 +294,9 @@ pub(super) fn run<S: FeedSink>(
                 // track (a cached source decodes far ahead of playback while the backend
                 // still owns the buffered tail). ResetForSeek un-ends the stream on a
                 // later seek, re-arming completion after it.
-                crate::vprintln!("{tag} decode: EOF (stream {stream_id}), parked for seeks");
+                crate::vprintln!(
+                    "{tag} decode: EOF (stream {stream_id}, {skipped} packets skipped), parked for seeks"
+                );
                 let _ = sink.send(Feed::EndStream);
                 // Disconnect is the ONLY exit while parked: every supersede path
                 // stores `cancel` then drops the sender, and natural completion
@@ -330,7 +334,14 @@ pub(super) fn run<S: FeedSink>(
 
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
-            Err(_) => continue,
+            Err(e) => {
+                // The first one only: a damaged file can fail on every packet.
+                if skipped == 0 {
+                    crate::verr!("{tag} decode: packet skipped: {e}");
+                }
+                skipped += 1;
+                continue;
+            }
         };
 
         match sink.push(decoded) {
