@@ -73,7 +73,7 @@ fn arming_needs_a_known_length_a_nonzero_setting_and_the_window() {
 
 /// The fade honours the setting but never outlasts what the outgoing track has left: left at six
 /// with two seconds to go, the outgoing ring would empty before the swap and the drain check would
-/// tear the stream down mid-fade. Under a second there is nothing worth hearing; it is refused.
+/// tear the stream down mid-fade. Under half a second there is nothing worth hearing: refused.
 #[test]
 fn a_fade_is_shortened_to_the_track_left_and_refused_when_absurdly_short() {
     // 44.1 kHz stereo.
@@ -89,14 +89,20 @@ fn a_fade_is_shortened_to_the_track_left_and_refused_when_absurdly_short() {
             per_second * 6,
             samples(6),
         ),
-        ("just under a second", per_second, 6, per_second - 1, None),
-        ("nothing left", per_second, 6, 0, None),
         (
-            "exactly one second is still a fade",
+            "just under the floor",
             per_second,
             6,
+            per_second / 2 - 1,
+            None,
+        ),
+        ("nothing left", per_second, 6, 0, None),
+        (
+            "a 1 s setting armed a poll late still fades",
             per_second,
-            samples(1),
+            1,
+            per_second * 3 / 4,
+            Some((per_second * 3 / 4) as usize),
         ),
         ("zero rate", 0, 6, per_second * 10, None),
         ("zero setting", per_second, 0, per_second * 10, None),

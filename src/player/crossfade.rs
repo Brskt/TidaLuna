@@ -139,13 +139,15 @@ pub(crate) fn crossfade_should_arm(
 /// would read that as a finished track and tear the stream down mid-fade.
 /// Clamping to what remains is what keeps the swap reachable.
 ///
-/// Below a second there is no fade worth hearing and the hard cut is cleaner.
+/// Below half a second there is no fade worth hearing and the hard cut is cleaner. The floor is
+/// under the shortest setting on purpose: arming runs up to a poll late, and a 1 s fade finds
+/// at most 1 s of track left.
 pub(crate) fn fade_len_samples(per_second: u64, secs: u8, remaining: u64) -> Option<usize> {
     if per_second == 0 || secs == 0 {
         return None;
     }
     let len = (per_second * u64::from(secs)).min(remaining);
-    (len >= per_second).then_some(len as usize)
+    (len >= per_second / 2).then_some(len as usize)
 }
 
 /// Whether a fade may arm when the incoming track's native rate differs from the
