@@ -141,8 +141,14 @@ fn the_new_store_is_never_at_the_path_without_its_refusals() {
     ruin_page(&path, root_page(&path, "settings"));
     let mut fresh = Connection::open_in_memory().unwrap();
     populate(&mut fresh, &[], true).unwrap();
+    // A second name for the damaged file: writing over it in place would show there.
+    let damaged = std::fs::read(&path).unwrap();
+    let witness = beside(&path, ".witness");
+    std::fs::hard_link(&path, &witness).unwrap();
 
     replace(&path, &fresh).unwrap();
+
+    assert_eq!(std::fs::read(&witness).unwrap(), damaged);
 
     // What the file holds the instant it is at the path: schema and refusals, no -wal needed.
     assert!(!beside(&path, ".new").exists());

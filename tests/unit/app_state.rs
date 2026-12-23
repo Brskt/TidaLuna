@@ -228,13 +228,22 @@ async fn a_token_answer_for_an_ended_session_writes_nothing() {
 async fn a_new_generation_keeps_the_one_it_replaces_for_thirty_seconds() {
     let mut state = state_with_tokens(Some(generation("old-rt", "cid", 4)));
 
+    let before = crate::util::now_unix_secs();
     let commit = state.apply_token_generation(1, &grant(Some("new-rt")), UserCommit::Login);
+    let after = crate::util::now_unix_secs();
 
     assert!(matches!(
         commit,
         TokenCommit::Committed { durable: true, .. }
     ));
     let tokens = state.token_state.as_ref().unwrap();
+    assert!(
+        tokens
+            .previous_valid_until
+            .is_some_and(|until| (before + 30..=after + 30).contains(&until)),
+        "the replaced token is accepted until {:?}",
+        tokens.previous_valid_until
+    );
     assert_eq!(
         (
             tokens.current.version,

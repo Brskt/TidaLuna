@@ -366,7 +366,7 @@ fn the_reply_to_the_ask_is_the_notice_as_the_page_reads_it_then_null() {
 }
 
 #[test]
-fn a_reindex_that_turned_a_setting_off_leaves_its_notice_in_the_same_commit() {
+fn a_reindex_that_turned_a_setting_off_leaves_its_notice_for_the_next_launch() {
     let dir = tempfile::tempdir().unwrap();
     let path = table_page_reverted_index_kept(dir.path(), |_| {});
     drop(open(&path).unwrap());
@@ -508,27 +508,32 @@ fn a_vanished_settings_table_is_not_papered_over_before_the_decision() {
 }
 
 #[test]
-fn a_reindex_whose_markers_cannot_be_written_repairs_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = table_page_reverted_index_kept(dir.path(), |conn| {
-        // The marker cannot be written: what a full disk does to the second statement.
-        conn.execute_batch(
-            "CREATE TRIGGER no_marker BEFORE INSERT ON settings
-             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
-        )
-        .unwrap();
-    });
+fn a_reindex_whose_markers_or_notice_cannot_be_written_repairs_nothing() {
+    for refused in ["settings", "repair_notice"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = table_page_reverted_index_kept(dir.path(), |conn| {
+            // What a full disk does to that write.
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER refused BEFORE INSERT ON {refused}
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+            ))
+            .unwrap();
+        });
 
-    assert!(open(&path).is_err());
+        assert!(open(&path).is_err(), "{refused}");
 
-    // The index is still the damaged one: the next launch finds the same loss, not a repaired
-    // file with nothing to say.
-    let conn = Connection::open(&path).unwrap();
-    assert!(!is_clean(&conn).unwrap());
-    assert!(!matches!(
-        read::<bool>(&conn, VIDEO_CODEC_ENABLED.key),
-        Read::Stored(_)
-    ));
+        // The index is still the damaged one: the next launch finds the same loss, not a
+        // repaired file with nothing to say.
+        let conn = Connection::open(&path).unwrap();
+        assert!(!is_clean(&conn).unwrap(), "{refused}");
+        assert!(
+            !matches!(
+                read::<bool>(&conn, VIDEO_CODEC_ENABLED.key),
+                Read::Stored(_)
+            ),
+            "{refused}"
+        );
+    }
 }
 
 /// A profile whose first row is one the table keeps but cannot be read as text (`first`), then
@@ -1015,18 +1020,19 @@ fn a_store_is_stamped_with_the_tables_it_holds() {
 #[test]
 fn the_stamp_and_its_tables_land_together_or_not_at_all() {
     let dir = tempfile::tempdir().unwrap();
-    let path = released(dir.path(), "");
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn = Connection::open(dir.path().join("settings.db")).unwrap();
+    conn.execute(SETTINGS.create, []).unwrap();
     let pages: i64 = conn
         .query_row("PRAGMA page_count", [], |row| row.get(0))
         .unwrap();
-    // No room for the table the stamp vouches for.
-    conn.pragma_update(None, "max_page_count", pages).unwrap();
+    // Room for `native_trust` and its index, none for the table after it.
+    conn.pragma_update(None, "max_page_count", pages + 2)
+        .unwrap();
 
     assert!(init_schema(&mut conn).is_err());
 
     assert_eq!(schema_version(&conn).unwrap(), 0);
-    assert!(!table_exists(&conn, &REPAIR_NOTICE));
+    assert!(!table_exists(&conn, &NATIVE_TRUST), "a table landed alone");
 }
 
 fn table_exists(conn: &Connection, table: &Table) -> bool {
