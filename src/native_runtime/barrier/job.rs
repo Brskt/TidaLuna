@@ -16,6 +16,12 @@ use windows_sys::Win32::System::JobObjects::{
 
 pub(super) struct Job(OwnedHandle);
 
+impl AsRawHandle for Job {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.0.as_raw_handle()
+    }
+}
+
 impl Job {
     /// Room for one process, which ends with this handle, open to a container. Every UI limit, as
     /// in Chromium's lockdown: its own desktop hides the user's screen and windows, and these

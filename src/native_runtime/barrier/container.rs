@@ -27,12 +27,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_ALL_ACCESS, WRITE_DAC, WRITE_OWNER};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::desktop::Desktop;
@@ -279,17 +278,11 @@ pub(super) fn run_bun(mut args: impl Iterator<Item = OsString>) -> io::Result<i3
     let sid = find(&container)?;
     // Held until Bun ends. If this fails, no plugin starts: never one on the user's desktop.
     let mut desktop = Desktop::for_container(&container, sid.0)?;
-    let (process, thread) = start_suspended(&bun, args, &sid, reach, &mut desktop)?;
-    if let Err(e) = job.add(process.as_raw_handle()) {
-        // SAFETY: the handle is live. Left alone, the process would stay, suspended.
-        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-        return Err(e);
-    }
+    let process = start_in(&job, &bun, args, &sid, reach, &mut desktop)?;
     let mut status = 0;
-    // SAFETY: both handles are live, and the thread was suspended once.
+    // SAFETY: the handle is live.
     let ended = unsafe {
-        ResumeThread(thread.as_raw_handle()) != u32::MAX
-            && WaitForSingleObject(process.as_raw_handle(), INFINITE) == WAIT_OBJECT_0
+        WaitForSingleObject(process.as_raw_handle(), INFINITE) == WAIT_OBJECT_0
             && GetExitCodeProcess(process.as_raw_handle(), &raw mut status) != 0
     };
     if !ended {
@@ -370,15 +363,16 @@ fn internet_client() -> io::Result<[u32; SID_WORDS]> {
     Ok(sid)
 }
 
-/// Bun in the container, on `desktop`, with this process's pipes, environment and folder, before its
-/// first instruction. No other handle crosses.
-fn start_suspended(
+/// Bun in the container and in `job` from its first instruction, on `desktop`, with this process's
+/// pipes, environment and folder. No other handle crosses.
+fn start_in(
+    job: &Job,
     bun: &OsStr,
     args: impl Iterator<Item = OsString>,
     sid: &Sid,
     reach: Reach,
     desktop: &mut Desktop,
-) -> io::Result<(OwnedHandle, OwnedHandle)> {
+) -> io::Result<OwnedHandle> {
     let mut internet = internet_client()?;
     let mut capability = SID_AND_ATTRIBUTES {
         Sid: internet.as_mut_ptr().cast(),
@@ -400,11 +394,13 @@ fn start_suspended(
         io::stdout().as_raw_handle(),
         io::stderr().as_raw_handle(),
     ];
-    let mut attributes = Attributes::with_room_for(2)?;
+    let jobs = [job.as_raw_handle()];
+    let mut attributes = Attributes::with_room_for(3)?;
     // SAFETY: each value is the one its attribute takes, and is declared before the list.
     unsafe {
         attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &security)?;
         attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &pipes)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
     }
     let program = wide(bun)?;
     let mut line = quoted(bun);
@@ -435,7 +431,7 @@ fn start_suspended(
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
             null(),
             null(),
             (&raw const startup).cast(),
@@ -445,13 +441,10 @@ fn start_suspended(
     if started == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the call hands both handles over.
-    Ok(unsafe {
-        (
-            OwnedHandle::from_raw_handle(made.hProcess),
-            OwnedHandle::from_raw_handle(made.hThread),
-        )
-    })
+    // SAFETY: the call hands both handles over. The thread's closes at once.
+    drop(unsafe { OwnedHandle::from_raw_handle(made.hThread) });
+    // SAFETY: as above.
+    Ok(unsafe { OwnedHandle::from_raw_handle(made.hProcess) })
 }
 
 /// One argument, spelled for `CommandLineToArgvW` to read it back. A quote takes a backslash, and
