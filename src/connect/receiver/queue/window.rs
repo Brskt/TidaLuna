@@ -126,6 +126,10 @@ impl QueueManager {
                 );
             }
             self.queue_items = parsed;
+            self.window_holds_head = response
+                .get("includes_head")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         }
 
         // The response's itemId first, then the hints; the hints stay what the controller named.

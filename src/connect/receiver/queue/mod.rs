@@ -149,6 +149,8 @@ pub(crate) struct QueueManager {
 
     queue_info: Option<QueueInfo>,
     queue_items: Vec<QueueItem>,
+    /// The window starts at the queue's first item (`includes_head`).
+    window_holds_head: bool,
     current_index: Option<usize>,
     /// media_id of the currently playing track (from currentMediaInfo).
     /// Used to resolve current_index by matching against queue items' media_id.
@@ -190,6 +192,7 @@ impl QueueManager {
             queue_server: None,
             queue_info: None,
             queue_items: Vec::new(),
+            window_holds_head: false,
             current_index: None,
             current_media_id_hint: None,
             current_item_id_hint: None,
@@ -507,6 +510,13 @@ impl QueueManager {
 
     /// Controller sends "previous" - skip to previous track.
     async fn skip_previous(&mut self) {
+        if self.current_index == Some(0) && !self.window_holds_head {
+            // The queue may go on before this window. A failed load sets `Idle`, which refuses
+            // every later step, though the items held are still good.
+            let held = self.state;
+            self.reload_queue_window_around_current().await;
+            self.state = held;
+        }
         if let Some(idx) = self.current_index {
             if idx > 0 {
                 self.current_index = Some(idx - 1);
@@ -647,6 +657,7 @@ impl QueueManager {
             state,
             queue_info,
             queue_items,
+            window_holds_head,
             current_index,
             current_media_id_hint,
             current_item_id_hint,
@@ -662,6 +673,7 @@ impl QueueManager {
         *state = QueueState::Idle;
         *queue_info = None;
         queue_items.clear();
+        *window_holds_head = false;
         *current_index = None;
         *current_media_id_hint = None;
         *current_item_id_hint = None;
