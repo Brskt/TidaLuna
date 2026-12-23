@@ -80,12 +80,13 @@ impl Watcher {
     /// card yet: the parent's watch sees the directory come.
     fn arm_snd(&self) {
         // SAFETY: a live descriptor and a NUL-terminated path. A directory already watched only
-        // hands its watch back.
+        // hands its watch back. `IN_ATTRIB`: udev grants access after the node appears, and a card
+        // whose control node cannot be opened is not listed.
         unsafe {
             libc::inotify_add_watch(
                 self.inotify.as_raw_fd(),
                 self.snd.as_ptr(),
-                libc::IN_CREATE | libc::IN_DELETE | libc::IN_ONLYDIR,
+                libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB | libc::IN_ONLYDIR,
             );
         }
     }
