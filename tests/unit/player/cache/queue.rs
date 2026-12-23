@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::{Change, ChangeQueue, Completion, Entry, Pending, Pushed, Unanswered};
+use super::{Change, ChangeQueue, Completion, Pending, Pushed, Unanswered};
 use crate::util::closable::CloseOnDrop;
 
 type Heard = Arc<Mutex<Vec<Result<(), Unanswered>>>>;
@@ -37,12 +37,12 @@ fn shape(pending: &Pending) -> Vec<String> {
         .entries
         .iter()
         .map(|entry| match entry {
-            Entry::Switch {
+            Change::Switch {
                 enabled,
                 completion,
             } => format!("switch {enabled} x{}", usize::from(completion.is_some())),
-            Entry::Wipe => "clear".into(),
-            Entry::Resize {
+            Change::Wipe => "clear".into(),
+            Change::Resize {
                 max_bytes,
                 completion,
             } => format!("cap {max_bytes} x{}", usize::from(completion.is_some())),

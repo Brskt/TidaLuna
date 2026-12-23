@@ -102,25 +102,12 @@ impl Drop for Completion {
     }
 }
 
-/// A change waiting for the applier, with the click owed its outcome, if one asked.
-enum Entry {
-    Switch {
-        enabled: bool,
-        completion: Option<Completion>,
-    },
-    Wipe,
-    Resize {
-        max_bytes: u64,
-        completion: Option<Completion>,
-    },
-}
-
 /// The changes the applier has yet to start, folded as they arrive. A Clear merges into one
 /// already waiting, which wipes everything it would; a cap replaces the waiting cap, and a switch
 /// replaces one at the tail. No two switches then sit side by side, and at most five changes wait.
 #[derive(Default)]
 struct Pending {
-    entries: VecDeque<Entry>,
+    entries: VecDeque<Change>,
 }
 
 /// What became of a change handed to [`Pending::push`]; a click handed back is answered outside
@@ -139,7 +126,7 @@ impl Pending {
                 enabled,
                 completion,
             } => match self.entries.back_mut() {
-                Some(Entry::Switch {
+                Some(Change::Switch {
                     enabled: waiting,
                     completion: owed,
                 }) => {
@@ -147,7 +134,7 @@ impl Pending {
                     std::mem::replace(owed, completion)
                 }
                 _ => {
-                    self.entries.push_back(Entry::Switch {
+                    self.entries.push_back(Change::Switch {
                         enabled,
                         completion,
                     });
@@ -158,9 +145,9 @@ impl Pending {
                 if !self
                     .entries
                     .iter()
-                    .any(|entry| matches!(entry, Entry::Wipe))
+                    .any(|entry| matches!(entry, Change::Wipe))
                 {
-                    self.entries.push_back(Entry::Wipe);
+                    self.entries.push_back(Change::Wipe);
                 }
                 None
             }
@@ -169,7 +156,7 @@ impl Pending {
                 completion,
             } => {
                 let waiting = self.entries.iter_mut().find_map(|entry| match entry {
-                    Entry::Resize {
+                    Change::Resize {
                         max_bytes,
                         completion: owed,
                     } => Some((max_bytes, owed)),
@@ -181,7 +168,7 @@ impl Pending {
                         std::mem::replace(owed, completion)
                     }
                     None => {
-                        self.entries.push_back(Entry::Resize {
+                        self.entries.push_back(Change::Resize {
                             max_bytes: cap,
                             completion,
                         });
@@ -213,7 +200,7 @@ impl ChangeQueue {
 
     /// The next change, once one waits; `None` once closed. The lock is released before the change
     /// runs: a Clear unlinks every cached file, and the UI thread pushes onto this queue.
-    fn next(&self) -> Option<Entry> {
+    fn next(&self) -> Option<Change> {
         self.0.wait_for(|pending| pending.entries.pop_front())
     }
 }
@@ -224,14 +211,14 @@ fn apply_changes(queue: &ChangeQueue, slot: &Mutex<AudioCache>) {
     let _closing = CloseOnDrop::new(&queue.0);
     while let Some(entry) = queue.next() {
         match entry {
-            Entry::Switch {
+            Change::Switch {
                 enabled,
                 completion,
             } => apply_one(slot, Request::Switch, completion, move |cache| {
                 cache.set_enabled(enabled);
                 Ok(())
             }),
-            Entry::Wipe => {
+            Change::Wipe => {
                 // Gate first, cache lock second: a move in flight is waited out here with the lock
                 // free for every lookup, and no other lands until the Clear is answered; the reply
                 // carries the state the wipe left, a download's row included only if it came after.
@@ -244,7 +231,7 @@ fn apply_changes(queue: &ChangeQueue, slot: &Mutex<AudioCache>) {
                 apply_one(slot, Request::Clear, None, move |_| outcome);
                 drop(moves_off);
             }
-            Entry::Resize {
+            Change::Resize {
                 max_bytes,
                 completion,
             } => {
