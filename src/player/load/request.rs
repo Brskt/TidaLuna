@@ -120,13 +120,6 @@ impl Player {
     /// re-asserts in place.
     pub fn load(&self, track: TrackInfo, intent: LoadIntent, opening: ResumePolicy) {
         let LoadIntent { restart, want_play } = intent;
-        let TrackInfo {
-            url,
-            format,
-            key,
-            product_id,
-            gains,
-        } = track;
         // Idempotent reconcile: when the SDK re-loads the track currently COMMITTED in
         // the pipeline, either restart it (a fresh play instance) or resume it in place
         // (a keep-position re-assert), without a full rebuild. The comparison is against
@@ -135,7 +128,7 @@ impl Player {
         // different track cannot falsely match and touch a stale pipeline. stop() is
         // pause-retain, and the committed track survives. A genuine track change
         // (different canonical id/format) falls through to a full load.
-        let canonical_url_id = canonical_track_id(&url);
+        let canonical_url_id = canonical_track_id(&track.url);
         // Read before the mirror: a mint landing between the two reads (flush's lock-free
         // advance or rearm) then outranks the replay a re-assert may arm on the thread.
         let read_gen = current_gen();
@@ -146,7 +139,7 @@ impl Player {
                 .unwrap_or_else(|e| e.into_inner());
             committed
                 .as_ref()
-                .is_some_and(|c| c.names(canonical_url_id, &format))
+                .is_some_and(|c| c.names(canonical_url_id, &track.format))
         };
         if same_committed {
             if restart {
@@ -161,13 +154,7 @@ impl Player {
                     short_id(canonical_url_id, 60)
                 );
                 self.load_with_policy(
-                    TrackInfo {
-                        url,
-                        format,
-                        key,
-                        product_id,
-                        gains,
-                    },
+                    track,
                     ResumePolicy::Restart,
                     want_play,
                     begin_load(LoadOrigin::Local),
@@ -188,9 +175,9 @@ impl Player {
                 refresh_retained_credential(
                     retained.retained_mut(),
                     canonical_url_id,
-                    &url,
-                    &key,
-                    product_id.as_deref(),
+                    &track.url,
+                    &track.key,
+                    track.product_id.as_deref(),
                 );
             }
             // Same-track re-assert keeping the play instance (a quality-swap re-load):
@@ -207,7 +194,7 @@ impl Player {
             // it here left a gapless-advanced track nameless for the rest of its life.
             let _ = self.send_cmd(PlayerCommand::ReassertResume {
                 want_play,
-                product_id,
+                product_id: track.product_id.clone(),
                 track_id: canonical_url_id.to_string(),
                 read_gen,
             });
@@ -216,18 +203,7 @@ impl Player {
         // Different track (genuine select / queue advance): fresh load. `want_play` folds
         // the SELECT's play-intent into the load: no separate player.play arrives while
         // the OLD track is still committed (decide_play would Resume it -> audible bleed).
-        self.load_with_policy(
-            TrackInfo {
-                url,
-                format,
-                key,
-                product_id,
-                gains,
-            },
-            opening,
-            want_play,
-            begin_load(LoadOrigin::Local),
-        );
+        self.load_with_policy(track, opening, want_play, begin_load(LoadOrigin::Local));
     }
 
     /// A load over whatever plays, as `start` says: the Connect receiver's, on a controller's
