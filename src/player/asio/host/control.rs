@@ -1350,15 +1350,7 @@ impl ControlCtx {
         self.dispose_stream();
         match self.build_stream(self.stream_id, sr, ch) {
             Ok(opened) => {
-                STREAM_CTX.store(opened.ctx_ptr, Ordering::Release);
-                self.ctx_ptr = opened.ctx_ptr;
-                self.producer = Some(opened.producer);
-                self.ring_capacity = opened.ring_capacity;
-                self.frames = opened.frames;
-                self.flush_gen = opened.flush_gen;
-                self.played_frames = opened.played_frames;
-                self.paused = opened.paused;
-                self.has_buffers = true;
+                self.install_stream(opened, false, sr);
                 // Re-queue the drained head in front of whatever staging held: the new
                 // ring then refills starting exactly at the audible position the rebase
                 // below reports, keeping content and clock aligned.
@@ -1371,10 +1363,6 @@ impl ControlCtx {
                 // pre-reset point instead of jumping back to the stream start.
                 self.baseline_frames = cur_pos_frames;
                 self.played_offset = self.played_frames.load(Ordering::Relaxed);
-                // Fresh buffers, clock stopped: arm the deferred cold start.
-                self.client_started = false;
-                self.pending_start = true;
-                self.pending_since = Some(Instant::now());
             }
             Err(ev) => {
                 let _ = event_tx.send(ev);
