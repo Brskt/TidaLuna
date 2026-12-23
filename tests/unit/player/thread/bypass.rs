@@ -1164,3 +1164,30 @@ async fn an_exclusive_stream_is_opened_under_the_seq_of_the_load_that_spawned_it
         _ => panic!("the decoder's first word was not the StartStream of the load"),
     }
 }
+
+/// The watchdog reads a frozen position as a dead clock. Under a network wait it is the ring that
+/// starved, and ASIO was lost for the track with nothing said.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_reader_waiting_on_the_network_holds_the_asio_watchdog() {
+    let _slot = CurrentTrackSlot::clear();
+    let (mut h, _driver_events, _cancel) = asio_harness(1);
+    let (streaming, _writer) = crate::player::buffer::RamBuffer::new_for_test(1_000);
+    let mut reader = streaming.clone();
+    let read = std::thread::spawn(move || std::io::Read::read(&mut reader, &mut [0u8; 8]));
+    while !streaming.is_stalled() {
+        std::thread::yield_now();
+    }
+    h.player.current_buffer = Some(streaming.clone());
+    h.player.asio_watchdog_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
+
+    h.player.poll_asio_events();
+
+    streaming.cancel();
+    let _ = read.join();
+    assert!(
+        h.player.is_asio_mode,
+        "a network wait was judged a clock the driver cannot run"
+    );
+}

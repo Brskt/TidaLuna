@@ -393,6 +393,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return;
         }
 
+        // A reader waiting on the network starves the ring, which freezes the position under a
+        // healthy clock: the watchdog's 2s count from the end of the wait. A complete buffer
+        // cannot wait, whatever its flag last said.
+        if self.asio_watchdog_at.is_some()
+            && self
+                .current_buffer
+                .as_ref()
+                .is_some_and(|b| b.is_stalled() && !b.is_complete())
+        {
+            self.asio_watchdog_at = Some(std::time::Instant::now());
+        }
+
         // Progress watchdog (a backstop): the clock reported Active but the position hasn't
         // advanced within the timeout -> the driver can't clock this track. Route it to shared
         // as a PER-TRACK skip (RateUnsupported), NOT a hard failure: a single un-clockable
