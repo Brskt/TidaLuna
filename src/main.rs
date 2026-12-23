@@ -44,6 +44,8 @@ use ui::flush::PlayerEventTask;
 #[cfg(target_os = "linux")]
 fn ensure_x11_env() {
     if std::env::var_os("DISPLAY").is_none() {
+        // SAFETY: one thread runs here: `main` has started none, and `/proc/self/task` shows that
+        // the linked libraries' constructors leave none.
         unsafe {
             std::env::set_var("DISPLAY", ":0");
         }
@@ -77,9 +79,8 @@ fn check_chrome_sandbox(exe_dir: Option<&std::path::Path>) {
                 //   - normal executable, not setuid -> namespace sandbox
                 //     (Chromium picks userns automatically when chrome-sandbox
                 //     is present but not setuid root)
-                // Fail fast only if the file exists but is unreadable / not
-                // executable: that's an administrative misconfiguration we
-                // want loud rather than a silent fallback to no sandbox.
+                // Fail fast when the file is there and is neither: an administrative
+                // misconfiguration, loud rather than a silent fallback to no sandbox.
                 // Fatal: must be loud at LOGS=0, and still traced on a desktop
                 // launch where nothing is attached to stderr.
                 if !is_setuid_root && !is_executable {
@@ -91,9 +92,9 @@ fn check_chrome_sandbox(exe_dir: Option<&std::path::Path>) {
                 }
             }
             Err(_) => {
-                // Absence is acceptable: Chromium falls back to the namespace sandbox when
-                // userns is available, or logs a clear message when it is not (Ubuntu 24.04+
-                // apparmor, no .deb profile); the message belongs there.
+                // Any failure to read it, absence most often, is left to Chromium: it falls back
+                // to the namespace sandbox when userns is available, or says why it cannot
+                // (Ubuntu 24.04+ apparmor, no .deb profile).
             }
         }
     }
@@ -102,6 +103,7 @@ fn check_chrome_sandbox(exe_dir: Option<&std::path::Path>) {
 #[cfg(target_os = "windows")]
 fn attach_or_alloc_console() {
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole};
+    // SAFETY: neither call takes a pointer.
     unsafe {
         // Reuse the launching terminal; AllocConsole only when there's no parent.
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
@@ -114,6 +116,8 @@ fn attach_or_alloc_console() {
 /// display name.
 #[cfg(target_os = "windows")]
 fn register_app_user_model_id() {
+    // SAFETY: each string is UTF-16 ending in a NUL and outlives its call, the length passed is
+    // `value`'s in bytes, and `hkey` is used only once the create call has filled it.
     unsafe {
         use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
         let app_id: Vec<u16> = "com.tidalunar.app\0".encode_utf16().collect();
@@ -220,6 +224,7 @@ fn main() {
         let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(cef_dir.as_os_str())
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` ends in a NUL and lives through the call.
         unsafe {
             windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW(wide.as_ptr());
         }

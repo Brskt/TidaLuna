@@ -306,7 +306,8 @@ pub(crate) struct TokenGrant<'a> {
     pub(crate) access_token: &'a str,
     pub(crate) refresh_token: Option<&'a str>,
     pub(crate) opaque_at: &'a str,
-    /// The nonce minted for `refresh_token`, present exactly when it is.
+    /// The nonce minted for `refresh_token`. `None` without one, and on a take in place, which
+    /// mints no nonce and reads none.
     pub(crate) opaque_rt: Option<&'a str>,
     pub(crate) expires_in: Option<u64>,
     pub(crate) user_id: Option<&'a str>,

@@ -333,9 +333,8 @@ pub(super) fn emit_controller_session_event(event: &ControllerSessionEvent, gene
     }
 }
 
-// `emit_ipc_event*` calls `frame.execute_java_script`, which must run on
-// the CEF UI thread. Since connect events originate in tokio tasks, we
-// serialise the JS string and post it via `wrap_task!`/`post_task`.
+// Connect events originate in tokio tasks: the JS is serialised there and posted to the CEF UI
+// thread, which runs it.
 
 pub(crate) fn post_emit(channel: &str) {
     post_js_to_ui(crate::app_state::js_emit_call(channel, &[]));
