@@ -79,6 +79,10 @@ impl BlobNames {
     }
 }
 
+/// The most blobs a boot derives a key for, each before the window opens. The SDK writes two; a
+/// plugin can write any number.
+const MAX_DERIVATIONS: usize = 16;
+
 /// What the boot made of the secure store and the SDK's blobs.
 enum BootRestore {
     /// A blob is the page's session for the store: restored, and the blobs `purge` names go.
@@ -95,6 +99,8 @@ enum BootRestore {
     StoreUnavailable,
     /// The store loaded, and no blob is the page's session for it.
     BlobUnusable,
+    /// More blobs than [`MAX_DERIVATIONS`]: none was decrypted.
+    TooManyBlobs,
     /// Local Storage would not open or read.
     ReconcileFailed,
 }
@@ -110,7 +116,7 @@ enum PageBlob<'a> {
 }
 
 impl BootRestore {
-    /// Runs the 100k-iteration PBKDF2 once per blob.
+    /// Runs the 100k-iteration PBKDF2 at most once per blob, for up to [`MAX_DERIVATIONS`] blobs.
     fn decide(
         loaded: Result<Option<StoredTokenState>, StoreError>,
         opened: &OpenedCredentials,
@@ -120,7 +126,7 @@ impl BootRestore {
             Ok(None) => return Self::StoreAbsent,
             Err(StoreError::Corrupt) => return Self::StoreCorrupt,
             Err(StoreError::Backend(e)) => {
-                // Unbudgeted on purpose: the page's blob goes with it, and this line is what
+                // Ungated on purpose: the page's blob goes with it, and this line is what
                 // explains a sign-in screen nothing else accounts for.
                 verr!("[AUTH] Secure store unavailable at boot: {e}");
                 return Self::StoreUnavailable;
@@ -131,6 +137,11 @@ impl BootRestore {
             OpenedCredentials::Missing => return Self::BlobUnusable,
             OpenedCredentials::Unreadable => return Self::ReconcileFailed,
         };
+        if store.blobs().len() > MAX_DERIVATIONS {
+            // Ungated, as above: the page lands on the sign-in screen.
+            verr!("[AUTH] Over {MAX_DERIVATIONS} SDK credential blobs: none is decrypted, all go");
+            return Self::TooManyBlobs;
+        }
         let named: Vec<(&str, BlobNames)> = store
             .blobs()
             .iter()
@@ -167,6 +178,7 @@ impl BootRestore {
             | Self::StoreCorrupt
             | Self::StoreUnavailable
             | Self::BlobUnusable
+            | Self::TooManyBlobs
             | Self::ReconcileFailed => PageBlob::PurgeAll,
         }
     }
@@ -214,6 +226,7 @@ pub(crate) fn restore_at_boot(data_dir: &Path, cef_profile: &Path) {
         BootRestore::StoreCorrupt => "secure store corrupt",
         BootRestore::StoreUnavailable => "secure store unavailable",
         BootRestore::BlobUnusable => "no SDK blob of this store",
+        BootRestore::TooManyBlobs => "too many SDK blobs",
         BootRestore::ReconcileFailed => "Local Storage unreadable",
     };
     vprintln!("[AUTH]   Boot restore: no session ({why})");

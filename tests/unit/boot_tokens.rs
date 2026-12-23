@@ -246,6 +246,35 @@ fn a_boot_without_a_readable_store_purges_every_credential() {
     }
 }
 
+/// A plugin chooses how many blobs there are, and each costs a PBKDF2 before the window opens.
+#[test]
+fn a_boot_derives_no_key_past_the_bound_and_purges_every_credential() {
+    let cur = generation("cur");
+    for (planted, survives) in [(MAX_DERIVATIONS - 1, true), (MAX_DERIVATIONS, false)] {
+        let dir = local_storage(&[user_blob(UUID, &cur.opaque_at, &cur.opaque_rt)]);
+        let leveldb = dir.path().join("leveldb");
+        let entries: Vec<(String, usize)> = (0..planted)
+            .flat_map(|n| {
+                [("Salt", 16), ("Counter", 16), ("Key", 40), ("Data", 1)]
+                    .map(|(suffix, len)| (format!("AuthDB/x{n}{suffix}"), len))
+            })
+            .collect();
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(key, len)| (key.as_str(), &[0; 40][..*len]))
+            .collect();
+        sdk_storage::write_ls_values(&leveldb, &refs).unwrap();
+
+        let restore = reconcile(Ok(Some(stored(cur.clone(), None))), &leveldb);
+
+        let what = format!("{planted} planted blobs");
+        let restored = matches!(restore, BootRestore::Restored { .. });
+        assert_eq!(restored, survives, "{what}");
+        let kept = Vec::from_iter(survives.then(|| UUID.to_owned()));
+        assert_eq!(survivors(&dir), (kept, true), "{what}");
+    }
+}
+
 fn credentials(at: &str, rt: Option<&str>, user: Option<&str>) -> sdk_storage::SdkCredentials {
     sdk_storage::SdkCredentials {
         access_token: Some(sdk_storage::SdkAccessToken {
