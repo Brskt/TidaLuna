@@ -30,6 +30,12 @@ pub(super) fn load_queue(msg: &IpcMessage, callback: IpcCallback) {
         return;
     };
 
+    // The page passes the queue server's word (`all`), and a frame says `ALL`.
+    let repeat_mode = data
+        .get("repeatMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("OFF")
+        .to_ascii_uppercase();
     let cmd = serde_json::json!({
         "command": "loadCloudQueue",
         "autoplay": data.get("autoplay").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -37,7 +43,7 @@ pub(super) fn load_queue(msg: &IpcMessage, callback: IpcCallback) {
         "currentMediaInfo": data.get("currentMediaInfo"),
         "queueInfo": {
             "queueId": data.get("queueId").and_then(|v| v.as_str()).unwrap_or(""),
-            "repeatMode": data.get("repeatMode").and_then(|v| v.as_str()).unwrap_or("OFF"),
+            "repeatMode": repeat_mode,
             "shuffled": data.get("shuffled").and_then(|v| v.as_bool()).unwrap_or(false),
             "maxAfterSize": data.get("maxAfterSize").and_then(|v| v.as_u64()).unwrap_or(10),
             "maxBeforeSize": data.get("maxBeforeSize").and_then(|v| v.as_u64()).unwrap_or(10),

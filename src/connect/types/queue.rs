@@ -10,13 +10,16 @@ pub(crate) struct QueueInfo {
     pub max_before_size: u32,
 }
 
-/// Sent as TIDAL's receiver sends it in a `queueInfo`: `OFF`, `ONE`, `ALL`.
+/// Sent as TIDAL's receiver sends it in a `queueInfo`: `OFF`, `ONE`, `ALL`. Read in the queue
+/// server's lowercase too: TIDAL's desktop app relays that word as is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum RepeatMode {
-    #[serde(alias = "NONE")]
+    #[serde(alias = "NONE", alias = "off")]
     Off,
+    #[serde(alias = "one")]
     One,
+    #[serde(alias = "all")]
     All,
 }
 

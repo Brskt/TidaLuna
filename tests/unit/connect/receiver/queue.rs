@@ -267,3 +267,10 @@ async fn a_kept_track_opens_by_the_phones_last_command() {
         assert_eq!(opened, Some(expected), "{command}");
     }
 }
+
+#[test]
+fn a_repeat_mode_reads_in_the_queue_servers_lowercase() {
+    let words = serde_json::json!(["off", "one", "all"]);
+    let modes: Vec<RepeatMode> = serde_json::from_value(words).unwrap();
+    assert_eq!(modes, [RepeatMode::Off, RepeatMode::One, RepeatMode::All]);
+}
