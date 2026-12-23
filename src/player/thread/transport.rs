@@ -382,6 +382,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             let _ = tx.send(DecodeCommand::Resume);
             crate::vprintln!("[PLAY]   DecodeCommand::Resume sent");
         }
+        // Paused with the outgoing one; no reposition ever holds it.
+        if let Some(ref fade) = self.pending_crossfade {
+            let _ = fade.cmd_tx.send(DecodeCommand::Resume);
+        }
     }
 
     pub(super) fn handle_pause(&mut self) {
@@ -448,6 +452,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         if let Some(ref tx) = self.decode_cmd_tx {
             let _ = tx.send(DecodeCommand::Pause);
+        }
+        // A fade's decoder too, or it polls its full ring every millisecond until the resume.
+        if let Some(ref fade) = self.pending_crossfade {
+            let _ = fade.cmd_tx.send(DecodeCommand::Pause);
         }
 
         if announce {
