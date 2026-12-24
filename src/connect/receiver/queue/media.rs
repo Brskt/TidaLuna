@@ -365,8 +365,10 @@ async fn read_answer(
         }
     }
     response.json().await.map_err(|e| {
+        // The URL stays out of the log; the cause, printed by `{:#}`, says what failed.
+        let e = anyhow::Error::new(e.without_url());
         crate::verr!(
-            "[connect::queue] playbackinfo {id}: answer is not JSON ({e}), track will not load"
+            "[connect::queue] playbackinfo {id}: answer is not JSON ({e:#}), track will not load"
         );
         Unresolvable::Refused(None)
     })

@@ -223,7 +223,7 @@ pub(super) async fn get_with_auth(
     response
         .json::<serde_json::Value>()
         .await
-        .map_err(|e| QueueError::InvalidResponse(e.to_string()))
+        .map_err(|e| QueueError::InvalidResponse(crate::util::network_error_text(e)))
 }
 
 /// What the queue server made of a PUT, sorted as TIDAL's receiver sorts it
