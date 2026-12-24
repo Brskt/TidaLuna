@@ -17,7 +17,7 @@ use cef::*;
 use crate::app_state::{IpcCallback, with_state};
 use crate::connect::controller::TidalConnectController;
 use crate::connect::controller::server_info::{
-    Delivery, Queued, ServerInfoClaim, build_content_server_info, build_server_info,
+    Delivery, Queued, ServerInfoClaim, build_content_server_info, build_queue_server_info,
 };
 use crate::connect::controller::session::ControllerSessionEvent;
 use crate::connect::types::{Hearing, Notice, Payload, ServerInfo, controller_notification};
@@ -65,33 +65,17 @@ pub(super) fn get_session_ws() -> Option<Arc<WsClient>> {
     .flatten()
 }
 
-/// The pair built from the live token alone: no argument carries a token a renderer sent.
+/// The pair built from the live token alone: no argument carries a token a renderer sent. With
+/// no quality set, the content info carries none, as TIDAL's `serverInfo` holds it then.
 fn server_infos_for(
     token_state: Option<&StoredTokenState>,
-    quality: &str,
+    quality: Option<&str>,
 ) -> Option<(ServerInfo, ServerInfo)> {
     let access_token = &token_state?.current.access_token;
     Some((
         build_content_server_info(quality, access_token),
-        build_server_info("queue", access_token),
+        build_queue_server_info(access_token),
     ))
-}
-
-/// What TIDAL's `serverInfo` holds before a quality is set: the content info carries none.
-fn session_infos_for(
-    token_state: Option<&StoredTokenState>,
-    quality: Option<&str>,
-) -> Option<(ServerInfo, ServerInfo)> {
-    match quality {
-        Some(quality) => server_infos_for(token_state, quality),
-        None => {
-            let access_token = &token_state?.current.access_token;
-            Some((
-                build_server_info("content", access_token),
-                build_server_info("queue", access_token),
-            ))
-        }
-    }
 }
 
 /// The server info a device is to be handed now, with what became of sending it.
@@ -125,7 +109,7 @@ pub(super) fn prepare_update(set_quality: Option<&str>) -> Option<Handout> {
         };
         let token_state = state.token_state.as_ref()?;
         let access_token = &token_state.current.access_token;
-        let (content, queue) = session_infos_for(Some(token_state), quality.as_deref())?;
+        let (content, queue) = server_infos_for(Some(token_state), quality.as_deref())?;
         let command = update_command(&content, &queue);
         let due = match state.connect.as_ref().and_then(|cm| cm.controller()) {
             Some(ctrl) => deliver(ctrl, access_token, quality.as_deref(), command.clone()),
@@ -154,7 +138,7 @@ pub(super) fn prepare_load(named: Option<&str>, sent: &str) -> Option<(ServerInf
         if let Some(cm) = state.connect.as_mut() {
             cm.remember_quality(named);
         }
-        server_infos_for(state.token_state.as_ref(), sent)
+        server_infos_for(state.token_state.as_ref(), Some(sent))
     })
     .flatten()
 }

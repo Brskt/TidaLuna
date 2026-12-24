@@ -14,13 +14,9 @@ fn https(host: &str, path: &str) -> String {
     format!("https://{host}{path}")
 }
 
-/// A ServerInfo for `server_type` ("content" or "queue"), matching the JS serverInfo.js format.
+/// A ServerInfo at `server_url`, matching the JS serverInfo.js format.
 /// The refresh token stays empty: TIDAL's own `setAuthentication` never passes one either.
-pub(crate) fn build_server_info(server_type: &str, access_token: &str) -> ServerInfo {
-    let server_url = match server_type {
-        "queue" => https(HOST_QUEUE, PATH_QUEUE),
-        _ => https(HOST_API, PATH_CONTENT),
-    };
+fn server_info(server_url: String, access_token: &str) -> ServerInfo {
     ServerInfo {
         server_url,
         auth_info: Some(AuthInfo {
@@ -45,6 +41,10 @@ pub(crate) fn build_server_info(server_type: &str, access_token: &str) -> Server
         http_header_fields: Vec::new(),
         query_parameters: serde_json::Map::new(),
     }
+}
+
+pub(crate) fn build_queue_server_info(access_token: &str) -> ServerInfo {
+    server_info(https(HOST_QUEUE, PATH_QUEUE), access_token)
 }
 
 /// What a device was handed as server info on one connection: the token and the quality it carried,
@@ -137,17 +137,19 @@ impl ServerInfoLedger {
     }
 }
 
-/// Content server info with audioquality in queryParameters.
-pub(crate) fn build_content_server_info(quality: &str, access_token: &str) -> ServerInfo {
-    let mut info = build_server_info("content", access_token);
-    info.query_parameters.insert(
-        "audioquality".to_string(),
-        serde_json::Value::String(quality.to_string()),
-    );
-    info.query_parameters.insert(
-        "audiomode".to_string(),
-        serde_json::Value::String("STEREO".to_string()),
-    );
+/// Content server info, with audioquality in queryParameters once a quality is set.
+pub(crate) fn build_content_server_info(quality: Option<&str>, access_token: &str) -> ServerInfo {
+    let mut info = server_info(https(HOST_API, PATH_CONTENT), access_token);
+    if let Some(quality) = quality {
+        info.query_parameters.insert(
+            "audioquality".to_string(),
+            serde_json::Value::String(quality.to_string()),
+        );
+        info.query_parameters.insert(
+            "audiomode".to_string(),
+            serde_json::Value::String("STEREO".to_string()),
+        );
+    }
     info
 }
 
