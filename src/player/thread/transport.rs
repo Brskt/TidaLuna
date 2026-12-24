@@ -250,7 +250,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         && let Some(buffer) = self.current_buffer.clone()
                     {
                         // A respawn carries the position, making the announced target reachable.
-                        self.last_asio_pos = Some(target);
                         if !self.spawn_asio_decoder(buffer, Some(seek_time), false) {
                             // Refused: the track is ended, and this Play with it.
                             return;
@@ -312,7 +311,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         && let Some(buffer) = self.current_buffer.clone()
                     {
                         // A respawn carries the position, making the announced target reachable.
-                        self.last_exclusive_pos = Some(target);
                         if !self.spawn_exclusive_decoder(buffer, Some(seek_time), false) {
                             // Refused: the track is ended, and this Play with it.
                             return;

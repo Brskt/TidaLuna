@@ -57,9 +57,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             &mut self.exclusive_stream_cancel,
             self.current_buffer.as_ref(),
         );
-        // Fresh stream: don't inherit a stale reverse-to-shared position from a prior
-        // exclusive session (the buffer-reuse mode switch bypasses handle_load's clear).
-        self.last_exclusive_pos = None;
+        // Holds the opening position until the stream reports one: a refused open reports none,
+        // and the shared replay or the next Play reads it.
+        self.last_exclusive_pos = Some(seek_to.unwrap_or(0.0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (seek_tx, seek_rx) = mpsc::channel::<crate::player::seek_request::SeekRequest>();
         // Minted here, beside the stream_id, rather than at any call site: one caller

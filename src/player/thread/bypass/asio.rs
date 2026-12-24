@@ -32,12 +32,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // track: its target must not pin this track's progress bar.
         self.seeking = false;
         self.seek_target = None;
-        // The buffer-reuse mode switch spawns this directly, bypassing handle_load (which
-        // otherwise clears these): a fresh stream must not inherit a stale progress-watchdog
-        // timer (it would trip "no progress for 2s" instantly and force a shared fallback)
-        // or a stale reverse-to-shared position from a prior ASIO session.
+        // The buffer-reuse mode switch spawns this directly, bypassing handle_load: a fresh
+        // stream must not inherit a stale progress-watchdog timer, which would trip at once.
         self.asio_watchdog_at = None;
-        self.last_asio_pos = None;
+        // Holds the opening position until the stream reports one: a refused open reports none,
+        // and the shared replay or the next Play reads it.
+        self.last_asio_pos = Some(seek_to.unwrap_or(0.0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (seek_tx, seek_rx) = mpsc::channel::<crate::player::seek_request::SeekRequest>();
         // Minted here, beside the stream_id, rather than at any call site: one caller

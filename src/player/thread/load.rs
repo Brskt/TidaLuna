@@ -301,6 +301,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // adoption. Same intent-travels-with-the-command shape as want_play.
         #[cfg(target_os = "windows")]
         let deferred_play = self.pending_play == Some(load_gen);
+        // A page load seeks for itself, later: until then its position is not known here, and the
+        // 0 a bypass spawn records for it is dropped.
+        #[cfg(target_os = "windows")]
+        let page_owns_position =
+            resume_policy == ResumePolicy::SdkSeeks && self.start_position().is_none();
 
         // ASIO path (mutually exclusive with WASAPI-exclusive). Same start_paused
         // contract; start_asio_playback consumes the resume position. Skipped for a track the
@@ -320,6 +325,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         "[ASIO] Progressive decode started ({:.0}ms setup)",
                         decode_start.elapsed().as_secs_f64() * 1000.0
                     );
+                    if page_owns_position {
+                        self.last_asio_pos = None;
+                    }
                     self.announce_loaded();
                     return true;
                 }
@@ -348,6 +356,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         "[WASAPI] Progressive decode started ({:.0}ms setup)",
                         decode_start.elapsed().as_secs_f64() * 1000.0
                     );
+                    if page_owns_position {
+                        self.last_exclusive_pos = None;
+                    }
                     self.announce_loaded();
                     return true;
                 }
