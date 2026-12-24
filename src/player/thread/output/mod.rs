@@ -58,9 +58,15 @@ pub(super) struct ProbeInfo {
     pub codec: &'static str,
 }
 
+/// Run on the player thread, which nothing restarts: a demuxer panic is a refused probe.
 pub(super) fn probe_audio_format(
     buffer: &crate::player::buffer::RamBuffer,
 ) -> Result<ProbeInfo, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_audio_format(buffer)))
+        .unwrap_or_else(|_| Err("Probe failed: the demuxer stopped unexpectedly".to_string()))
+}
+
+fn read_audio_format(buffer: &crate::player::buffer::RamBuffer) -> Result<ProbeInfo, String> {
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::io::MediaSourceStream;
