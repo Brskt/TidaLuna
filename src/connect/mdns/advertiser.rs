@@ -47,10 +47,10 @@ impl MdnsAdvertiser {
         self.stop();
 
         // Validate TXT entries: each key=value must be UTF-8 and <= 255 bytes
-        let fn_value = truncate_txt_value(&config.friendly_name, 200);
+        let fn_value = crate::util::truncate_str(&config.friendly_name, 200);
 
         let properties = [
-            ("fn", fn_value.as_str()),
+            ("fn", fn_value),
             ("id", config.device_id.as_str()),
             ("mn", config.model_name.as_str()),
             ("ca", "0"),
@@ -158,17 +158,4 @@ fn generate_device_id() -> String {
     hasher.update(hostname.as_bytes());
     let result = hasher.finalize();
     format!("{:032x}", u128::from_be_bytes(result.into()))
-}
-
-/// Truncate a string to fit within the DNS-SD TXT record limit (key=value <= 255 bytes).
-fn truncate_txt_value(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-    // Truncate at a char boundary
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
 }
