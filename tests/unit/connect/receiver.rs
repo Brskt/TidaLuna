@@ -176,7 +176,7 @@ async fn a_switch_off_during_a_stalled_queue_fetch_runs_the_epilogue_and_frees_t
 
 /// The exit budget is shorter than the server's own flush (`SERVER_SHUTDOWN_DEADLINE` for a
 /// stalled peer): the routing task is aborted inside its epilogue, in `WsServer::shutdown`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_abort_inside_the_epilogue_frees_the_port() {
     let _serialised = crate::connect::bridge::tests::BRIDGE_TESTS.lock().await;
     let (server, listener, wire_never_read, filler) = WsServer::with_client_for_test(1, 1).await;
@@ -224,7 +224,7 @@ fn receiver_whose_routing_panics(server: WsServer) -> ConnectReceiver {
 }
 
 /// The receiver switched off with a session open and nothing in flight.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_switch_off_with_a_session_open_tells_the_phone_before_closing() {
     let _serialised = crate::connect::bridge::tests::BRIDGE_TESTS.lock().await;
     let (server, listener, mut wire, filler) = WsServer::with_client_for_test(1, 64).await;
@@ -260,7 +260,7 @@ async fn a_switch_off_with_a_session_open_tells_the_phone_before_closing() {
 }
 
 /// A panic in the routing task while a phone has stopped reading, its writer parked in a send.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_panic_with_a_peer_that_stopped_reading_releases_its_socket() {
     let (server, listener, wire, filler) = WsServer::with_client_for_test(1, 1).await;
     filler.try_send(WsMessage::Ping(vec![].into())).unwrap();
@@ -286,7 +286,7 @@ async fn a_panic_with_a_peer_that_stopped_reading_releases_its_socket() {
 /// A phone that starts a session and closes before the loop takes either: queued behind the
 /// command, the disconnect leaves neither a client nor a live session holding the socket, and the
 /// switch-off that follows has no session to end.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_command_taken_before_its_sockets_disconnect_leaves_nothing_of_the_socket() {
     use crate::connect::bridge::tests::{BRIDGE_TESTS, has_client};
     let _serialised = BRIDGE_TESTS.lock().await;
@@ -305,10 +305,6 @@ async fn a_command_taken_before_its_sockets_disconnect_leaves_nothing_of_the_soc
 
     let (before, _) = drain_wire(&mut wire, Duration::from_millis(500)).await;
     assert_eq!(before, vec!["notifySessionStarted".to_string()]);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while has_client() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(!has_client(), "the closed socket still counts as a client");
 
     receiver.shutdown(SHUTDOWN_DEADLINE).await;
@@ -452,7 +448,7 @@ async fn a_command_right_behind_a_start_session_is_the_new_members() {
 /// A session suspended by its phone's own `endSession` admits nobody, its phone included, until
 /// a `resumeSession` names it. The end closes the socket it came on; the phone resumes on a
 /// new one (socket 2), as a controller that dials again does.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_suspended_session_takes_its_phones_commands_again_once_resumed() {
     let _serialised = crate::connect::bridge::tests::BRIDGE_TESTS.lock().await;
     let (server, _listener, mut wire, filler) = WsServer::with_client_for_test(1, 64).await;
@@ -502,7 +498,7 @@ async fn a_suspended_session_takes_its_phones_commands_again_once_resumed() {
 }
 
 /// Another phone can have taken over since the page showed the cast it asks to end.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_end_asked_from_this_pc_reaches_the_cast_it_names_alone() {
     let _serialised = crate::connect::bridge::tests::BRIDGE_TESTS.lock().await;
     let mut pair = two_sockets(ConnectHttp::production()).await;
@@ -566,7 +562,7 @@ impl Pair {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_suspension_is_told_to_the_phone_and_to_no_other_socket() {
     let _serialised = crate::connect::bridge::tests::BRIDGE_TESTS.lock().await;
     let mut pair = two_sockets(ConnectHttp::production()).await;
@@ -639,7 +635,7 @@ async fn an_outsider_cannot_take_over_the_session_a_phone_suspended() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn what_the_session_says_of_its_queue_is_heard_by_its_phones_only() {
     let _serialised = crate::connect::bridge::tests::BRIDGE_TESTS.lock().await;
     let mut pair = two_sockets(ConnectHttp::production()).await;
@@ -710,7 +706,7 @@ async fn closes_next(wire: &mut mpsc::Receiver<WsMessage>) -> bool {
 /// Socket 2 replaces the session socket 1 started and loaded a queue on. What the old
 /// session says stays with its phone, which hears it is over and is closed. Socket 2 hears its
 /// own session only.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_replaced_sessions_phone_is_told_and_closed_and_the_new_one_hears_nothing_of_it() {
     let _serialised = crate::connect::bridge::tests::BRIDGE_TESTS.lock().await;
     let (server, _listener, mut wire, filler) = WsServer::with_client_for_test(1, 64).await;
