@@ -86,8 +86,23 @@ fn startup_failed<S: FeedSink>(
     error
 }
 
+/// Reports a decoder that died of a panic: the player keeps a sender, and the backend would wait
+/// on a stream nothing feeds. Sent as `StartupFailed`, relayed whatever stream the backend holds.
+struct PanicReport<S: FeedSink>(S);
+
+impl<S: FeedSink> Drop for PanicReport<S> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send(Feed::StartupFailed {
+                error: "the decoder stopped unexpectedly".to_string(),
+                cause: PacketFailure::Source,
+            });
+        }
+    }
+}
+
 pub(super) fn run<S: FeedSink>(
-    mut sink: S,
+    sink: S,
     source: Box<dyn MediaSource>,
     // A second reader over the same bytes, for the length a header may leave out.
     whole: &RamBuffer,
@@ -99,6 +114,8 @@ pub(super) fn run<S: FeedSink>(
     seek_rx: &mpsc::Receiver<SeekRequest>,
     consumed: &AtomicU64,
 ) -> Result<(), String> {
+    let mut report = PanicReport(sink);
+    let sink = &mut report.0;
     let tag = S::TAG;
     let mss = MediaSourceStream::new(source, Default::default());
 
@@ -115,7 +132,7 @@ pub(super) fn run<S: FeedSink>(
         // The one call here that touches bytes, and the only one that can name the connection.
         .map_err(|e| {
             startup_failed(
-                &sink,
+                sink,
                 cancel,
                 format!("probe failed: {e}"),
                 classify_packet_failure(&e),
@@ -132,20 +149,20 @@ pub(super) fn run<S: FeedSink>(
         .tracks()
         .iter()
         .find(|t| matches!(&t.codec_params, Some(CodecParameters::Audio(_))))
-        .ok_or_else(|| source_failed(&sink, "no audio track"))?
+        .ok_or_else(|| source_failed(sink, "no audio track"))?
         .clone();
 
     let codec_params = match &track.codec_params {
         Some(CodecParameters::Audio(p)) => p,
-        _ => return Err(source_failed(&sink, "no audio track")),
+        _ => return Err(source_failed(sink, "no audio track")),
     };
     let sample_rate = codec_params
         .sample_rate
-        .ok_or_else(|| source_failed(&sink, "no sample rate"))?;
+        .ok_or_else(|| source_failed(sink, "no sample rate"))?;
     let channels = codec_params
         .channels
         .as_ref()
-        .ok_or_else(|| source_failed(&sink, "no channel info"))?
+        .ok_or_else(|| source_failed(sink, "no channel info"))?
         .count() as u32;
     sink.adopt_format(codec_params);
     let duration_secs = crate::player::length::track_secs(&track, sample_rate, whole);
