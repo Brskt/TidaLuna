@@ -919,7 +919,10 @@ impl ControlCtx {
         if !self.client_started || self.last_time_report.elapsed().as_millis() < 200 {
             return;
         }
-        let _ = event_tx.send(AsioEvent::TimeUpdate(self.reported_position_secs()));
+        let _ = event_tx.send(AsioEvent::TimeUpdate {
+            stream_id: self.stream_id,
+            secs: self.reported_position_secs(),
+        });
         self.last_time_report = Instant::now();
     }
 
@@ -942,7 +945,10 @@ impl ControlCtx {
                 // Keep the clock running (continuous hold); the RT emits silence until the
                 // next track. flush_gen drops the last drained buffer.
                 self.flush_gen.fetch_add(1, Ordering::Relaxed);
-                let _ = event_tx.send(AsioEvent::TimeUpdate(self.duration));
+                let _ = event_tx.send(AsioEvent::TimeUpdate {
+                    stream_id: self.stream_id,
+                    secs: self.duration,
+                });
                 let completed_id = self.stream_id.unwrap_or(0);
                 let _ = event_tx.send(AsioEvent::Completed(completed_id));
                 self.stream_id = None;

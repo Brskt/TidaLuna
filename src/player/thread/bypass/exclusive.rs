@@ -192,7 +192,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                 ));
                             }
                         }
-                        ExclusiveEvent::TimeUpdate(t) => {
+                        ExclusiveEvent::TimeUpdate { stream_id, secs: t } => {
+                            // The replaced stream plays on until this one opens.
+                            if !verdict_names_current_stream(
+                                self.current_exclusive_stream_id,
+                                stream_id,
+                            ) {
+                                continue;
+                            }
                             // While a seek is pending the render still reports the pre-seek
                             // position (not rebased until the flush lands); pin the UI to the
                             // target. Only SeekSettled ends the pin: distance from the target

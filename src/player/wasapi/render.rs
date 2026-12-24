@@ -972,7 +972,10 @@ fn render_thread_inner(
                         buf_it += 1;
                         if ctx.stream_ended && remaining_frames == 0 {
                             // Stream ended before any audio decoded: complete now.
-                            let _ = event_tx.send(ExclusiveEvent::TimeUpdate(ctx.pcm_duration));
+                            let _ = event_tx.send(ExclusiveEvent::TimeUpdate {
+                                stream_id: ctx.current_stream_id,
+                                secs: ctx.pcm_duration,
+                            });
                             match ctx.current_stream_id {
                                 Some(stream_id) => {
                                     let _ = event_tx.send(ExclusiveEvent::Completed(stream_id));
@@ -1010,7 +1013,10 @@ fn render_thread_inner(
                             continue;
                         }
 
-                        let _ = event_tx.send(ExclusiveEvent::TimeUpdate(ctx.pcm_duration));
+                        let _ = event_tx.send(ExclusiveEvent::TimeUpdate {
+                            stream_id: ctx.current_stream_id,
+                            secs: ctx.pcm_duration,
+                        });
                         match ctx.current_stream_id {
                             Some(stream_id) => {
                                 let _ = event_tx.send(ExclusiveEvent::Completed(stream_id));
@@ -1123,8 +1129,10 @@ fn render_thread_inner(
                     }
 
                     if ctx.last_time_report.elapsed().as_millis() >= 200 {
-                        let _ =
-                            event_tx.send(ExclusiveEvent::TimeUpdate(ctx.reported_position_secs()));
+                        let _ = event_tx.send(ExclusiveEvent::TimeUpdate {
+                            stream_id: ctx.current_stream_id,
+                            secs: ctx.reported_position_secs(),
+                        });
                         ctx.last_time_report = Instant::now();
                     }
                 }

@@ -397,7 +397,10 @@ pub(crate) enum AsioCommand {
 /// Events out of the ASIO control thread. `DriverNotFound`/`FormatUnsupported`/
 /// `InitFailed` map to the matching `DeviceErrorKind::Asio*` + a Shared fallback.
 pub(crate) enum AsioEvent {
-    TimeUpdate(f64),
+    TimeUpdate {
+        stream_id: Option<u32>,
+        secs: f64,
+    },
     /// The answer to one dispatched seek, sent whatever the outcome. `position` is where
     /// playback actually is (the landing point when the decoder seeked, the untouched
     /// current position when it refused), never the target nobody reached. `refused`

@@ -108,7 +108,10 @@ impl ExclusiveCommand {
 }
 
 pub(super) enum ExclusiveEvent {
-    TimeUpdate(f64),
+    TimeUpdate {
+        stream_id: Option<u32>,
+        secs: f64,
+    },
     /// The answer to one dispatched seek, sent whatever the outcome. `position` is where
     /// playback actually is (the landing point when the decoder seeked, the untouched
     /// current position when it refused), never the target nobody reached. `refused`

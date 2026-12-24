@@ -202,7 +202,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             (self.callback)(PlayerEvent::TimeUpdate(position, self.current_seq));
                         }
                     }
-                    AsioEvent::TimeUpdate(t) => {
+                    AsioEvent::TimeUpdate { stream_id, secs: t } => {
+                        // The replaced stream plays on until this one opens.
+                        if !verdict_names_current_stream(self.current_asio_stream_id, stream_id) {
+                            continue;
+                        }
                         // While a seek is pending the control thread still reports the stale
                         // position (not rebased until ResetForSeek lands); pin the UI to the
                         // target. Only SeekSettled ends the pin: distance from the target
