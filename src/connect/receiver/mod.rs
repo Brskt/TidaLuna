@@ -165,15 +165,10 @@ impl ConnectReceiver {
         &mut self,
         deadline: Duration,
     ) -> crate::connect::runtime::ShutdownReport {
-        // Stop advertising (unregister + goodbye packet) and then drive a
-        // bounded shutdown of the mDNS daemon thread via `MdnsBackend`.
-        // The backend is idempotent: if the daemon is already stopped,
-        // it short-circuits to `AlreadyStopped`.
-        use crate::connect::mdns::backend::MdnsBackend;
         if let Some(ref mut adv) = self.advertiser.take() {
             adv.stop();
-            let backend = crate::connect::mdns::backend::ProdMdnsBackend::new(adv.daemon());
-            let outcome = backend.shutdown(deadline / 5).await;
+            let outcome =
+                crate::connect::mdns::backend::shutdown_daemon(&adv.daemon(), deadline / 5).await;
             crate::vprintln!("[connect::receiver] mdns shutdown: {:?}", outcome);
         }
 

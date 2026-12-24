@@ -98,7 +98,7 @@ impl MdnsAdvertiser {
         }
     }
 
-    /// Share the daemon for a bounded shutdown through `MdnsBackend`; dropping the advertiser
+    /// Share the daemon for a bounded shutdown through `shutdown_daemon`; dropping the advertiser
     /// stops it too.
     pub(crate) fn daemon(&self) -> Arc<ServiceDaemon> {
         self.daemon.share()

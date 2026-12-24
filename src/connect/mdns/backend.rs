@@ -1,22 +1,18 @@
-//! mDNS backend abstraction with a bounded, idempotent shutdown contract.
+//! A bounded, idempotent shutdown of the mDNS daemon.
 //!
 //! `mdns-sd::ServiceDaemon` runs its own OS thread outside the tokio runtime,
 //! and its `shutdown()` returns a channel receiver that eventually yields
 //! `DaemonStatus::Shutdown`. A direct caller has to deal with three edge
 //! cases: the daemon is already stopped, the internal channel is
 //! temporarily full (`Error::Again`), or the daemon never acknowledges
-//! within a reasonable time. This module wraps all three behind an
-//! `async` trait: callers only see a single deadline-bounded result.
-//!
-//! The one implementation, `ProdMdnsBackend`, wraps `ServiceDaemon`.
+//! within a reasonable time. `shutdown_daemon` handles all three: callers
+//! only see a single deadline-bounded result.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use mdns_sd::{DaemonStatus, Error as MdnsError, ServiceDaemon};
 
-/// Outcome of an `MdnsBackend::shutdown()` call.
+/// Outcome of a `shutdown_daemon` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShutdownOutcome {
     /// `DaemonStatus::Shutdown` was observed within the deadline.
@@ -34,18 +30,6 @@ pub enum ShutdownOutcome {
     },
 }
 
-/// Backend contract consumed by the connect module. The trait is kept narrow
-/// on purpose: only shutdown is abstracted, because only shutdown has the
-/// problematic semantics (retry, non-tokio thread, non-exhaustive status).
-/// Service registration and browsing still go through `mdns-sd` directly.
-///
-/// The trait is infallible: every failure mode is encoded in
-/// `ShutdownOutcome::Degraded`; the caller reacts on a single enum.
-#[async_trait]
-pub trait MdnsBackend: Send + Sync {
-    async fn shutdown(&self, deadline: Duration) -> ShutdownOutcome;
-}
-
 /// Retry budget for `Error::Again` during shutdown attempts.
 const MAX_AGAIN_RETRIES: u32 = 8;
 /// Initial backoff between `Error::Again` retries. Grows up to `MAX_BACKOFF`.
@@ -53,90 +37,77 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(25);
 /// Upper bound on a single backoff interval.
 const MAX_BACKOFF: Duration = Duration::from_millis(100);
 
-pub struct ProdMdnsBackend {
-    daemon: Arc<ServiceDaemon>,
-}
+pub async fn shutdown_daemon(daemon: &ServiceDaemon, deadline: Duration) -> ShutdownOutcome {
+    let start = Instant::now();
 
-impl ProdMdnsBackend {
-    pub fn new(daemon: Arc<ServiceDaemon>) -> Self {
-        Self { daemon }
+    // Probe first: if the daemon is already stopped, avoid sending
+    // another shutdown command.
+    if probe_already_stopped(daemon).await {
+        return ShutdownOutcome::AlreadyStopped;
     }
-}
 
-#[async_trait]
-impl MdnsBackend for ProdMdnsBackend {
-    async fn shutdown(&self, deadline: Duration) -> ShutdownOutcome {
-        let start = Instant::now();
+    let mut retry_count: u32 = 0;
+    let mut backoff = INITIAL_BACKOFF;
+    let mut last_error: Option<String> = None;
 
-        // Probe first: if the daemon is already stopped, avoid sending
-        // another shutdown command.
-        if probe_already_stopped(&self.daemon).await {
-            return ShutdownOutcome::AlreadyStopped;
-        }
-
-        let mut retry_count: u32 = 0;
-        let mut backoff = INITIAL_BACKOFF;
-        let mut last_error: Option<String> = None;
-
-        let receiver = loop {
-            let remaining = deadline.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return ShutdownOutcome::Degraded {
-                    retry_count,
-                    last_status: None,
-                    last_error,
-                };
-            }
-
-            match self.daemon.shutdown() {
-                Ok(rx) => break rx,
-                Err(MdnsError::Again) => {
-                    retry_count += 1;
-                    last_error = Some("Error::Again".to_string());
-                    if retry_count > MAX_AGAIN_RETRIES {
-                        return ShutdownOutcome::Degraded {
-                            retry_count,
-                            last_status: None,
-                            last_error,
-                        };
-                    }
-                    let sleep = backoff.min(remaining);
-                    tokio::time::sleep(sleep).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
-                Err(_other) => {
-                    // Any non-Again error here means the daemon command channel
-                    // is closed or in an unrecoverable state. For shutdown
-                    // purposes this is equivalent to "already stopped": the
-                    // daemon cannot receive a new shutdown command because it
-                    // has already left the running state.
-                    return ShutdownOutcome::AlreadyStopped;
-                }
-            }
-        };
-
-        // Wait for the daemon to acknowledge. `mdns-sd` returns a flume
-        // receiver; we use `recv_async` to integrate with the tokio runtime.
+    let receiver = loop {
         let remaining = deadline.saturating_sub(start.elapsed());
-        match tokio::time::timeout(remaining, receiver.recv_async()).await {
-            // Match Shutdown explicitly; any other variant (present or
-            // future, should the enum ever be marked non_exhaustive) is
-            // reported as degraded rather than crashing.
-            Ok(Ok(DaemonStatus::Shutdown)) => ShutdownOutcome::Clean,
-            Ok(Ok(other)) => ShutdownOutcome::Degraded {
-                retry_count,
-                last_status: Some(format!("{other:?}")),
-                last_error,
-            },
-            // Sender dropped: the daemon is gone, which is the condition we
-            // were trying to reach anyway.
-            Ok(Err(_)) => ShutdownOutcome::AlreadyStopped,
-            Err(_) => ShutdownOutcome::Degraded {
+        if remaining.is_zero() {
+            return ShutdownOutcome::Degraded {
                 retry_count,
                 last_status: None,
-                last_error: last_error.or(Some("deadline".to_string())),
-            },
+                last_error,
+            };
         }
+
+        match daemon.shutdown() {
+            Ok(rx) => break rx,
+            Err(MdnsError::Again) => {
+                retry_count += 1;
+                last_error = Some("Error::Again".to_string());
+                if retry_count > MAX_AGAIN_RETRIES {
+                    return ShutdownOutcome::Degraded {
+                        retry_count,
+                        last_status: None,
+                        last_error,
+                    };
+                }
+                let sleep = backoff.min(remaining);
+                tokio::time::sleep(sleep).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            Err(_other) => {
+                // Any non-Again error here means the daemon command channel
+                // is closed or in an unrecoverable state. For shutdown
+                // purposes this is equivalent to "already stopped": the
+                // daemon cannot receive a new shutdown command because it
+                // has already left the running state.
+                return ShutdownOutcome::AlreadyStopped;
+            }
+        }
+    };
+
+    // Wait for the daemon to acknowledge. `mdns-sd` returns a flume
+    // receiver; we use `recv_async` to integrate with the tokio runtime.
+    let remaining = deadline.saturating_sub(start.elapsed());
+    match tokio::time::timeout(remaining, receiver.recv_async()).await {
+        // Match Shutdown explicitly; any other variant (present or
+        // future, should the enum ever be marked non_exhaustive) is
+        // reported as degraded rather than crashing.
+        Ok(Ok(DaemonStatus::Shutdown)) => ShutdownOutcome::Clean,
+        Ok(Ok(other)) => ShutdownOutcome::Degraded {
+            retry_count,
+            last_status: Some(format!("{other:?}")),
+            last_error,
+        },
+        // Sender dropped: the daemon is gone, which is the condition we
+        // were trying to reach anyway.
+        Ok(Err(_)) => ShutdownOutcome::AlreadyStopped,
+        Err(_) => ShutdownOutcome::Degraded {
+            retry_count,
+            last_status: None,
+            last_error: last_error.or(Some("deadline".to_string())),
+        },
     }
 }
 

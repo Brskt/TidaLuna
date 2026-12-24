@@ -15,7 +15,7 @@ impl OwnedDaemon {
         ServiceDaemon::new().map(|daemon| Self(Arc::new(daemon)))
     }
 
-    /// A handle for a bounded, awaited shutdown (`MdnsBackend`); the owner still stops it on drop.
+    /// A handle for a bounded, awaited shutdown (`shutdown_daemon`); the owner stops it on drop.
     pub(crate) fn share(&self) -> Arc<ServiceDaemon> {
         self.0.clone()
     }
