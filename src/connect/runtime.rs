@@ -17,92 +17,14 @@ const _: () = assert!(
 );
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-
-/// Lifecycle state of a single tracked task.
-///
-/// Encoded as `u8` for atomic storage. Transitions are enforced through
-/// `try_transition` (compare_exchange), not raw `store`; a terminal
-/// classification can never be overwritten by a late `AbortRequested` write.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum TaskState {
-    Running = 0,
-    AbortRequested = 1,
-    AbortObserved = 2,
-    PanicObserved = 3,
-    GracefulCompleted = 4,
-}
-
-impl TaskState {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            0 => TaskState::Running,
-            1 => TaskState::AbortRequested,
-            2 => TaskState::AbortObserved,
-            3 => TaskState::PanicObserved,
-            4 => TaskState::GracefulCompleted,
-            _ => unreachable!("invalid TaskState byte {v}"),
-        }
-    }
-
-    fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            TaskState::AbortObserved | TaskState::PanicObserved | TaskState::GracefulCompleted
-        )
-    }
-
-    /// Legal transition matrix. Terminal states are sinks.
-    fn can_transition(from: Self, to: Self) -> bool {
-        use TaskState::*;
-        matches!(
-            (from, to),
-            (Running, AbortRequested)
-                | (Running, PanicObserved)
-                | (Running, GracefulCompleted)
-                | (Running, AbortObserved)
-                | (AbortRequested, AbortObserved)
-                | (AbortRequested, PanicObserved)
-                | (AbortRequested, GracefulCompleted)
-        )
-    }
-}
-
-/// CAS a task state toward `to`. Returns `true` if the transition was applied
-/// (or if the current value already matches `to`). Returns `false` only when
-/// the current state cannot legally reach `to` (e.g. already terminal).
-fn try_transition(atom: &AtomicU8, to: TaskState) -> bool {
-    loop {
-        let current_byte = atom.load(Ordering::SeqCst);
-        let current = TaskState::from_u8(current_byte);
-        if current == to {
-            return true;
-        }
-        if !TaskState::can_transition(current, to) {
-            return false;
-        }
-        match atom.compare_exchange(current_byte, to as u8, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
-            Err(_) => continue,
-        }
-    }
-}
-
-struct TaskRecord {
-    handle: JoinHandle<()>,
-    abort: AbortHandle,
-    /// Shared with the task wrapper, which marks `GracefulCompleted` from
-    /// inside the task.
-    state: Arc<AtomicU8>,
-}
 
 #[derive(Debug)]
 pub enum SpawnError {
@@ -135,8 +57,7 @@ pub struct ShutdownReport {
 pub struct TaskGroup {
     tracker: TaskTracker,
     cancel: CancellationToken,
-    records: Mutex<HashMap<&'static str, TaskRecord>>,
-    closed: AtomicBool,
+    records: Mutex<HashMap<&'static str, JoinHandle<()>>>,
 }
 
 impl TaskGroup {
@@ -145,7 +66,6 @@ impl TaskGroup {
             tracker: TaskTracker::new(),
             cancel: CancellationToken::new(),
             records: Mutex::new(HashMap::new()),
-            closed: AtomicBool::new(false),
         }
     }
 
@@ -161,47 +81,26 @@ impl TaskGroup {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if self.closed.load(Ordering::SeqCst) {
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        // Read under the lock: a task recorded here is one `shutdown` still drains.
+        if self.tracker.is_closed() {
             return Err(SpawnError::GroupClosed);
         }
-
-        let state = Arc::new(AtomicU8::new(TaskState::Running as u8));
-        let state_for_task = state.clone();
-
-        // Wrap the user future to write GracefulCompleted on
-        // normal exit. If the task panics, the wrapper never reaches the
-        // final transition; shutdown() detects the panic via
-        // JoinError::try_into_panic.
-        let wrapped = async move {
-            fut.await;
-            try_transition(&state_for_task, TaskState::GracefulCompleted);
-        };
-
-        let handle = self.tracker.spawn(wrapped);
-        let abort = handle.abort_handle();
-        let record = TaskRecord {
-            handle,
-            abort,
-            state,
-        };
-
-        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
-        if records.contains_key(name) {
-            // Abort the already-spawned task to avoid orphans.
-            record.abort.abort();
-            return Err(SpawnError::DuplicateName(name));
+        match records.entry(name) {
+            Entry::Occupied(_) => Err(SpawnError::DuplicateName(name)),
+            Entry::Vacant(slot) => {
+                slot.insert(self.tracker.spawn(fut));
+                Ok(())
+            }
         }
-        records.insert(name, record);
-        Ok(())
     }
 
     /// Two-phase shutdown:
     /// 1. Close the spawn gate, cancel the shared token, wait up to
     ///    `graceful_timeout` for cooperating tasks to exit.
     /// 2. Abort whatever is still running, drain JoinHandles, classify each
-    ///    task via the shared atomic state and `JoinError`.
+    ///    task by how its handle resolves.
     pub async fn shutdown(&self, graceful_timeout: Duration) -> ShutdownReport {
-        self.closed.store(true, Ordering::SeqCst);
         self.tracker.close();
         self.cancel.cancel();
 
@@ -209,44 +108,22 @@ impl TaskGroup {
 
         let mut report = ShutdownReport::default();
 
-        let records: Vec<(&'static str, TaskRecord)> = {
+        let records: Vec<(&'static str, JoinHandle<()>)> = {
             let mut map = self.records.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().collect()
         };
 
-        for (name, record) in records {
-            let was_terminal =
-                TaskState::from_u8(record.state.load(Ordering::SeqCst)).is_terminal();
-            if !was_terminal {
-                record.abort.abort();
-                try_transition(&record.state, TaskState::AbortRequested);
-            }
-
-            match record.handle.await {
-                Ok(()) => {
-                    let final_state = TaskState::from_u8(record.state.load(Ordering::SeqCst));
-                    if final_state == TaskState::GracefulCompleted {
-                        report.graceful_completed.push(name);
-                    } else {
-                        // The task returned Ok but never wrote
-                        // GracefulCompleted, meaning the abort raced with a
-                        // natural completion. Treat as aborted.
-                        try_transition(&record.state, TaskState::AbortObserved);
-                        report.aborted.push(name);
-                    }
-                }
-                Err(join_err) if join_err.is_cancelled() => {
-                    try_transition(&record.state, TaskState::AbortObserved);
-                    report.aborted.push(name);
-                }
-                Err(join_err) => {
-                    let msg = match join_err.try_into_panic() {
-                        Ok(payload) => panic_payload_to_string(payload),
-                        Err(_) => "task failed without panic payload".to_string(),
-                    };
-                    try_transition(&record.state, TaskState::PanicObserved);
-                    report.panicked.push((name, msg));
-                }
+        for (name, handle) in records {
+            // A no-op on a task that already ended.
+            handle.abort();
+            match handle.await {
+                Ok(()) => report.graceful_completed.push(name),
+                Err(join_err) => match join_err.try_into_panic() {
+                    Ok(payload) => report
+                        .panicked
+                        .push((name, panic_payload_to_string(payload))),
+                    Err(_) => report.aborted.push(name),
+                },
             }
         }
 
@@ -260,8 +137,8 @@ impl Drop for TaskGroup {
     fn drop(&mut self) {
         self.cancel.cancel();
         let records = self.records.get_mut().unwrap_or_else(|e| e.into_inner());
-        for record in records.values() {
-            record.abort.abort();
+        for handle in records.values() {
+            handle.abort();
         }
     }
 }
