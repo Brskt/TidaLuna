@@ -54,7 +54,6 @@ impl QueueManager {
 
         // TIDAL's receiver drops the queue it holds before fetching any window, the same queue
         // sent again included (`loadCloudQueue` 0x49a410 in its 2.48.0 receiver).
-        self.bump_queue_gen();
         self.reset_queue();
         self.adopt_server_infos(payload);
         // Before the window, which places the index from these hints.
@@ -89,7 +88,6 @@ impl QueueManager {
         let Some(named) = Self::named_media_of(payload, "loadMedia") else {
             return;
         };
-        self.bump_queue_gen();
         self.state = QueueState::Loaded;
         self.play(named, Opening::FROM_START).await;
     }
@@ -101,7 +99,6 @@ impl QueueManager {
             return;
         };
         self.state = QueueState::Moving;
-        self.bump_queue_gen();
         self.point_cursor_at(&named);
 
         self.state = QueueState::Loaded;
@@ -134,7 +131,6 @@ impl QueueManager {
             self.current_item_id()
         );
         self.state = QueueState::Loading;
-        self.bump_queue_gen();
         self.load_queue_window(self.current_item_id().as_deref(), before, after)
             .await;
 
@@ -160,7 +156,6 @@ impl QueueManager {
         request_id: Option<u64>,
         change: QueueChange,
     ) -> Option<RequestResult> {
-        self.bump_queue_gen();
         self.cancel_pending_change();
         // A media loaded alone has no cloud queue to change.
         let Some(current) = self.queue_info.clone() else {

@@ -12,13 +12,7 @@ pub(crate) enum PlaybackNotifyEvent {
 }
 
 pub(crate) enum PlaybackInternalEvent {
-    MediaCompleted { has_next: bool },
-}
-
-struct NextMediaSlot {
-    media: MediaInfo,
-    media_seq_no: u32,
-    queue_gen: u64,
+    MediaCompleted,
 }
 
 pub(crate) struct PlaybackController {
@@ -26,7 +20,6 @@ pub(crate) struct PlaybackController {
     play_state: PbPlayState,
 
     current_media: Option<MediaInfo>,
-    next_media: Option<NextMediaSlot>,
     media_seq_no: u32,
 
     /// Engine generation, incremented by set_media, stop and reset
@@ -35,8 +28,6 @@ pub(crate) struct PlaybackController {
     /// an event when it is forwarded, so an event the previous load emitted earlier and that
     /// is forwarded late carries it too; only an event's own generation tells the two apart.
     load_seq: u32,
-    /// Queue generation - set by QueueManager, checked on gapless swap
-    queue_gen: u64,
 
     bridge: SpeakerBridge,
     outbox: Outbox,
@@ -54,11 +45,9 @@ impl PlaybackController {
             state: PbState::NoEngine,
             play_state: PbPlayState::Paused,
             current_media: None,
-            next_media: None,
             media_seq_no: 0,
             engine_gen: 0,
             load_seq: 0,
-            queue_gen: 0,
             bridge,
             outbox,
             last_progress_ms: 0,
@@ -137,16 +126,6 @@ impl PlaybackController {
         from.is_from(self.engine_gen, self.load_seq)
     }
 
-    /// Prepare next media for gapless playback.
-    pub fn set_next_media(&mut self, media_info: MediaInfo, media_seq_no: u32) {
-        self.next_media = Some(NextMediaSlot {
-            media: media_info.clone(),
-            media_seq_no,
-            queue_gen: self.queue_gen,
-        });
-        self.bridge.prepare_next(&media_info);
-    }
-
     pub fn play(&mut self) {
         match self.state {
             PbState::NoEngine | PbState::Stopped => {
@@ -203,7 +182,6 @@ impl PlaybackController {
             .store(self.engine_gen, std::sync::atomic::Ordering::Relaxed);
         self.bridge.stop();
         self.current_media = None;
-        self.next_media = None;
         self.notify_player_status();
     }
 
@@ -235,15 +213,9 @@ impl PlaybackController {
             .store(self.engine_gen, std::sync::atomic::Ordering::Relaxed);
         self.state = PbState::NoEngine;
         self.current_media = None;
-        self.next_media = None;
         self.last_progress_ms = 0;
         self.current_duration_ms = 0;
         self.bridge.release();
-    }
-
-    /// Called by QueueManager when queue_gen changes.
-    pub fn set_queue_gen(&mut self, new_gen: u64) {
-        self.queue_gen = new_gen;
     }
 
     /// Player finished preparing (Ready state).
@@ -354,19 +326,8 @@ impl PlaybackController {
         self.state = PbState::Completed;
         self.notify_player_status();
 
-        // Check if gapless next media is valid
-        if let Some(next) = self.next_media.take() {
-            if next.queue_gen == self.queue_gen {
-                // Queue unchanged: play the preloaded next, which never resolved and fails as such.
-                self.set_media(next.media, None, next.media_seq_no, Opening::FROM_START);
-                return;
-            }
-            crate::vprintln!("[connect::playback] Next media invalidated: queue changed");
-        }
-
-        // No valid next - ask QueueManager
         self.outbox.push(PlaybackNotifyEvent::Internal(
-            PlaybackInternalEvent::MediaCompleted { has_next: false },
+            PlaybackInternalEvent::MediaCompleted,
         ));
     }
 

@@ -48,7 +48,6 @@ pub(crate) enum BridgeEvent {
         from: EventStamp,
     },
     PlaybackCompleted {
-        has_next_media: bool,
         from: EventStamp,
     },
     PlaybackError {
@@ -191,11 +190,6 @@ impl SpeakerBridge {
                 start,
             )
         })
-    }
-
-    /// No-op - gapless is handled by PlaybackController calling set_media() on completion.
-    pub fn prepare_next(&self, _media_info: &MediaInfo) {
-        crate::vprintln!("[connect::bridge] prepare_next - gapless via set_media on completion");
     }
 
     // A refused command is logged by the player itself: the controller has no reply here.

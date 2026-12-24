@@ -37,6 +37,10 @@ enum QueueState {
     Loaded,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "`Effect::Queue` boxes the whole event"
+)]
 pub(crate) enum QueueNotifyEvent {
     /// For the live session's phones alone.
     ToSession(serde_json::Value),
@@ -52,18 +56,11 @@ pub(crate) enum QueueNotifyEvent {
         media_seq_no: u32,
         opening: Opening,
     },
-    SetNextMedia {
-        media_info: MediaInfo,
-        media_seq_no: u32,
-    },
     SetVolume {
         level: f64,
     },
     SetMute {
         mute: bool,
-    },
-    QueueGenBumped {
-        queue_gen: u64,
     },
     /// The controller's shuffle and repeat modes, for this host's page to show while it plays the
     /// cast: announced with each `queueInfo` the phones hear.
@@ -140,7 +137,6 @@ pub(crate) enum QueueStep {
 
 pub(crate) struct QueueManager {
     state: QueueState,
-    queue_gen: u64,
 
     http: ConnectHttp,
 
@@ -186,7 +182,6 @@ impl QueueManager {
     pub fn new(http: ConnectHttp, outbox: Outbox) -> Self {
         Self {
             state: QueueState::Idle,
-            queue_gen: 0,
             http,
             content_server: None,
             queue_server: None,
@@ -205,12 +200,9 @@ impl QueueManager {
 
     /// The session this queue was loaded for is over, and TIDAL's receiver drops its queue then.
     /// Kept, the window, index and hints steer the next session's steps and loads, and the
-    /// servers carry the ended phone's tokens. The generation goes on counting.
+    /// servers carry the ended phone's tokens.
     pub fn end_session(&mut self) {
-        *self = Self {
-            queue_gen: self.queue_gen,
-            ..Self::new(self.http.clone(), self.outbox.clone())
-        };
+        *self = Self::new(self.http.clone(), self.outbox.clone());
     }
 
     /// Dispatch a command from a mobile client, and say what came of it. `None` when the answer
@@ -404,7 +396,6 @@ impl QueueManager {
     /// through the `notifyMediaChanged` the load sends.
     pub async fn select_pick(&mut self, index: usize) {
         self.state = QueueState::Moving;
-        self.bump_queue_gen();
         self.current_index = Some(index);
         self.send_set_media(index).await;
         self.state = QueueState::Loaded;
@@ -535,31 +526,9 @@ impl QueueManager {
         }
     }
 
-    /// PlaybackController requests next media for gapless.
-    pub async fn on_request_next_media(&mut self) {
-        if let Some(idx) = self.current_index {
-            let next_idx = idx + 1;
-            if next_idx < self.queue_items.len() {
-                let media = MediaInfo::from(queue_item_to_named(&self.queue_items[next_idx]));
-                let seq = next_media_seq();
-                self.outbox.push(QueueNotifyEvent::SetNextMedia {
-                    media_info: media,
-                    media_seq_no: seq,
-                });
-            }
-        }
-    }
-
     // Command handlers (`proc_*`) live in `commands.rs` as a separate
     // `impl QueueManager` block to keep this file focused on the state
     // machine and orchestration.
-
-    fn bump_queue_gen(&mut self) {
-        self.queue_gen += 1;
-        self.outbox.push(QueueNotifyEvent::QueueGenBumped {
-            queue_gen: self.queue_gen,
-        });
-    }
 
     fn current_item_id(&self) -> Option<String> {
         self.current_index
@@ -650,8 +619,7 @@ impl QueueManager {
     }
 
     /// A queue is over, as when the server refuses a change: what it owned goes with it, its held
-    /// change answered cancelled. Servers and the generation outlive it; the caller bumps the
-    /// generation, which is what voids the gapless slot. Every field is named on purpose.
+    /// change answered cancelled. Servers outlive it. Every field is named on purpose.
     fn reset_queue(&mut self) {
         let Self {
             state,
@@ -664,7 +632,6 @@ impl QueueManager {
             pending_media,
             window_awaits_token,
             pending_change: _,
-            queue_gen: _,
             http: _,
             content_server: _,
             queue_server: _,

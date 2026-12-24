@@ -242,17 +242,13 @@ fn the_casts_own_end_still_moves_its_queue_on() {
     });
 
     assert_eq!(controller.state, PbState::Completed);
-    let mut asked_for_next = false;
-    for effect in notices.take() {
-        asked_for_next |= matches!(
+    assert!(
+        notices.take().iter().any(|effect| matches!(
             effect,
             crate::connect::receiver::outbox::Effect::Playback(PlaybackNotifyEvent::Internal(
-                PlaybackInternalEvent::MediaCompleted { .. }
+                PlaybackInternalEvent::MediaCompleted
             ))
-        );
-    }
-    assert!(
-        asked_for_next,
+        )),
         "the cast's own end did not ask for the next track"
     );
 }

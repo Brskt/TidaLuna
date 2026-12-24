@@ -230,10 +230,7 @@ fn route(event: &PlayerEvent, from: impl Fn(u32) -> EventStamp) -> Route {
                 state: ConnectPlayerState::Buffering,
                 from: from(*seq),
             }),
-            PlaybackState::Completed => Some(BridgeEvent::PlaybackCompleted {
-                has_next_media: false,
-                from: from(*seq),
-            }),
+            PlaybackState::Completed => Some(BridgeEvent::PlaybackCompleted { from: from(*seq) }),
             PlaybackState::Stopped => Some(BridgeEvent::StatusUpdated {
                 state: ConnectPlayerState::Idle,
                 from: from(*seq),

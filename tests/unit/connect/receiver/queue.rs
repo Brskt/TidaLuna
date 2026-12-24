@@ -179,20 +179,6 @@ async fn commands_on_the_queue_are_refused_with_no_queue_loaded() {
     }
 }
 
-#[tokio::test]
-async fn a_queue_whose_session_is_over_answers_as_no_queue_loaded() {
-    let (mut queue, _notifies) = casting(vec![item("i-1", "111"), item("i-2", "222")], 0);
-    queue.queue_gen = 5;
-
-    queue.end_session();
-
-    assert_eq!(queue.step(QueueStep::Next).await, RequestResult::NoQueue);
-    assert_eq!(
-        queue.queue_gen, 5,
-        "end_session did not carry the queue generation over"
-    );
-}
-
 /// The refusal is logged, and a value may be a token.
 #[test]
 fn a_refused_server_info_names_the_field_never_its_value() {

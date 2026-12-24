@@ -315,9 +315,8 @@ async fn routing_loop(
                     BridgeEvent::ProgressUpdated { progress_ms, duration_ms, from } => {
                         playback_ctrl.on_progress_updated(progress_ms, duration_ms, from);
                     }
-                    BridgeEvent::PlaybackCompleted { has_next_media, from } => {
-                        crate::vprintln!("[connect::bridge] <- PlaybackCompleted has_next={} ({:?})", has_next_media, from);
-                        let _ = has_next_media;
+                    BridgeEvent::PlaybackCompleted { from } => {
+                        crate::vprintln!("[connect::bridge] <- PlaybackCompleted ({:?})", from);
                         playback_ctrl.on_playback_completed(from);
                     }
                     BridgeEvent::PlaybackError { ref status_code, from } => {
@@ -487,14 +486,8 @@ async fn settle(
                 client_comm.send_to_each(&session_mgr.members(), &msg).await;
             }
             Effect::Playback(PlaybackNotifyEvent::Internal(
-                PlaybackInternalEvent::MediaCompleted { has_next },
-            )) => {
-                if has_next {
-                    queue_mgr.on_request_next_media().await;
-                } else {
-                    queue_mgr.on_media_ended().await;
-                }
-            }
+                PlaybackInternalEvent::MediaCompleted,
+            )) => queue_mgr.on_media_ended().await,
             Effect::Queue(event) => {
                 apply_queue_effect(
                     *event,
@@ -543,12 +536,6 @@ async fn apply_queue_effect(
             playback_ctrl.set_media(media_info.clone(), source, media_seq_no, opening);
             emit_receiver_metadata(&media_info);
         }
-        QueueNotifyEvent::SetNextMedia {
-            media_info,
-            media_seq_no,
-        } => {
-            playback_ctrl.set_next_media(media_info, media_seq_no);
-        }
         QueueNotifyEvent::SetVolume { level } => {
             // The mirror gets the report of what the player applied: its count is what lets
             // the page's later levels be told apart from stale ones.
@@ -569,9 +556,6 @@ async fn apply_queue_effect(
                     &level.report(),
                 );
             }
-        }
-        QueueNotifyEvent::QueueGenBumped { queue_gen } => {
-            playback_ctrl.set_queue_gen(queue_gen);
         }
         QueueNotifyEvent::ModesChanged {
             repeat_mode,
