@@ -167,21 +167,18 @@ impl From<ServerFailure> for FailureWire {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum QueueChangeReason {
     RepeatModeChanged,
     ShuffleChanged,
-    ItemDeleted,
     RefreshRequested,
 }
 
 /// Single item from the queue window response.
 /// Fields use snake_case in the TIDAL API (not camelCase), hence explicit renames.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct QueueItem {
-    #[serde(default)]
-    pub active: Option<bool>,
     #[serde(default, rename = "duration_ms")]
     pub duration_ms: Option<u64>,
     #[serde(alias = "id")]
@@ -191,17 +188,11 @@ pub(crate) struct QueueItem {
     pub metadata: Option<serde_json::Value>,
     #[serde(default, rename = "display_info")]
     pub display_info: Option<QueueItemDisplayInfo>,
-    #[serde(default)]
-    pub properties: Option<serde_json::Value>,
-    #[serde(default)]
-    pub gapless: Option<bool>,
     #[serde(default, rename = "custom_data")]
     pub custom_data: Option<serde_json::Value>,
-    #[serde(default)]
-    pub video: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct QueueItemDisplayInfo {
     #[serde(default)]
     pub title: Option<String>,

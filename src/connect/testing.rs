@@ -23,7 +23,6 @@ use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
@@ -50,7 +49,6 @@ pub fn device(fullname: &str) -> MdnsDevice {
 pub struct MockWsServer {
     addr: SocketAddr,
     incoming_rx: mpsc::Receiver<MockWsConnection>,
-    _accept_task: JoinHandle<()>,
 }
 
 impl MockWsServer {
@@ -63,7 +61,7 @@ impl MockWsServer {
 
         let (tx, incoming_rx) = mpsc::channel::<MockWsConnection>(8);
 
-        let accept_task = tokio::spawn(async move {
+        tokio::spawn(async move {
             loop {
                 let (stream, _peer) = match listener.accept().await {
                     Ok(pair) => pair,
@@ -80,11 +78,7 @@ impl MockWsServer {
             }
         });
 
-        Ok(Self {
-            addr,
-            incoming_rx,
-            _accept_task: accept_task,
-        })
+        Ok(Self { addr, incoming_rx })
     }
 
     /// `ws://host:port` URL the SUT should dial.
@@ -96,8 +90,7 @@ impl MockWsServer {
         self.addr.port()
     }
 
-    /// Wait for the next incoming connection. Returns `None` if the
-    /// server was dropped or the accept loop died.
+    /// Wait for the next incoming connection. Returns `None` once the accept loop died.
     pub async fn accept(&mut self) -> Option<MockWsConnection> {
         self.incoming_rx.recv().await
     }

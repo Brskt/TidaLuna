@@ -35,7 +35,6 @@ pub(crate) struct ConnectManager {
     /// it to.
     session_quality: Option<String>,
     receiver: Option<ConnectReceiver>,
-    bridge_tx: Option<BridgeTx>,
     controller_tasks: Arc<TaskGroup>,
 }
 
@@ -46,7 +45,6 @@ impl ConnectManager {
             session_credential: None,
             session_quality: None,
             receiver: None,
-            bridge_tx: None,
             controller_tasks: Arc::new(TaskGroup::new()),
         }
     }
@@ -135,7 +133,6 @@ impl ConnectManager {
     /// Synchronous: no await, running entirely under the `AppState` lock.
     pub(crate) fn install_receiver(&mut self, receiver: ConnectReceiver, bridge_tx: BridgeTx) {
         self.receiver = Some(receiver);
-        self.bridge_tx = Some(bridge_tx.clone());
         crate::connect::bridge::set_active(Some(bridge_tx));
     }
 
@@ -144,7 +141,6 @@ impl ConnectManager {
     /// caller outside the `AppState` lock.
     pub(crate) fn take_receiver(&mut self) -> Option<ConnectReceiver> {
         crate::connect::bridge::set_active(None);
-        self.bridge_tx = None;
         self.receiver.take()
     }
 

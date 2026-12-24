@@ -53,7 +53,7 @@ impl QueueManager {
         };
 
         crate::vprintln!("[connect::queue] HTTP GET {}", url.url);
-        match http::get_with_auth(&self.http, self.queue_server.as_ref(), &url).await {
+        match http::get_with_auth(&self.http, &qs, &url).await {
             Ok(response) => {
                 crate::vprintln!("[connect::queue] Queue window response OK");
                 crate::vprintln3!("[connect::queue] Queue window: {}", Dump(&response));

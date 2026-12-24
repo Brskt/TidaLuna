@@ -7,7 +7,6 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 use crate::connect::failure_latch::FailureLatch;
 use crate::connect::mdns::browser::{BrowserEvent, MdnsBrowser};
@@ -94,8 +93,6 @@ pub(crate) struct Adopted {
 
 /// Controller orchestrator: discovers devices, connects via WSS, manages session.
 pub(crate) struct TidalConnectController {
-    cancel: CancellationToken,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
     browser: Option<MdnsBrowser>,
     session: Option<ControllerSession>,
     /// Currently discovered devices (cached for get_state snapshot)
@@ -123,8 +120,6 @@ pub(crate) struct TidalConnectController {
 impl TidalConnectController {
     pub fn new(browser: Option<MdnsBrowser>) -> Self {
         Self {
-            cancel: CancellationToken::new(),
-            tasks: Vec::new(),
             browser,
             session: None,
             discovered_devices: Vec::new(),
@@ -575,7 +570,6 @@ impl TidalConnectController {
     }
 
     pub fn shutdown(&mut self) {
-        self.cancel.cancel();
         self.stop_discovery();
         // Bumped ahead of the close: `WsClient::shutdown` provokes a terminal
         // `ConnectionLost` that reads exactly like a real drop, and reporting that to the UI
@@ -586,9 +580,6 @@ impl TidalConnectController {
             session.ws.shutdown();
         }
         self.session = None;
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
         crate::vprintln!("[connect::controller] Shut down");
     }
 }

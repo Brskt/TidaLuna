@@ -98,7 +98,6 @@ impl QueueManager {
         let Some(named) = Self::named_media_of(payload, "selectQueueItem") else {
             return;
         };
-        self.state = QueueState::Moving;
         self.point_cursor_at(&named);
 
         self.state = QueueState::Loaded;
@@ -181,7 +180,7 @@ impl QueueManager {
             }
         };
         let body = change.body(&self.current_item_id().unwrap_or_default());
-        match http::put_with_auth(&self.http, Some(&server), &url, &body).await {
+        match http::put_with_auth(&self.http, &server, &url, &body).await {
             Ok(PutReply::Applied) => {
                 crate::vprintln!("[connect::queue] {change:?}: applied");
                 self.queue_info = Some(target.clone());

@@ -4,8 +4,6 @@ use crate::connect::types::{HttpFailure, ServerFailure};
 
 #[derive(Debug, Clone)]
 pub(crate) enum QueueError {
-    /// No server info configured (content_server/queue_server is None).
-    NoServer,
     /// The peer-supplied server URL is not an https TIDAL service host; the receiver refuses to
     /// attach its token to an untrusted destination.
     UntrustedServer,
@@ -27,7 +25,6 @@ pub(crate) enum QueueError {
 impl std::fmt::Display for QueueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            QueueError::NoServer => f.write_str("no server configured"),
             QueueError::UntrustedServer => f.write_str("untrusted server url"),
             QueueError::RefusedSegment(index) => write!(f, "refused path segment {index}"),
             QueueError::RedirectRefused => f.write_str("redirect refused"),
@@ -48,8 +45,7 @@ impl From<&QueueError> for ServerFailure {
         match error {
             QueueError::HttpStatus(status) => Self::Http(HttpFailure::without_body(*status)),
             QueueError::TokenExpired { body } => Self::Http(HttpFailure::new(401, body)),
-            QueueError::NoServer
-            | QueueError::UntrustedServer
+            QueueError::UntrustedServer
             | QueueError::RefusedSegment(_)
             | QueueError::RedirectRefused
             | QueueError::Network(_)

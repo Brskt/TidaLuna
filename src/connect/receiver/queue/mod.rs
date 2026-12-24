@@ -33,7 +33,6 @@ use crate::player::ipc::ListenerAct;
 enum QueueState {
     Idle,
     Loading,
-    Moving,
     Loaded,
 }
 
@@ -298,7 +297,7 @@ impl QueueManager {
     /// Idle is a load that failed or never began. Loading, between two calls, is one that ended
     /// without a window: none is ever in flight there (see `handle_command`).
     fn queue_loaded(&self) -> bool {
-        !matches!(self.state, QueueState::Idle | QueueState::Loading)
+        self.state == QueueState::Loaded
     }
 
     fn refuse(&self, command: &str) -> RequestResult {
@@ -395,7 +394,6 @@ impl QueueManager {
     /// takes for the controller's own. The controller hears of it as it hears of its own:
     /// through the `notifyMediaChanged` the load sends.
     pub async fn select_pick(&mut self, index: usize) {
-        self.state = QueueState::Moving;
         self.current_index = Some(index);
         self.send_set_media(index).await;
         self.state = QueueState::Loaded;

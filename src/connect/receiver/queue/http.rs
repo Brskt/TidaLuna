@@ -194,11 +194,10 @@ pub(super) fn send_error(e: reqwest::Error) -> QueueError {
 /// GET a JSON resource on the queue server, using the server's auth header.
 pub(super) async fn get_with_auth(
     http: &ConnectHttp,
-    queue_server: Option<&ServerInfo>,
+    queue_server: &ServerInfo,
     target: &RootedUrl,
 ) -> Result<serde_json::Value, QueueError> {
-    let server = queue_server.ok_or(QueueError::NoServer)?;
-    let auth_header = resolve_auth_header(server);
+    let auth_header = resolve_auth_header(queue_server);
 
     let response = http
         .get(target)
@@ -255,12 +254,11 @@ impl PutReply {
 /// shuffle or repeat mode.
 pub(super) async fn put_with_auth(
     http: &ConnectHttp,
-    queue_server: Option<&ServerInfo>,
+    queue_server: &ServerInfo,
     target: &RootedUrl,
     body: &serde_json::Value,
 ) -> Result<PutReply, QueueError> {
-    let server = queue_server.ok_or(QueueError::NoServer)?;
-    let auth_header = resolve_auth_header(server);
+    let auth_header = resolve_auth_header(queue_server);
 
     let response = http
         .put(target)

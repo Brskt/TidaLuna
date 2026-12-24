@@ -98,7 +98,7 @@ fn a_pick_while_the_window_is_not_loaded_is_refused_as_a_pick() {
     // resumed: only the refusal of a pick announces the cast's track back to the page.
     let (mut queue, _notifies) = casting(vec![item("i-1", "111"), item("i-2", "222")], 1);
 
-    for state in [QueueState::Idle, QueueState::Loading, QueueState::Moving] {
+    for state in [QueueState::Idle, QueueState::Loading] {
         queue.state = state;
         for media_id in ["222", "999"] {
             assert_eq!(
@@ -132,7 +132,7 @@ fn a_listeners_step_reaches_the_queue_whatever_state_its_window_is_in() {
     // Refused by `cast_route`, the listener's step never reached `step`.
     let (mut queue, _notifies) = casting(vec![item("i-1", "111"), item("i-2", "222")], 0);
 
-    for state in [QueueState::Idle, QueueState::Loading, QueueState::Moving] {
+    for state in [QueueState::Idle, QueueState::Loading] {
         queue.state = state;
         assert_eq!(
             queue.cast_route("111", NEXT, LoadOrigin::Connect),
