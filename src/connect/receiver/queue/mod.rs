@@ -524,10 +524,6 @@ impl QueueManager {
         }
     }
 
-    // Command handlers (`proc_*`) live in `commands.rs` as a separate
-    // `impl QueueManager` block to keep this file focused on the state
-    // machine and orchestration.
-
     fn current_item_id(&self) -> Option<String> {
         self.current_index
             .and_then(|idx| self.queue_items.get(idx))

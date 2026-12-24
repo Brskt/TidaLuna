@@ -1,14 +1,5 @@
-//! Mobile-client command handlers (`proc_*`).
-//!
-//! These are the per-command bodies dispatched from
-//! [`super::QueueManager::dispatch`]. Splitting them into their own file
-//! keeps `mod.rs` focused on the state machine, its effects, and HTTP
-//! orchestration while the command semantics live here.
-//!
-//! Methods stay on `QueueManager` via a separate `impl` block: Rust allows
-//! a type's implementation to be spread across any number of files inside
-//! the same module. Visibility is `pub(super)`: `dispatch` in `mod.rs`
-//! can call them, but nothing outside the queue module can.
+//! The bodies (`proc_*`) of the mobile-client commands that
+//! [`super::QueueManager::handle_command`] dispatches.
 
 use super::http::{ConnectRoot, PutReply};
 use super::parse_payload;

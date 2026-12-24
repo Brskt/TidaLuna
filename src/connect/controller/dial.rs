@@ -16,8 +16,8 @@ use crate::connect::ws::client::{WsClient, WsClientEvent};
 use crate::util::truncate_str;
 
 /// How long a connect request waits for mDNS to resolve the device it names. A browse sends its
-/// PTR query after a 10-50 ms jitter, then at 1 s, 3 s and 7 s (mdns-sd 0.21.6 service_daemon.rs
-/// l.138-139, l.4120-4140); 5 s spans three of them plus the 0.2-1.6 s resolve retries (l.94-98).
+/// PTR query after a 10-50 ms jitter, then at 1 s, 3 s and 7 s (mdns-sd 0.23.1 service_daemon.rs
+/// l.139-140, l.4512-4592); 5 s spans three of them plus the 0.2-1.6 s resolve retries (l.93-95).
 pub(crate) const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long a resume waits for the device to confirm it on the new socket: what a dial gets.
