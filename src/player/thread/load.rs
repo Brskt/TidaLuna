@@ -60,7 +60,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // seeks its own load after `active`.
             ResumePolicy::Restart | ResumePolicy::SdkSeeks => None,
             ResumePolicy::Auto => self.resume_store.get(track_id),
-            ResumePolicy::Explicit(t) => {
+            ResumePolicy::Explicit(t) | ResumePolicy::Cast(t) => {
                 if t.is_finite() && t > RESUME_MIN_SECONDS {
                     Some(t)
                 } else {

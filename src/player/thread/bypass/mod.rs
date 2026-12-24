@@ -25,8 +25,8 @@ pub(super) enum BypassStart {
 pub(super) const ASIO_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Does a seek queued while no bypass decoder was live still apply to the track a load is
-/// about to open? Its tag is the only thing that can answer. A restart answers no whatever
-/// the tag holds: its contract is position 0.
+/// about to open? Its tag is the only thing that can answer. A restart and a cast answer no
+/// whatever the tag holds: each names its own position.
 #[cfg(target_os = "windows")]
 pub(super) fn queued_seek_survives(
     queued_track: Option<&str>,
@@ -34,7 +34,10 @@ pub(super) fn queued_seek_survives(
     resume_policy: ResumePolicy,
 ) -> bool {
     match queued_track {
-        Some(tagged) => tagged == track_id && !matches!(resume_policy, ResumePolicy::Restart),
+        Some(tagged) => {
+            tagged == track_id
+                && !matches!(resume_policy, ResumePolicy::Restart | ResumePolicy::Cast(_))
+        }
         None => false,
     }
 }

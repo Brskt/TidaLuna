@@ -70,6 +70,8 @@ pub(crate) enum ResumePolicy {
     SdkSeeks,
     Auto,
     Explicit(f64),
+    /// A controller's position, newer than any seek queued here while the device was released.
+    Cast(f64),
 }
 
 impl ResumePolicy {
@@ -96,10 +98,7 @@ impl LoadStart {
     pub(crate) fn cast(position_ms: u64, auto_play: bool) -> Self {
         Self {
             origin: LoadOrigin::Connect,
-            resume_policy: match position_ms {
-                0 => ResumePolicy::Restart,
-                ms => ResumePolicy::Explicit(ms as f64 / 1000.0),
-            },
+            resume_policy: ResumePolicy::Cast(position_ms as f64 / 1000.0),
             auto_play,
         }
     }
