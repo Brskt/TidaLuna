@@ -128,9 +128,9 @@ impl TokenGeneration {
 
 #[derive(Debug)]
 pub(crate) enum StoreError {
-    /// Backend accessible but operation failed (permission, I/O, lock). Carries the
-    /// platform's own message: the variant alone cannot tell a refused Keychain
-    /// prompt from a full disk, and that distinction is the reason to report it.
+    /// Backend accessible but operation failed (permission, I/O, lock, decryption). Carries the
+    /// platform's own message: the variant alone cannot tell a refused Keychain prompt from a
+    /// full disk, and that distinction is the reason to report it.
     Backend(String),
     /// Data present but not valid JSON / wrong schema
     Corrupt,
@@ -309,7 +309,8 @@ fn load_platform(data_dir: &Path) -> Result<Option<Vec<u8>>, StoreError> {
             &mut output,
         )
     }
-    .map_err(|_| StoreError::Corrupt)?;
+    // DPAPI's codes do not tell lost data from a passing failure: the cause goes to the log.
+    .map_err(|e| StoreError::Backend(e.to_string()))?;
 
     let decrypted =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
