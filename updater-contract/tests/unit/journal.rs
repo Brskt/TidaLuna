@@ -35,7 +35,7 @@ fn app_dir(root: &Path) -> std::path::PathBuf {
 }
 
 /// The journal is unsigned on-disk state: a path or backup climbing out of the app dir must
-/// neither delete nor rename the file it reaches, in rollback and in cleanup. One row per guard.
+/// neither delete nor rename the file it reaches, in rollback and in cleanup.
 #[test]
 fn a_journal_entry_that_leaves_the_app_dir_touches_nothing_outside_it() {
     for (guard, state, entry) in [
@@ -50,7 +50,7 @@ fn a_journal_entry_that_leaves_the_app_dir_touches_nothing_outside_it() {
             jfile("app.bin", "../outside.txt", false),
         ),
         (
-            "the cleanup delete of a backup",
+            "the cleanup",
             JournalState::Committed,
             jfile("app.bin", "../outside.txt", false),
         ),
@@ -60,7 +60,7 @@ fn a_journal_entry_that_leaves_the_app_dir_touches_nothing_outside_it() {
         let outside = root.path().join("outside.txt");
         fs::write(&outside, b"keep me").unwrap();
 
-        let _ = journal(state, vec![entry], &[]).resolve(&app_dir);
+        let _ = journal(state, vec![entry], &["../outside.txt"]).resolve(&app_dir);
 
         assert!(outside.exists(), "{guard} reached a file outside app_dir");
         assert!(
