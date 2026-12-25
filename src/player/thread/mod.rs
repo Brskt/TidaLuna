@@ -759,6 +759,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     fn handle_command(&mut self, cmd: PlayerCommand) {
         match cmd {
             PlayerCommand::Load { request, auto_play } => {
+                let auto_play = auto_play && !self.paused_while_fetched(request.load_gen);
                 // Auto-play only if the load delivered a live track: a stale load
                 // that handle_load rejects must not reach handle_play (it would
                 // re-arm and replay after a Stop).
@@ -777,7 +778,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 track_id,
                 read_gen,
             } => self.handle_reassert_resume(want_play, product_id, track_id, read_gen),
-            PlayerCommand::Pause => self.handle_pause(),
+            PlayerCommand::Pause => {
+                self.handle_pause();
+                if let Some(load) = &mut self.awaited_load {
+                    load.paused = true;
+                }
+            }
             PlayerCommand::Stop(event_seq, owners) => {
                 self.stop_as(owners, |thread| thread.handle_stop(event_seq));
                 self.retire_load_for_stop(owners.minted);

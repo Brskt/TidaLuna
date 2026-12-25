@@ -533,6 +533,21 @@ async fn a_play_after_a_stop_during_a_load_re_arms_from_the_stop() {
     );
 }
 
+/// Left to the load's auto-play, the track started under the listener's pause.
+#[tokio::test]
+async fn a_pause_made_while_a_track_is_fetched_holds_its_load() {
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let load_gen = crate::player::begin_load(crate::player::LoadOrigin::Local);
+    let mut h = harness();
+
+    h.player.handle_load_started(load_gen);
+    h.player.handle_command(PlayerCommand::Pause);
+    assert!(
+        h.player.paused_while_fetched(load_gen),
+        "the pause was lost"
+    );
+}
+
 #[test]
 fn a_seek_onto_a_dead_pipeline_puts_the_real_position_back() {
     let mut h = harness();

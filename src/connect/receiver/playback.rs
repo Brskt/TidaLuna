@@ -170,7 +170,12 @@ impl PlaybackController {
                     self.notify_player_status();
                 }
             }
-            PbState::Preparing | PbState::Completed => {
+            PbState::Preparing => {
+                self.play_state = PbPlayState::Paused;
+                // The load under way would start by itself.
+                self.bridge.pause();
+            }
+            PbState::Completed => {
                 self.play_state = PbPlayState::Paused;
             }
         }

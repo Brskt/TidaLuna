@@ -20,6 +20,8 @@ use std::sync::mpsc;
 pub(super) struct AwaitedLoad {
     pub(super) generation: u32,
     pub(super) seek: Option<f64>,
+    /// A pause made meanwhile: the load is delivered without its auto-play.
+    pub(super) paused: bool,
 }
 
 /// Apply a `LoadSettled` for `generation`: clear `loading_gen` and any play
@@ -615,8 +617,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.awaited_load = Some(AwaitedLoad {
                 generation,
                 seek: None,
+                paused: false,
             });
         }
+    }
+
+    /// A pause made while the load was fetched is newer than the intent it carries.
+    pub(super) fn paused_while_fetched(&self, generation: u32) -> bool {
+        self.awaited_load
+            .as_ref()
+            .is_some_and(|load| load.generation == generation && load.paused)
     }
 
     pub(super) fn handle_load_settled(&mut self, generation: u32) {
