@@ -262,6 +262,9 @@ security-framework = "3.7.0"
 # notification a launch that stops posts and for the folder portal.
 dbus = "0.9.12"
 flate2 = { workspace = true }
+# Its message codec alone. cpal's own PulseAudio host, at the pinned rev, never ends a dropped
+# stream: its driver thread keeps a clone.
+pulseaudio = "0.3.2"
 tar = { workspace = true }
 tray-item = { version = "0.10.0", default-features = false, features = [
   "ksni",

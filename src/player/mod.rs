@@ -19,6 +19,8 @@ mod load_state;
 pub(crate) mod normalization;
 mod packet_failure;
 mod protocol;
+#[cfg(target_os = "linux")]
+mod pulse;
 mod resume;
 mod rewindable;
 // The seek state the shared bypass decode loop keeps, compiled wherever that loop is.
