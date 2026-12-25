@@ -51,3 +51,12 @@ fn record_is_monotonic() {
     record(dir.path(), "0.0.10-alpha"); // higher -> updates
     assert_eq!(load(dir.path()), "0.0.10-alpha");
 }
+
+/// The .deb's launcher keeps an install once this file exists; under another name, it would
+/// replace good ones.
+#[test]
+fn the_deb_launcher_looks_for_the_mark_by_its_name() {
+    const LAUNCHER: &str = include_str!("../../../installer/linux/deb/tidalunar-launcher.sh");
+    let mark = format!("/.local/share/tidalunar/{MARK_FILE}");
+    assert!(LAUNCHER.contains(&mark), "{mark}");
+}

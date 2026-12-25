@@ -7,19 +7,34 @@ SYS_DIR="/usr/lib/tidalunar"
 # never world-writable /tmp.
 LOCK="${XDG_RUNTIME_DIR:-$USER_DIR}/tidalunar-launcher.lock"
 
-# 1. First-launch payload extraction, race-free via flock.
-if [ ! -x "$USER_DIR/tidalunar" ]; then
+# Once the app has run on this account its install is kept, since in-app updates move it past
+# the package. Until then a package bringing another payload (size and date) replaces it.
+# The app writes its mark under ~/.local/share, whatever XDG_DATA_HOME says.
+installed() {
+    [ -x "$USER_DIR/tidalunar" ] || return 1
+    [ ! -e "${HOME:-}/.local/share/tidalunar/.update-mark.json" ] || return 0
+    payload=$(stat -c '%s %Y' "$SYS_DIR/payload.tar.zst") || return 0
+    [ "$(cat "$USER_DIR/.launcher-payload" 2>/dev/null)" = "$payload" ]
+}
+
+# 1. Payload extraction, race-free via flock.
+if ! installed; then
     mkdir -p "$USER_DIR"
     (
         flock -x 9
-        if [ ! -x "$USER_DIR/tidalunar" ]; then
-            # Explicit --zstd (don't rely on tar autodetection). On failure,
-            # drop the marker binary, letting the next launch re-extract instead
-            # of exec'ing a truncated tree; keep cache/auth untouched.
-            if ! tar --zstd --no-same-owner --no-overwrite-dir --no-same-permissions \
-                    -xf "$SYS_DIR/payload.tar.zst" -C "$USER_DIR"; then
+        if ! installed; then
+            # The binary takes its name only once the whole tree is on disk. A launch cut
+            # anywhere, power loss included, extracts again.
+            # Explicit --zstd (don't rely on tar autodetection).
+            if ! rm -f "$USER_DIR/tidalunar" \
+                || ! stat -c '%s %Y' "$SYS_DIR/payload.tar.zst" >"$USER_DIR/.launcher-payload" \
+                || ! tar --zstd --no-same-owner --no-overwrite-dir --no-same-permissions \
+                    --transform='s,^\./tidalunar$,./tidalunar.part,' \
+                    -xf "$SYS_DIR/payload.tar.zst" -C "$USER_DIR" \
+                || ! sync -f "$USER_DIR" \
+                || ! mv -f "$USER_DIR/tidalunar.part" "$USER_DIR/tidalunar"; then
                 printf '%s\n' "tidalunar: payload extraction failed" >&2
-                rm -f "$USER_DIR/tidalunar"
+                rm -f "$USER_DIR/tidalunar.part"
                 exit 1
             fi
         fi
