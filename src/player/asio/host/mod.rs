@@ -344,6 +344,9 @@ pub(crate) enum AsioCommand {
         start_secs: f64,
         start_paused: bool,
         consumed: Arc<AtomicU64>,
+        /// The decoder's retirement flag, set by the player. The control thread reads it at dequeue
+        /// and refuses a retired decoder's StartStream.
+        cancel: Arc<AtomicBool>,
         /// The stream's track's loudness factors.
         gains: TrackGains,
     },

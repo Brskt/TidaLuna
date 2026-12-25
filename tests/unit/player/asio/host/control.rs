@@ -138,6 +138,7 @@ fn a_superseded_adoption_reports_the_load_that_replaced_it() {
             start_secs: 0.0,
             start_paused: false,
             consumed: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
             gains: TrackGains::UNITY,
         },
         &event_tx,

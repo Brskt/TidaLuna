@@ -18,6 +18,8 @@ struct AsioFeed {
     opened_under: u32,
     start_paused: bool,
     consumed: Arc<AtomicU64>,
+    /// The decoder's cancel, carried on the StartStream.
+    cancel: Arc<AtomicBool>,
     /// The track's loudness factors, carried on the StartStream.
     gains: crate::player::normalization::TrackGains,
 }
@@ -57,6 +59,7 @@ impl FeedSink for AsioFeed {
                 start_secs,
                 start_paused: self.start_paused,
                 consumed: self.consumed.clone(),
+                cancel: self.cancel.clone(),
                 gains: self.gains,
             },
             Feed::ResetForSeek { gen_id, start_secs } => AsioCommand::ResetForSeek {
@@ -118,6 +121,7 @@ pub(crate) fn stream_reader_to_asio(
         opened_under,
         start_paused,
         consumed: consumed.clone(),
+        cancel: cancel.clone(),
         gains,
     };
     decode_feed::run(

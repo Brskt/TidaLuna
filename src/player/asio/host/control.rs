@@ -1082,8 +1082,17 @@ impl ControlCtx {
                 start_secs,
                 start_paused,
                 consumed,
+                cancel,
                 gains,
             } => {
+                // A retired decoder's StartStream can follow its successor's: refused before it
+                // reaches the gains or a pending rebuild.
+                if cancel.load(Ordering::Relaxed) {
+                    crate::vprintln!(
+                        "[ASIO] control: StartStream of retired stream {stream_id} refused"
+                    );
+                    return false;
+                }
                 // Every adoption below, deferred or not, plays the new track: its factor
                 // applies from here. At most one buffer of the old ring meets it before the
                 // RT drains on the new flush generation.
