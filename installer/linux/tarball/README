@@ -12,7 +12,7 @@ This .tar.gz package ships the Chromium sandbox helper without the setuid
 bit: an archive you extract as a user cannot set it.
 Depending on your distro, TidaLunar will run with one of:
 
-  * Namespace sandbox (Debian 12+, Fedora 39+, Arch, openSUSE Leap 15.5+,
+  * Namespace sandbox (Debian 12+, Fedora 39+, Arch, openSUSE Leap 15.6+,
     Linux Mint 22, Ubuntu 22.04) -- sandboxing active.
   * Seccomp-only or no sandbox (Ubuntu 24.04+ with default kernel
     hardening, or kernels without unprivileged user namespaces) --

@@ -278,10 +278,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Built on the oldest distribution the packages promise: a binary needs the glibc it
+          # was linked on, or newer. A container, because GitHub retires its 22.04 runners.
           - target: linux-amd64
             os: ubuntu-latest
+            container: ubuntu:22.04
           - target: linux-arm64
             os: ubuntu-24.04-arm
+            container: ubuntu:22.04
           - target: windows-amd64
             os: windows-2022
           - target: windows-arm64
@@ -291,12 +295,27 @@ jobs:
           - target: macos-x64
             os: macos-26-intel
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     env:
       # Job-scoped for the Sign step's `if: env.WINDOWS_SIGNING_PFX != ''` to
       # see the value (GitHub's documented secret-gating pattern).
       WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
       WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
     steps:
+      # The image is bare: tools the later steps call, then what libcef.so needs, which GNU ld
+      # looks up when it links the arm64 binary.
+      # Not the caching action of the other jobs, whose key ignores the Ubuntu version.
+      - name: Install system dependencies
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config libasound2-dev libdbus-1-dev libx11-dev libglib2.0-dev libgdk-pixbuf-2.0-dev cmake ninja-build dpkg-dev \
+            ca-certificates curl git python3 sudo unzip zstd \
+            libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libudev1
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -324,13 +343,6 @@ jobs:
           path.write_text(pattern.sub(f'version = "{version}"', text, count=1))
           PY
           grep -q "version = \"$VERSION\"" Cargo.toml
-
-      - name: Install system dependencies
-        if: runner.os == 'Linux'
-        uses: awalsh128/cache-apt-pkgs-action@e229f87d784465340debff6031d8a0debd72b2ee # v2.0.3
-        with:
-          packages: build-essential pkg-config libasound2-dev libdbus-1-dev libx11-dev libglib2.0-dev libgdk-pixbuf-2.0-dev cmake ninja-build dpkg-dev
-          version: "1"
 
       - name: Install Ninja
         if: runner.os == 'Windows'
@@ -427,6 +439,14 @@ jobs:
           test -f /usr/share/applications/tidalunar.desktop || { echo "desktop entry missing"; exit 1; }
           proto=$(cat /usr/lib/tidalunar/SANDBOX_PROTOCOL_VERSION)
           [ "$proto" = "1" ] || { echo "unexpected protocol version: $proto"; exit 1; }
+          # The loader finds every library and glibc symbol, on the very glibc `Depends` asks for.
+          glibc=$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)
+          dpkg-deb -f "$deb" Depends | grep -qF "libc6 (>= $glibc)" || { echo "Depends does not ask for glibc $glibc"; exit 1; }
+          payload=$(mktemp -d)
+          tar --zstd -xf /usr/lib/tidalunar/payload.tar.zst -C "$payload"
+          loaded=$(ldd "$payload/tidalunar" "$payload/updater" "$payload/bin/bun" 2>&1 || true)
+          ! echo "$loaded" | grep 'not found' || exit 1
+          echo "$loaded" | grep -qF "$payload/bin/cef/libcef.so" || { echo "libcef.so is not the bundled one"; exit 1; }
           sudo dpkg -P tidalunar
           test ! -e /usr/bin/tidalunar.real || { echo "purge left launcher behind"; exit 1; }
 

@@ -4,7 +4,7 @@ Section: sound
 Priority: optional
 Architecture: {ARCH}
 Maintainer: Brskt <contact@ancelade.com>
-Depends: libc6 (>= 2.35), libnss3, libgbm1, libasound2, libxrandr2, libxcomposite1, libxdamage1, libxfixes3, libxkbcommon0, libpango-1.0-0, libcairo2, libcups2, libdbus-1-3, libatk1.0-0, libatk-bridge2.0-0, libdrm2, libnspr4, libgtk-3-0, zstd
+Depends: libc6 (>= 2.35), libnss3, libgbm1, libasound2, libxrandr2, libxcomposite1, libxdamage1, libxfixes3, libxkbcommon0, libpango-1.0-0, libcairo2, libcups2, libdbus-1-3, libatk1.0-0, libatk-bridge2.0-0, libdrm2, libnspr4, libgtk-3-0, libudev1, zstd
 Recommends: apparmor (>= 4.0~)
 Description: Native TIDAL desktop client
  TidaLunar is a Rust desktop wrapper around CEF (Chromium Embedded Framework)

@@ -48,7 +48,7 @@ Every build is on [GitHub Releases](https://github.com/Brskt/TidaLuna/releases/l
 | macOS | `.zip` (Apple Silicon, Intel) |
 | NixOS | flake |
 
-- **Linux:** `sudo apt install ./tidalunar_<version>_amd64.deb`, or unpack the `.tar.gz` and run `./tidalunar`.
+- **Linux:** `sudo apt install ./tidalunar_<version>_amd64.deb`, or unpack the `.tar.gz` and run `./tidalunar`. Needs glibc 2.35 or later (Ubuntu 22.04, Debian 12).
 - **macOS:** unsigned, so right-click > Open on first launch. No in-app updater; re-download to update.
 - **NixOS:** `nix profile install github:Brskt/TidaLuna`, or `nix run github:Brskt/TidaLuna`.
 
