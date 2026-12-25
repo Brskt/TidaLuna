@@ -42,7 +42,6 @@ impl PlaybackState {
 pub enum DeviceErrorKind {
     NotFound,
     FormatNotSupported,
-    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     ExclusiveModeNotAllowed,
     #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     ExclusiveFormatUnsupported,

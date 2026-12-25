@@ -325,6 +325,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.pending_device_switch = Some((id, mode));
             return;
         }
+        // Only Windows has an exclusive engine. Unreported, the refusal would leave TIDAL's switch
+        // on a mode nobody applies; kept as asked, the mode would reopen the output at each play.
+        #[cfg(not(target_os = "windows"))]
+        let mode = {
+            if mode == OutputMode::Exclusive {
+                (self.callback)(PlayerEvent::DeviceError(
+                    DeviceErrorKind::ExclusiveModeNotAllowed,
+                ));
+            }
+            OutputMode::Shared
+        };
         // TIDAL re-emits player.devices.set (same device) right before play; rebuilding
         // here stops the decoder and reopens cpal; the unpause reloads and reseeks.
         // No-op only while the shared stream is live (a dead one must still retry).
