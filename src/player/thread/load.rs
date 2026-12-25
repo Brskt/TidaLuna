@@ -370,7 +370,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             }
         }
 
-        // Shared mode: symphonia + cpal
+        // Shared mode
         let total_len = buffer.total_len();
         // A load that fails below never installs the buffer: its download ends with it.
         let unplayed = buffer.download_guard();
@@ -402,7 +402,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             (self.callback)(PlayerEvent::Version(crate::player::NATIVE_PLAYER_VERSION));
         }
 
-        // Open cpal stream
         let device = match self.resolve_output_device(super::device::OpenBy::Request) {
             Ok(d) => d,
             Err(kind) => {
@@ -435,7 +434,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             }
         };
         let cpal_ms = cpal_start.elapsed().as_secs_f64() * 1000.0;
-        crate::vprintln!("[LOAD #{load_gen}] cpal open: {}", format_ms(cpal_ms));
+        crate::vprintln!("[LOAD #{load_gen}] output open: {}", format_ms(cpal_ms));
 
         let actual_rate = opened.rate;
         let actual_channels = opened.channels;
@@ -575,7 +574,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             format_duration_mmss(self.current_duration)
         );
         crate::vprintln!(
-            "[LOAD #{load_gen}] pipeline: teardown={} probe={} cpal={} total={}{}",
+            "[LOAD #{load_gen}] pipeline: teardown={} probe={} output={} total={}{}",
             format_ms(teardown_ms),
             format_ms(probe_ms),
             format_ms(cpal_ms),

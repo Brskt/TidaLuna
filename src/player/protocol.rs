@@ -113,7 +113,7 @@ impl MediaErrorCode {
 /// gating them are win32-only); other platforms only ever see `Shared`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
-    /// Shared output through the OS mixer (cpal).
+    /// Shared output through the OS mixer.
     Shared,
     /// Exclusive WASAPI: bypasses the OS mixer.
     Exclusive,

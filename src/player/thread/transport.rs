@@ -381,7 +381,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // failing is the one real failure left and nothing else reports it. It is logged ungated.
         if let Some(ref open) = self.cpal_stream {
             match open.stream.play() {
-                Ok(()) => crate::vprintln!("[PLAY]   cpal stream.play() OK"),
+                Ok(()) => crate::vprintln!("[PLAY]   stream.play() OK"),
                 Err(e) => crate::verr!("[ERROR]  cpal stream.play() failed: {e}"),
             }
         }

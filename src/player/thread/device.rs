@@ -337,7 +337,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             OutputMode::Shared
         };
         // TIDAL re-emits player.devices.set (same device) right before play; rebuilding
-        // here stops the decoder and reopens cpal; the unpause reloads and reseeks.
+        // here stops the decoder and reopens the output; the unpause reloads and reseeks.
         // No-op only while the shared stream is live (a dead one must still retry).
         #[cfg(target_os = "windows")]
         let shared_reassert =
@@ -777,7 +777,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             .unwrap_or_else(|| self.played_position_secs());
         self.stop_decode();
         self.cpal_stream = None;
-        // After the drop, which joins cpal's thread: nothing writes the old flag past this.
+        // Nothing reads what the old stream may still write to its flag.
         self.cpal_stream_error = None;
         match self.current_buffer.clone() {
             Some(buffer) => self
@@ -860,7 +860,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         self.handle_get_audio_devices();
         self.cpal_stream = None;
-        // After the drop, which joins cpal's thread: a late fault would report twice.
+        // A late fault of the old stream would otherwise report twice.
         self.cpal_stream_error = None;
         self.reopen_default_on_arrival = self.output_is_default;
     }

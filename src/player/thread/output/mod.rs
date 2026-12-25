@@ -14,7 +14,7 @@ pub(super) use stream::{
     open_output_stream, output_device_name,
 };
 
-/// `cpal_stream_error` signal codes: the cpal error callback (audio thread) records one,
+/// `cpal_stream_error` signal codes: the open stream, cpal's or the sound server's, records one,
 /// `poll_playback` (player thread) drains it. Ordered by strength: a fault only ever raises
 /// the code (`record_stream_fault`). A loss is never overwritten by what follows it.
 pub(super) const STREAM_ERR_NONE: u8 = 0;

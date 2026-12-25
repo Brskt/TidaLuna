@@ -264,7 +264,7 @@ pub(super) struct PlayerThread<F> {
     allow_startup_auto_resume: bool,
     // Device
     current_device_id: Option<String>,
-    // Concrete name of the open cpal device: the shared re-assert guard
+    // Concrete name of the open shared output: the shared re-assert guard
     // compares physical identity, not the raw id the load path never stores.
     current_output_name: Option<String>,
     // Is the requested output, found or not, a default selector ("auto"/"default"/none)?

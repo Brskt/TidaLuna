@@ -91,7 +91,7 @@ impl Server {
             .and_then(|path| std::fs::read(path).ok())
             .unwrap_or_default();
         Self::greet(socket, cookie, version)
-            .inspect_err(|e| crate::vprintln!("[PULSE]  the server refused the connection: {e}"))
+            .inspect_err(|e| crate::vprintln!("[PULSE]  connecting to the server failed: {e}"))
             .ok()
     }
 
