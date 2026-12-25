@@ -345,7 +345,7 @@ fn a_nonce_blob_of_the_stores_user_is_the_pages_whatever_its_generation() {
     }
 }
 
-/// Real tokens the page may have read are rotated away by the boot refresh, never kept valid.
+/// The page's blob held real tokens, which the boot purges: the session gets new nonces.
 #[test]
 fn a_blob_of_real_tokens_has_them_rotated_at_boot() {
     assert_eq!(
