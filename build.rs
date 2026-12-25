@@ -48,6 +48,12 @@ fn main() {
         println!("cargo:rustc-link-arg=delayimp.lib");
     }
 
+    // The bundle keeps libcef.so in bin/cef/, on every architecture. Nothing else tells the
+    // loader, which needs the answer before `main`.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/bin/cef");
+    }
+
     // Windows icon
     #[cfg(target_os = "windows")]
     {
