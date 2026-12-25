@@ -28,7 +28,7 @@ pub(crate) fn read_installed(path: &Path) -> Option<Manifest> {
 pub(crate) fn diff_removed(old: &Manifest, new: &Manifest, app_dir: &Path) -> Vec<String> {
     old.files
         .keys()
-        .filter(|p| !new.files.contains_key(p.as_str()) && is_safe_relative_path(p, app_dir))
+        .filter(|p| !new.ships(p) && is_safe_relative_path(p, app_dir))
         .cloned()
         .collect()
 }
