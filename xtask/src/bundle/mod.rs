@@ -23,6 +23,7 @@ pub(crate) fn bundle(flags: &[String]) -> Result<(), String> {
         "tidalunar"
     };
 
+    refuse_unknown(flags, &["--release", "--prebuilt-front"])?;
     let release = flags.iter().any(|f| f == "--release");
     let prebuilt_front = flags.iter().any(|f| f == "--prebuilt-front");
     let profile = if release { "release" } else { "dev" };
@@ -112,6 +113,7 @@ pub(crate) fn bundle(flags: &[String]) -> Result<(), String> {
 }
 
 pub(crate) fn build_updater(flags: &[String]) -> Result<(), String> {
+    refuse_unknown(flags, &["--release"])?;
     let release = flags.iter().any(|f| f == "--release");
     let project_root = project_root()?;
     let bundle_dir = project_root.join("dist");
@@ -146,6 +148,14 @@ pub(crate) fn build_updater(flags: &[String]) -> Result<(), String> {
     generate_manifest(&bundle_dir)?;
 
     Ok(())
+}
+
+/// An argument outside `known` is refused: a mistyped `--release` would build dev in silence.
+fn refuse_unknown(flags: &[String], known: &[&str]) -> Result<(), String> {
+    match flags.iter().find(|f| !known.contains(&f.as_str())) {
+        Some(other) => Err(format!("unknown argument: {other}")),
+        None => Ok(()),
+    }
 }
 
 fn strip_binaries(bundle_dir: &Path) -> Result<(), String> {

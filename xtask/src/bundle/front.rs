@@ -8,9 +8,16 @@ use crate::{front_files, run_in};
 /// which an IDE running cargo without a shell rc file still finds.
 fn resolve_bun() -> Result<PathBuf, String> {
     if let Some(explicit) = std::env::var_os("TIDALUNAR_BUN")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_file())
     {
+        // No fallback: another Bun would build the front unnoticed.
+        if !explicit.is_file() {
+            return Err(format!(
+                "TIDALUNAR_BUN is not a file: {}",
+                explicit.display()
+            ));
+        }
         return Ok(explicit);
     }
     if Command::new("bun").arg("--version").output().is_ok() {
