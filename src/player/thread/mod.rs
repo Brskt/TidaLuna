@@ -357,9 +357,10 @@ pub(super) struct PlayerThread<F> {
     exclusive_skip_track: Option<String>,
     // Volume sync (Windows session volume)
     #[cfg(target_os = "windows")]
-    com_guard: Option<crate::platform::volume_sync::ComGuard>,
-    #[cfg(target_os = "windows")]
     volume_sync: Option<crate::platform::volume_sync::VolumeSync>,
+    // After `volume_sync`: fields drop in this order, and COM must outlive the objects it made.
+    #[cfg(target_os = "windows")]
+    com_guard: Option<crate::platform::volume_sync::ComGuard>,
     #[cfg(target_os = "windows")]
     volume_rx: Option<mpsc::Receiver<crate::platform::volume_sync::SessionState>>,
     #[cfg(target_os = "windows")]
