@@ -105,7 +105,7 @@ Release build (optimized, strips debug symbols from CEF binaries):
 cargo xtask bundle --release
 ```
 
-The bundle is created in `dist/` with the executable, CEF files, the front in `frontend/`, and Bun runtime.
+The bundle is created in `dist/` (emptied first) with the executable, CEF files, the front in `frontend/`, and Bun runtime.
 
 The front is not compiled into the executable: `bun esbuild.config.ts` in `frontend/` builds it into `frontend/dist`, and `TIDALUNAR_FRONTEND_DIR=<absolute path to frontend/dist>` runs the app on it without rebuilding Rust. `cargo xtask bundle --prebuilt-front` packages an existing `frontend/dist` without running bun.
 

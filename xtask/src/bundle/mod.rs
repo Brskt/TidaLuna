@@ -42,70 +42,26 @@ pub(crate) fn bundle(flags: &[String]) -> Result<(), String> {
         .join(if release { "release" } else { "debug" });
     let bundle_dir = project_root.join("dist");
 
-    // 4. Ensure bundle directory exists (incremental - no full wipe)
-    fs::create_dir_all(&bundle_dir).map_err(|e| format!("failed to create dist/: {e}"))?;
-
-    // 4b. Pre-clean: delete files from previous manifest that won't be in the new build.
-    //     Runs BEFORE copying new files, keeping stale artifacts out of the output.
-    {
-        let old_manifest_path = bundle_dir.join("manifest.json");
-        if old_manifest_path.exists() {
-            let data = fs::read_to_string(&old_manifest_path).unwrap_or_default();
-            if let Some(old_files) = serde_json::from_str::<serde_json::Value>(&data)
-                .ok()
-                .and_then(|v| v.get("files")?.as_object().cloned())
-            {
-                // Known files in the new layout (anything outside these paths is stale).
-                // `bin/cef/` is absent here: it gets the stricter rule below.
-                let new_layout_prefixes: &[&str] = if cfg!(target_os = "macos") {
-                    &[] // macOS uses .app bundle, no flat layout
-                } else {
-                    &["bin/bun"]
-                };
-                let new_layout_roots: &[&str] = if cfg!(target_os = "macos") {
-                    &[]
-                } else {
-                    &[
-                        EXE_NAME,
-                        "updater.exe",
-                        "updater",
-                        "manifest.json",
-                        "archive.json",
-                    ]
-                };
-
-                let mut cleaned = 0u32;
-                const CEF_PREFIX: &str = "bin/cef/";
-                for old_path in old_files.keys() {
-                    // Everything under bin/cef/ comes from the CEF distribution; an entry
-                    // whose source is gone is one it no longer ships, be it a renamed library
-                    // or another platform's leftovers. The updater's manifest is built from
-                    // whatever survives this loop.
-                    let stale = match old_path.strip_prefix(CEF_PREFIX) {
-                        Some(rest) if !cfg!(target_os = "macos") => !cef_dir.join(rest).exists(),
-                        _ => {
-                            !new_layout_roots.iter().any(|r| old_path == *r)
-                                && !new_layout_prefixes.iter().any(|p| old_path.starts_with(p))
-                        }
-                    };
-                    if stale && fs::remove_file(bundle_dir.join(old_path)).is_ok() {
-                        cleaned += 1;
-                    }
-                }
-                // Remove empty dirs left behind
-                for old_path in old_files.keys() {
-                    if let Some(parent) = Path::new(old_path).parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        let _ = fs::remove_dir(bundle_dir.join(parent));
-                    }
-                }
-                if cleaned > 0 {
-                    println!("  Pre-cleaned {cleaned} stale files from previous layout");
-                }
+    // 4. Assembled from empty. A file left by another platform or an earlier build would be
+    //    hashed into the manifest and packaged.
+    if bundle_dir.exists() {
+        let in_the_way = |e: std::io::Error| format!("failed to empty dist/: {e}");
+        // The exe goes first: Windows refuses while the app runs, with dist/ still whole.
+        let old_exe = bundle_dir.join(EXE_NAME);
+        if old_exe.exists() {
+            fs::remove_file(old_exe).map_err(in_the_way)?;
+        }
+        // Its entries, not the folder (dist/ can be a link to another disk).
+        for entry in fs::read_dir(&bundle_dir).map_err(in_the_way)? {
+            let entry = entry.map_err(in_the_way)?;
+            if entry.file_type().map_err(in_the_way)?.is_dir() {
+                fs::remove_dir_all(entry.path()).map_err(in_the_way)?;
+            } else {
+                fs::remove_file(entry.path()).map_err(in_the_way)?;
             }
         }
     }
+    fs::create_dir_all(&bundle_dir).map_err(|e| format!("failed to create dist/: {e}"))?;
 
     // 5. Platform-specific bundling
     let bin_dir = bundle_dir.join("bin");
@@ -157,6 +113,12 @@ pub(crate) fn bundle(flags: &[String]) -> Result<(), String> {
 
 pub(crate) fn build_updater(flags: &[String]) -> Result<(), String> {
     let release = flags.iter().any(|f| f == "--release");
+    let project_root = project_root()?;
+    let bundle_dir = project_root.join("dist");
+    // `bundle` writes it last; without it, dist/ is empty or was left half filled.
+    if !bundle_dir.join("manifest.json").is_file() {
+        return Err("dist/manifest.json missing - run `cargo xtask bundle` first".into());
+    }
 
     let mut args = vec!["build", "--package", "updater"];
     if release {
@@ -164,11 +126,9 @@ pub(crate) fn build_updater(flags: &[String]) -> Result<(), String> {
     }
     run("cargo", &args)?;
 
-    let project_root = project_root()?;
     let target_dir = project_root
         .join("target")
         .join(if release { "release" } else { "debug" });
-    let bundle_dir = project_root.join("dist");
 
     let updater_name = if cfg!(target_os = "windows") {
         "updater.exe"
