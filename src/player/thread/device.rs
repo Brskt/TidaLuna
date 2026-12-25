@@ -353,7 +353,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             && self.cpal_stream.is_some()
             && self.current_output_name.is_some()
             && (self.current_output_name.as_deref() == Some(id.as_str())
-                || super::output::resolved_device_name(&id).as_deref()
+                || self.outputs.resolved_name(&id).as_deref()
                     == self.current_output_name.as_deref())
         {
             // Same physical device: no rebuild, even across an id-class flip. A System
@@ -814,6 +814,23 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.rebuild_pipeline_at(self.effective_position(), OpenBy::Request);
     }
 
+    /// A loss is told before the list that shows it: from the list alone, TIDAL moves the music to
+    /// the default output, playing.
+    pub(super) fn handle_devices_changed(&mut self) {
+        let devices = self.outputs.list();
+        let left = self
+            .cpal_stream
+            .as_ref()
+            .and_then(|open| open.stream.bound_to())
+            .is_some_and(|index| !self.outputs.holds(index));
+        if left {
+            self.report_device_lost();
+        } else {
+            (self.callback)(PlayerEvent::AudioDevices(devices));
+        }
+        self.reopen_lost_default_output();
+    }
+
     /// The output died under the stream. A System Default output then reopens unprompted, now
     /// on a default that exists or else on the next one to appear: the SDK's own pick of it is
     /// a no-op, and nobody waits on that answer.
@@ -832,6 +849,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.handle_pause();
         }
         (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::Disconnected));
+        // A server gone with the stream cannot say its output left, and TIDAL picks again the one
+        // it still sees listed.
+        if let Some(index) = self
+            .cpal_stream
+            .as_ref()
+            .and_then(|open| open.stream.bound_to())
+        {
+            self.outputs.forget(index);
+        }
         self.handle_get_audio_devices();
         self.cpal_stream = None;
         // After the drop, which joins cpal's thread: a late fault would report twice.
@@ -1008,13 +1034,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     pub(super) fn resolve_output_device(
         &mut self,
         by: OpenBy,
-    ) -> Result<cpal::Device, DeviceErrorKind> {
+    ) -> Result<super::output::OutputDevice, DeviceErrorKind> {
         // The request's class, found or not: a named pick that found nothing is no default.
         self.output_is_default = self
             .current_device_id
             .as_deref()
             .is_none_or(super::output::is_default_selector);
-        match super::output::resolve_device(self.current_device_id.as_deref()) {
+        match self.outputs.resolve(self.current_device_id.as_deref()) {
             Some(d) => {
                 self.current_output_name = super::output::output_device_name(&d);
                 Ok(d)
@@ -1028,8 +1054,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
-    pub(super) fn handle_get_audio_devices(&self) {
-        let devices = super::output::enumerate_audio_devices();
+    pub(super) fn handle_get_audio_devices(&mut self) {
+        let devices = self.outputs.list();
         (self.callback)(PlayerEvent::AudioDevices(devices));
     }
 }

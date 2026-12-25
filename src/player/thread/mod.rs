@@ -35,7 +35,8 @@ use super::wasapi;
 use wasapi::ExclusiveHandle;
 
 /// How often the loop polls with nothing to do, and how long the played count must hold before
-/// the drain check calls the ring empty: longer than a device buffer of the size asked for.
+/// the drain check calls the ring empty: longer than a device buffer of the size cpal is asked for.
+/// On the sound server, `OutputStream::held` can make that wait longer.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 
 /// How long an exclusive device is held with nothing playing before other apps get it back. A
@@ -127,7 +128,7 @@ enum DecodeEvent {
 
 /// The shared stream with what it plays on, dropped together: the identity cannot outlive it.
 struct OpenStream {
-    stream: cpal::Stream,
+    stream: output::OutputStream,
     /// What the session sync binds; `None` when the endpoint could not be read (software gain).
     #[cfg(target_os = "windows")]
     output: Option<crate::platform::volume_sync::OpenOutput>,
@@ -138,6 +139,7 @@ pub(super) struct PlayerThread<F> {
     callback: F,
     // Audio output
     cpal_stream: Option<OpenStream>,
+    outputs: output::Outputs,
     volume: Arc<AtomicU32>, // f32 bits stored as u32
     // The app's volume (f32 bits), only written by own_level, seeded with a restored level or
     // 1.0. What a switch seeds the exclusive/ASIO digital gain from, never a live
@@ -435,6 +437,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             cmd_rx,
             callback,
             cpal_stream: None,
+            outputs: Default::default(),
             volume: Arc::new(AtomicU32::new(f32::to_bits(gain))),
             #[cfg(target_os = "windows")]
             last_volume: Arc::new(AtomicU32::new(f32::to_bits(gain))),
@@ -777,10 +780,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     self.handle_get_audio_devices();
                 }
             }
-            PlayerCommand::DevicesChanged => {
-                self.handle_get_audio_devices();
-                self.reopen_lost_default_output();
-            }
+            PlayerCommand::DevicesChanged => self.handle_devices_changed(),
             #[cfg(target_os = "windows")]
             PlayerCommand::DefaultOutputChanged => {
                 self.reopen_lost_default_output();

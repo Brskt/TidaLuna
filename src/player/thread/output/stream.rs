@@ -1,11 +1,16 @@
 use super::super::seek_epoch::SeekEpoch;
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use super::mixer::{CrossfadeLink, OutputGain, build_cpal_callback};
 use super::{STREAM_ERR_DEFAULT_GONE, STREAM_ERR_DEVICE_LOST, STREAM_ERR_UNKNOWN};
+#[cfg(target_os = "linux")]
+use crate::player::pulse;
 use crate::player::{AudioDevice, DeviceErrorKind};
+
+/// What the ring between the decoder and the output holds.
+const RING_SECS: usize = 2;
 
 /// What a cpal stream error says about the output it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,36 +104,6 @@ fn without_cpal_panic<T>(failed: T, read: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or(failed)
 }
 
-pub(in crate::player::thread) fn enumerate_audio_devices() -> Vec<AudioDevice> {
-    let host = cpal::default_host();
-    let mut devices = vec![AudioDevice {
-        controllable_volume: true,
-        id: "default".to_string(),
-        name: "System Default".to_string(),
-        r#type: Some("systemDefault".to_string()),
-    }];
-
-    let names = without_cpal_panic(None, || {
-        let outputs = host.output_devices().ok()?;
-        Some(
-            outputs
-                .filter_map(|device| device.description().ok())
-                .map(|desc| desc.name().to_string())
-                .collect::<Vec<_>>(),
-        )
-    });
-    for name in names.into_iter().flatten() {
-        devices.push(AudioDevice {
-            controllable_volume: true,
-            id: name.clone(),
-            name,
-            r#type: None,
-        });
-    }
-
-    devices
-}
-
 /// True when `id` selects the OS default device rather than a specific one:
 /// `"default"` (the device-list entry) and `"auto"` (selectSystemDevice) are aliases.
 pub(crate) fn is_default_selector(id: &str) -> bool {
@@ -152,16 +127,187 @@ pub(in crate::player) fn find_output_device(device_id: &str) -> Option<cpal::Dev
     })
 }
 
-pub(in crate::player::thread) fn output_device_name(device: &cpal::Device) -> Option<String> {
+/// What the outputs are listed and picked from. On Linux it remembers what the server listed.
+#[derive(Default)]
+pub(in crate::player::thread) struct Outputs {
+    #[cfg(target_os = "linux")]
+    pub(in crate::player::thread) server: pulse::Directory,
+}
+
+impl Outputs {
+    pub(in crate::player::thread) fn list(&mut self) -> Vec<AudioDevice> {
+        let mut devices = vec![AudioDevice {
+            controllable_volume: true,
+            id: "default".to_string(),
+            name: "System Default".to_string(),
+            r#type: Some("systemDefault".to_string()),
+        }];
+
+        #[cfg(target_os = "linux")]
+        if let Some(sinks) = self.server.sinks() {
+            devices.extend(sinks.iter().map(|sink| AudioDevice {
+                controllable_volume: true,
+                id: sink.name.clone(),
+                name: sink.label.clone(),
+                r#type: None,
+            }));
+            return devices;
+        }
+
+        let host = cpal::default_host();
+        let names = without_cpal_panic(None, || {
+            let outputs = host.output_devices().ok()?;
+            Some(
+                outputs
+                    .filter_map(|device| device.description().ok())
+                    .map(|desc| desc.name().to_string())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        for name in names.into_iter().flatten() {
+            devices.push(AudioDevice {
+                controllable_volume: true,
+                id: name.clone(),
+                name,
+                r#type: None,
+            });
+        }
+
+        devices
+    }
+
+    pub(in crate::player::thread) fn resolve(
+        &mut self,
+        device_id: Option<&str>,
+    ) -> Option<OutputDevice> {
+        #[cfg(target_os = "linux")]
+        if let Some(sinks) = self.server.sinks() {
+            return pick_device(
+                device_id,
+                |id| server_output(sinks, id),
+                || Some(OutputDevice::Server(None)),
+            );
+        }
+        pick_device(device_id, find_output_device, || {
+            cpal::default_host().default_output_device()
+        })
+        .map(OutputDevice::Cpal)
+    }
+
+    // Concrete name a request id resolves to: the guard compares physical
+    // identity, not the raw (aliasable) request string.
+    pub(in crate::player::thread) fn resolved_name(&mut self, device_id: &str) -> Option<String> {
+        output_device_name(&self.resolve(Some(device_id))?)
+    }
+
+    /// Whether the last list holds the output of this index; only the server's have one.
+    pub(in crate::player::thread) fn holds(&self, index: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.server.holds(index)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = index;
+            true
+        }
+    }
+
+    /// Takes the output of a stream that died off the last list.
+    pub(in crate::player::thread) fn forget(&mut self, index: u32) {
+        #[cfg(target_os = "linux")]
+        self.server.forget(index);
+        #[cfg(not(target_os = "linux"))]
+        let _ = index;
+    }
+}
+
+/// What a stream is opened on.
+pub(in crate::player::thread) enum OutputDevice {
+    Cpal(cpal::Device),
+    /// An output of the sound server; `None` is its default, which the server moves the stream
+    /// along with.
+    #[cfg(target_os = "linux")]
+    Server(Option<pulse::Sink>),
+}
+
+pub(in crate::player::thread) enum OutputStream {
+    Cpal(cpal::Stream),
+    #[cfg(target_os = "linux")]
+    Server(pulse::Playback),
+}
+
+impl OutputStream {
+    pub(in crate::player::thread) fn play(&self) -> Result<(), cpal::Error> {
+        match self {
+            Self::Cpal(stream) => stream.play(),
+            #[cfg(target_os = "linux")]
+            Self::Server(stream) => {
+                stream.play();
+                Ok(())
+            }
+        }
+    }
+
+    pub(in crate::player::thread) fn pause(&self) -> Result<(), cpal::Error> {
+        match self {
+            Self::Cpal(stream) => stream.pause(),
+            #[cfg(target_os = "linux")]
+            Self::Server(stream) => {
+                stream.pause();
+                Ok(())
+            }
+        }
+    }
+
+    /// How long a sample handed over may still be on the server's side. Not read from a cpal
+    /// stream: zero there, and the drain check waits `IDLE_POLL` alone.
+    pub(in crate::player::thread) fn held(&self) -> std::time::Duration {
+        match self {
+            Self::Cpal(_) => std::time::Duration::ZERO,
+            #[cfg(target_os = "linux")]
+            Self::Server(stream) => stream.held(),
+        }
+    }
+
+    /// The index of the named output it plays on. PipeWire keeps such a stream open and silent once
+    /// the output goes, and reports nothing; cpal reports the loss itself.
+    pub(in crate::player::thread) fn bound_to(&self) -> Option<u32> {
+        match self {
+            Self::Cpal(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Server(stream) => stream.sink(),
+        }
+    }
+}
+
+pub(in crate::player::thread) fn output_device_name(device: &OutputDevice) -> Option<String> {
+    match device {
+        OutputDevice::Cpal(device) => cpal_device_name(device),
+        // Never the default's own output: a stream opened there by name stays there.
+        #[cfg(target_os = "linux")]
+        OutputDevice::Server(sink) => Some(
+            sink.as_ref()
+                .map_or_else(|| "default".to_string(), |sink| sink.name.clone()),
+        ),
+    }
+}
+
+fn cpal_device_name(device: &cpal::Device) -> Option<String> {
     without_cpal_panic(None, || {
         device.description().ok().map(|d| d.name().to_string())
     })
 }
 
-pub(in crate::player::thread) fn resolve_device(device_id: Option<&str>) -> Option<cpal::Device> {
-    pick_device(device_id, find_output_device, || {
-        cpal::default_host().default_output_device()
-    })
+#[cfg(target_os = "linux")]
+fn server_output(sinks: &[pulse::Sink], device_id: &str) -> Option<OutputDevice> {
+    if is_default_selector(device_id) {
+        return Some(OutputDevice::Server(None));
+    }
+    sinks
+        .iter()
+        .find(|sink| sink.name == device_id)
+        .map(|sink| OutputDevice::Server(Some(sink.clone())))
 }
 
 /// The device a request opens: the OS default when nothing was asked, never in place of a named
@@ -177,14 +323,8 @@ pub(in crate::player::thread) fn pick_device<D>(
     }
 }
 
-// Concrete name a request id resolves to: the guard compares physical
-// identity, not the raw (aliasable) request string.
-pub(in crate::player::thread) fn resolved_device_name(device_id: &str) -> Option<String> {
-    output_device_name(&resolve_device(Some(device_id))?)
-}
-
 pub(in crate::player::thread) struct OpenedStream {
-    pub stream: cpal::Stream,
+    pub stream: OutputStream,
     pub producer: rtrb::Producer<f32>,
     pub rate: u32,
     pub channels: u16,
@@ -238,7 +378,7 @@ fn open_with_config(
     stream_error: &Arc<AtomicU8>,
     played_samples: &Arc<AtomicU64>,
 ) -> Result<OpenedStream, cpal::Error> {
-    let ring_size = config.sample_rate as usize * config.channels as usize * 2;
+    let ring_size = config.sample_rate as usize * config.channels as usize * RING_SECS;
     let (producer, consumer) = rtrb::RingBuffer::new(ring_size);
 
     let xfade = CrossfadeLink::new();
@@ -273,7 +413,7 @@ fn open_with_config(
         None,
     )?;
     Ok(OpenedStream {
-        stream,
+        stream: OutputStream::Cpal(stream),
         producer,
         rate: config.sample_rate,
         channels: config.channels,
@@ -291,9 +431,9 @@ fn open_with_config(
 ///
 /// True where the device's reported default IS the rate the audio server runs: WASAPI shared
 /// mode returns the endpoint's mix format, CoreAudio the device's live stream format. False on
-/// Linux, where cpal reaches the device through pipewire-alsa's `default` PCM, whose hardcoded
-/// [1, 384000] range is unrelated to the graph's clock and resolves to 48000: aiming at that
-/// would stack our conversion on PipeWire's instead of replacing it.
+/// Linux, where the sound server moves its own clock to a stream's rate when set up to, and
+/// where the ALSA fallback reports a rate unrelated to that clock: aiming at either would stack
+/// our conversion on the server's instead of replacing it.
 pub(crate) const ENGINE_RATE_IS_PINNED: bool =
     cfg!(any(target_os = "windows", target_os = "macos"));
 
@@ -311,14 +451,99 @@ fn attempt_order(source: (u32, u16), device_default: (u32, u16), pinned: bool) -
 
 /// A named device gone between its lookup and this open reaches the same cpal panics.
 pub(in crate::player::thread) fn open_output_stream(
-    device: &cpal::Device,
+    device: &OutputDevice,
     source_rate: u32,
     source_channels: u16,
     gain: &OutputGain,
 ) -> Result<OpenedStream, OpenFailure> {
-    without_cpal_panic(Err(OpenFailure::Other), || {
-        open_on_device(device, source_rate, source_channels, gain)
+    match device {
+        OutputDevice::Cpal(device) => without_cpal_panic(Err(OpenFailure::Other), || {
+            open_on_device(device, source_rate, source_channels, gain)
+        }),
+        #[cfg(target_os = "linux")]
+        OutputDevice::Server(sink) => {
+            open_on_server(sink.as_ref(), source_rate, source_channels, gain)
+        }
+    }
+}
+
+/// Always at the source's own format: the server converts what its output does not take.
+#[cfg(target_os = "linux")]
+fn open_on_server(
+    sink: Option<&pulse::Sink>,
+    rate: u32,
+    channels: u16,
+    gain: &OutputGain,
+) -> Result<OpenedStream, OpenFailure> {
+    let output = sink.map_or("the server's default", |sink| sink.name.as_str());
+    let server = pulse::Server::connect(pulse::PLAYS).ok_or(OpenFailure::Gone)?;
+    let epoch = Arc::new(SeekEpoch::default());
+    let muted = Arc::new(AtomicBool::new(false));
+    let mute_ack = Arc::new(AtomicBool::new(false));
+    let stream_error = Arc::new(AtomicU8::new(0));
+    let played_samples = Arc::new(AtomicU64::new(0));
+    let xfade = CrossfadeLink::new();
+    let (producer, consumer) =
+        rtrb::RingBuffer::new(rate as usize * usize::from(channels) * RING_SECS);
+    let mut fill = build_cpal_callback(
+        consumer,
+        gain.clone(),
+        epoch.clone(),
+        muted.clone(),
+        mute_ack.clone(),
+        played_samples.clone(),
+        xfade.clone(),
+    );
+    // The mixer keeps cpal's signature and reads nothing of it.
+    let unread = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+        callback: cpal::StreamInstant::ZERO,
+        playback: cpal::StreamInstant::ZERO,
+    });
+    let err_flag = stream_error.clone();
+    let stream = pulse::Playback::open(
+        server,
+        sink,
+        rate,
+        channels,
+        move |data| fill(data, &unread),
+        move |reason| {
+            crate::vprintln!("[PULSE]  Stream lost: {reason}");
+            record_stream_fault(&err_flag, StreamFault::Lost);
+        },
+    )
+    .map_err(|e| {
+        crate::vprintln!("[ERROR]  Failed to open a stream on {output}: {e}");
+        classify_server_error(&e)
+    })?;
+    crate::vprintln!("[PULSE]  Opened on {output}: {rate}Hz/{channels}ch");
+    Ok(OpenedStream {
+        stream: OutputStream::Server(stream),
+        producer,
+        rate,
+        channels,
+        epoch,
+        muted,
+        mute_ack,
+        stream_error,
+        played_samples,
+        xfade,
     })
+}
+
+/// Read a failed open from the server's answer.
+#[cfg(target_os = "linux")]
+fn classify_server_error(error: &pulseaudio::protocol::ProtocolError) -> OpenFailure {
+    use pulseaudio::protocol::{ProtocolError, PulseError};
+    match error {
+        ProtocolError::ServerError(PulseError::NoEntity) | ProtocolError::Io(_) => {
+            OpenFailure::Gone
+        }
+        ProtocolError::ServerError(PulseError::Invalid | PulseError::NotSupported) => {
+            OpenFailure::Format
+        }
+        ProtocolError::ServerError(PulseError::Busy) => OpenFailure::Busy,
+        _ => OpenFailure::Other,
+    }
 }
 
 fn open_on_device(
@@ -333,7 +558,7 @@ fn open_on_device(
     let stream_error = Arc::new(AtomicU8::new(0));
     let played_samples = Arc::new(AtomicU64::new(0));
 
-    let dev_name = output_device_name(device).unwrap_or_else(|| "<unknown>".to_string());
+    let dev_name = cpal_device_name(device).unwrap_or_else(|| "<unknown>".to_string());
     crate::vprintln!("[CPAL]   Device: {}", dev_name);
 
     // Read late, never cached: on macOS the device's nominal rate is a shared, mutable

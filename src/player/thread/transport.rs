@@ -4,8 +4,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 
-use cpal::traits::StreamTrait;
-
 #[cfg(target_os = "windows")]
 use crate::player::asio::host::AsioCommand;
 #[cfg(target_os = "windows")]

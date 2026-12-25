@@ -36,6 +36,45 @@ fn a_failed_automatic_reopen_stays_armed_and_silent() {
     );
 }
 
+/// Hearing the list before the loss, TIDAL moves the music to the speakers, playing. An output
+/// made again under the same name is another one: the old stream stays silent for ever.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_output_gone_from_the_last_list_is_a_loss_told_before_it() {
+    use crate::player::DeviceErrorKind;
+    use crate::player::pulse::tests::{open, sink_of};
+    use crate::player::thread::{OpenStream, output::OutputStream};
+    let (playback, _desk, _lost) = open(Some("headphones"), 0);
+    let mut h = harness();
+    // No server answers a unit test: this list stays the last one.
+    let made_again = sink_of(2, "headphones");
+    h.player.outputs.server.hear(Some(vec![made_again]));
+    h.player.cpal_stream = Some(OpenStream {
+        stream: OutputStream::Server(playback),
+    });
+
+    h.player.handle_devices_changed();
+
+    let events = h.events.lock().unwrap();
+    let told = |found: fn(&PlayerEvent) -> bool| events.iter().position(found);
+    let lost = told(|e| matches!(e, PlayerEvent::DeviceError(DeviceErrorKind::Disconnected)));
+    let listed = told(|e| matches!(e, PlayerEvent::AudioDevices(_)));
+    assert!(lost.is_some() && lost < listed, "{events:?}");
+}
+
+/// A card opened while the server restarts would be busy on the server's return.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_whose_server_listed_opens_no_card() {
+    use crate::player::thread::output::OutputDevice;
+    let mut h = harness();
+    h.player.outputs.server.hear(Some(Vec::new()));
+
+    let device = h.player.resolve_output_device(super::OpenBy::Request);
+
+    assert!(matches!(device, Ok(OutputDevice::Server(None))));
+}
+
 /// The official engine re-inits on a default that appears after the last one went away. Ours
 /// reopens only that output: never beside an exclusive or ASIO backend, under a
 /// load, for a dead page, or while a Play waits on the SDK's answer to its NPD05.

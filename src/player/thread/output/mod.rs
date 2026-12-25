@@ -10,8 +10,8 @@ pub(super) use resample::AudioPipeline;
 pub(in crate::player) use stream::find_output_device;
 pub(crate) use stream::is_default_selector;
 pub(super) use stream::{
-    ENGINE_RATE_IS_PINNED, default_output_exists, enumerate_audio_devices, open_output_stream,
-    output_device_name, resolve_device, resolved_device_name,
+    ENGINE_RATE_IS_PINNED, OutputDevice, OutputStream, Outputs, default_output_exists,
+    open_output_stream, output_device_name,
 };
 
 /// `cpal_stream_error` signal codes: the cpal error callback (audio thread) records one,

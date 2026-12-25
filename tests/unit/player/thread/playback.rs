@@ -41,6 +41,29 @@ fn a_pause_does_not_count_toward_the_drain() {
     );
 }
 
+/// Dropping the stream drops what its server still holds of the track.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_track_ends_only_once_its_server_has_played_it() {
+    use crate::player::pulse::tests::open;
+    use crate::player::thread::{OpenStream, output::OutputStream};
+    for (latency_usec, ended) in [(75_000, true), (2_000_000, false)] {
+        let (playback, _desk, _lost) = open(None, latency_usec);
+        let mut h = harness();
+        h.player.cpal_stream = Some(OpenStream {
+            stream: OutputStream::Server(playback),
+        });
+        h.player.pending_complete = true;
+        h.player.played_samples.store(1_000, Relaxed);
+        // The count has stood for a second.
+        held_count(&mut h.player, 1_000);
+
+        h.player.poll_playback();
+
+        assert_eq!(!h.player.has_track, ended, "latency {latency_usec} us");
+    }
+}
+
 /// The decoder took the first seek and refused the second: the position follows the first.
 #[test]
 fn a_superseded_seek_the_decoder_took_still_rebases_the_position() {

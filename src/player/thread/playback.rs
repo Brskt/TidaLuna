@@ -6,18 +6,18 @@ use super::{DecodeCommand, DecodeEvent, IDLE_POLL, PlayerThread};
 use crate::player::{DeviceErrorKind, MediaErrorCode, PlaybackState, PlayerEvent, format_ms};
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The played count the drain check follows, and when it first read it.
 #[derive(Default)]
 pub(super) struct DrainWatch(Option<(u64, Instant)>);
 
 impl DrainWatch {
-    /// Whether `played` has held for an idle poll. Commands wake the loop at any time: two equal
+    /// Whether `played` has held for `wait`. Commands wake the loop at any time: two equal
     /// reads alone do not show that a device buffer came and went between them.
-    pub(super) fn held(&mut self, played: u64, now: Instant) -> bool {
+    pub(super) fn held(&mut self, played: u64, now: Instant, wait: Duration) -> bool {
         match self.0 {
-            Some((count, since)) if count == played => now.duration_since(since) >= IDLE_POLL,
+            Some((count, since)) if count == played => now.duration_since(since) >= wait,
             _ => {
                 self.0 = Some((played, now));
                 false
@@ -565,7 +565,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // asked for another position: the track is not over.
         if self.pending_complete && !self.seeking {
             let played = self.played_samples.load(Relaxed);
-            let drained = played > 0 && self.drain_watch.held(played, Instant::now());
+            // Dropping the stream drops what its server still holds of the track.
+            let wait = self
+                .cpal_stream
+                .as_ref()
+                .map_or(IDLE_POLL, |open| open.stream.held().max(IDLE_POLL));
+            let drained = played > 0 && self.drain_watch.held(played, Instant::now(), wait);
             // A fade in flight owns this transition, and this counter cannot describe it:
             // `fade_pos` advances on the callback's own clock while `played_samples`
             // advances only by what the outgoing ring supplied. One underrun parts them for

@@ -58,11 +58,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// the device's endpoint id. A default stream's id is a snapshot of the default Windows then
     /// moves it away from, so it is never recorded.
     #[cfg(target_os = "windows")]
-    pub(super) fn open_output(&self, device: &cpal::Device) -> Option<OpenOutput> {
+    pub(super) fn open_output(&self, device: &super::output::OutputDevice) -> Option<OpenOutput> {
         use cpal::traits::DeviceTrait;
         if self.output_is_default {
             return Some(OpenOutput::SystemDefault);
         }
+        let super::output::OutputDevice::Cpal(device) = device;
         device.id().ok().map(|id| OpenOutput::Endpoint(id.1))
     }
 
