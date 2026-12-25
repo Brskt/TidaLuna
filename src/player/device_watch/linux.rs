@@ -6,20 +6,32 @@ use std::thread::JoinHandle;
 
 use super::{Change, Signal};
 
-/// ALSA, the host cpal lists from, names each card by a `controlC<n>` node in `/dev/snd`: a card
-/// added or removed creates or deletes exactly one.
+/// ALSA, which cpal lists from until a sound server has listed, names each card by a
+/// `controlC<n>` node in `/dev/snd`: a card added or removed creates or deletes exactly one.
 const CARD_NODE: &[u8] = b"controlC";
 /// `/dev/snd` lives from ALSA's first node to its last: its parent is what always stays watched.
 const SND: &[u8] = b"snd";
 
+/// The two sources the list can come from: the sound server, and ALSA's cards without one.
+pub(crate) struct Watches {
+    _server: super::server::Watch,
+    /// `None` where they cannot be watched: the server's watch does not depend on them.
+    _cards: Option<Watch>,
+}
+
 /// Watching stops when this drops: closing the pipe's write end wakes the thread.
-pub(crate) struct Watch {
+struct Watch {
     wake: Option<OwnedFd>,
     thread: Option<JoinHandle<()>>,
 }
 
-pub(crate) fn start(signal: Signal) -> Result<Watch, String> {
-    start_at(Path::new("/dev"), signal)
+pub(crate) fn start(signal: Signal) -> Result<Watches, String> {
+    Ok(Watches {
+        _server: super::server::start(signal.clone())?,
+        _cards: start_at(Path::new("/dev"), signal)
+            .inspect_err(|e| crate::verr!("[AUDIO]  Sound cards are not watched: {e}"))
+            .ok(),
+    })
 }
 
 /// `parent` stands for `/dev`, which a test replaces with a directory of its own.

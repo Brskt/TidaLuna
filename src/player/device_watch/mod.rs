@@ -6,11 +6,13 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod server;
 #[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Watch as DeviceWatch, start};
+pub(crate) use linux::{Watches as DeviceWatch, start};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{Watch as DeviceWatch, start};
 #[cfg(target_os = "windows")]
