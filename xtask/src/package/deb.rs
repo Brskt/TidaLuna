@@ -45,8 +45,20 @@ pub(super) fn package_linux_deb(arch: &str) -> Result<(), String> {
     let installer_deb = project_root.join("installer").join("linux").join("deb");
     let control_template = fs::read_to_string(installer_deb.join("control.in"))
         .map_err(|e| format!("read control.in: {e}"))?;
-    let control = render_template(&control_template, &[("VERSION", &version), ("ARCH", arch)])
-        .map_err(|e| format!("control.in: {e}"))?;
+    // dpkg sorts `~` before the end of a version: 0.1.0.0~alpha~dev.2 < 0.1.0.0~alpha < 0.1.0.0.
+    // The added `.0` sorts them all above the 0.1.0-alpha.dev.1 form of earlier packages.
+    let deb_version = match version.split_once('-') {
+        Some((base, pre)) => format!(
+            "{base}.0~{}",
+            pre.replace('-', "~").replace(".dev.", "~dev.")
+        ),
+        None => format!("{version}.0"),
+    };
+    let control = render_template(
+        &control_template,
+        &[("VERSION", &deb_version), ("ARCH", arch)],
+    )
+    .map_err(|e| format!("control.in: {e}"))?;
     fs::write(debian_dir.join("control"), control).map_err(|e| e.to_string())?;
 
     for script in ["postinst", "postrm"] {
