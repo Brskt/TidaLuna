@@ -114,9 +114,10 @@ fn stamped_seq(event: &BridgeEvent) -> Option<u32> {
         | BridgeEvent::PlaybackCompleted { from, .. }
         | BridgeEvent::PlaybackError { from, .. }
         | BridgeEvent::DurationMeasured { from, .. } => Some(from.seq),
-        BridgeEvent::LocalLoad(_) | BridgeEvent::ModeToggle(_) | BridgeEvent::EndCast { .. } => {
-            None
-        }
+        BridgeEvent::LocalLoad(_)
+        | BridgeEvent::ModeToggle(_)
+        | BridgeEvent::EndCast { .. }
+        | BridgeEvent::PlayAbandoned { .. } => None,
     }
 }
 

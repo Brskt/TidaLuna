@@ -187,6 +187,9 @@ pub(super) struct PlayerThread<F> {
     // one until a load or a re-assert names a track again. Set by `handle_orphan`, which also
     // withdraws `resume_on_reassert`, cleared by `handle_load` and the re-assert.
     orphaned: bool,
+    // Set by `PlayerCommand::Abandon`, cleared by the next load. Read only while the cast owns
+    // the track: handed back, the track is this host's to resume.
+    abandoned: bool,
     // A play that arrived before the track finished loading, tagged with the load
     // generation it was meant for. Applied once that load reaches the
     // ready state: a play racing ahead of the async load is not dropped, and
@@ -463,6 +466,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             has_track: false,
             resume_on_reassert: false,
             orphaned: false,
+            abandoned: false,
             pending_play: None,
             loading_gen: None,
             stopped_gen: None,
@@ -782,6 +786,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.stop_as(owners, |thread| thread.handle_release(event_seq));
             }
             PlayerCommand::Orphan => self.handle_orphan(),
+            PlayerCommand::Abandon => self.abandoned = true,
             PlayerCommand::Seek(time) => self.handle_seek(time),
             PlayerCommand::SetVolume(vol) => self.handle_set_volume(vol),
             PlayerCommand::GetAudioDevices => {

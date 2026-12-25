@@ -74,6 +74,11 @@ pub(crate) enum BridgeEvent {
     EndCast {
         id: u64,
     },
+    /// A Play on this host, on a track the controller stopped. `load_gen`: the player's
+    /// generation then, which a later stop or load outdates.
+    PlayAbandoned {
+        load_gen: u32,
+    },
 }
 
 impl BridgeEvent {
@@ -89,6 +94,7 @@ impl BridgeEvent {
             Self::LocalLoad(_) => "LocalLoad",
             Self::ModeToggle(_) => "ModeToggle",
             Self::EndCast { .. } => "EndCast",
+            Self::PlayAbandoned { .. } => "PlayAbandoned",
         }
     }
 }
@@ -210,6 +216,13 @@ impl SpeakerBridge {
             let _ = state.player.stop(crate::player::StopScope::As(
                 crate::player::LoadOrigin::Connect,
             ));
+        });
+    }
+
+    /// The controller stopped its track: a Play on this host asks the receiver to load it again.
+    pub fn abandon(&self) {
+        with_state(|state| {
+            let _ = state.player.abandon();
         });
     }
 

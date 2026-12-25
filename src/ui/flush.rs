@@ -287,6 +287,8 @@ pub(crate) fn handle_player_event(event: PlayerEvent, owner: crate::player::Load
                     .pending_player_events
                     .push(PlayerBridgeEvent::version(v));
             }
+            // For the receiver alone, which `bridge::forward` already told.
+            PlayerEvent::PlayAbandoned { .. } => {}
             PlayerEvent::PlayUnanswered => {
                 state
                     .pending_player_events

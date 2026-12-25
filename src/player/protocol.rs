@@ -179,6 +179,10 @@ pub enum PlayerEvent {
     CrossfadePromoted(u32, Option<String>),
     /// A Play after a stop had no track to resume and no source to reload. Only the page is told.
     PlayUnanswered,
+    /// A Play on a track the controller stopped: the receiver alone is told, to load it again.
+    PlayAbandoned {
+        load_gen: u32,
+    },
     AudioDevices(Vec<AudioDevice>),
     DeviceError(DeviceErrorKind),
     MediaFormat {
@@ -282,6 +286,9 @@ pub(super) enum PlayerCommand {
     /// The page that loaded the track just stopped is gone (`StopScope::orphans`): until a load
     /// names a track again, the retained one is nobody's to resume.
     Orphan,
+    /// The controller stopped its track: until the next load, or the cast handing the player
+    /// back, no Play resumes it here.
+    Abandon,
     Seek(f64),
     SetVolume(Volume),
     /// The page asked for the device list: `DeviceRequests::list` says whether it still wants one.

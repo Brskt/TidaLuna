@@ -168,6 +168,23 @@ fn preparing_the_casts_first_track() -> (PlaybackController, Outbox) {
     (controller, notices)
 }
 
+/// A Stop on this host bars a load under way: no `Ready` and no error follow it.
+#[test]
+fn a_stop_heard_under_a_load_settles_the_controller_to_stopped() {
+    let (mut controller, notices) = preparing_the_casts_first_track();
+
+    controller.on_status_updated(
+        PlayerState::Idle,
+        EventStamp {
+            engine_gen: 1,
+            seq: 11,
+        },
+    );
+
+    assert_eq!(controller.state, PbState::Stopped);
+    assert!(!notices.take().is_empty(), "the phone was left loading");
+}
+
 /// The listener's own track can end while the cast's first track is fetched, its last events
 /// forwarded after the cast took the player. Taken as the cast's, that end skipped the cast's
 /// first track, or with nothing after it left the controller `Completed` under a track that

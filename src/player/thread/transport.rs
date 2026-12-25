@@ -177,6 +177,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             crate::vprintln!("[PLAY]   ignored: the page that loaded this track is gone");
             return;
         }
+        if self.abandoned && self.event_owner.get() == crate::player::LoadOrigin::Connect {
+            crate::vprintln!("[PLAY]   the controller stopped this track: asking to load it again");
+            (self.callback)(PlayerEvent::PlayAbandoned {
+                load_gen: crate::player::current_gen(),
+            });
+            return;
+        }
         self.allow_startup_auto_resume = false;
         // Resuming cancels a pending real-stop device release (the user came back).
         #[cfg(target_os = "windows")]

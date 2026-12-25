@@ -293,6 +293,9 @@ fn route(event: &PlayerEvent, from: impl Fn(u32) -> EventStamp) -> Route {
         PlayerEvent::ReplayRequest { .. } => None,
         // Meant for this host's page alone.
         PlayerEvent::PlayUnanswered => None,
+        PlayerEvent::PlayAbandoned { load_gen } => Some(BridgeEvent::PlayAbandoned {
+            load_gen: *load_gen,
+        }),
         // The recoverable kinds re-arm playback and announce themselves through the
         // `StateChange` that follows. `FormatNotSupported` does not, and whether the
         // controller should hear that one is a question this arm does not answer.

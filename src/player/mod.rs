@@ -322,6 +322,11 @@ impl Player {
         ))
     }
 
+    /// See [`PlayerCommand::Abandon`].
+    pub fn abandon(&self) -> anyhow::Result<()> {
+        self.send_cmd(PlayerCommand::Abandon)
+    }
+
     pub fn seek(&self, time: f64) -> anyhow::Result<()> {
         self.send_cmd(PlayerCommand::Seek(time))
     }

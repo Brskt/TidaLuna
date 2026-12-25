@@ -610,6 +610,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // racing an IPC load) must not regress loading_gen past a newer load/stop.
         if generation == current_gen() {
             self.stopped_gen = None;
+            self.abandoned = false;
             self.loading_gen = Some(generation);
             self.awaited_load = Some(AwaitedLoad {
                 generation,

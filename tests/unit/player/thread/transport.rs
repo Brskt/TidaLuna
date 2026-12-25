@@ -832,6 +832,40 @@ fn the_page_that_follows_finds_the_retained_track_stopped_not_to_be_resumed() {
     assert!(!h.player.resume_on_reassert);
 }
 
+/// Resumed on this host, the track played under a controller that reported `IDLE` and took no
+/// pause.
+#[tokio::test]
+async fn a_play_on_a_track_the_controller_stopped_asks_the_receiver_for_it() {
+    use crate::player::LoadOrigin::{Connect, Local};
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let mut h = harness();
+    h.player
+        .handle_command(PlayerCommand::Stop(1, local_stop()));
+    h.player.handle_command(PlayerCommand::Abandon);
+    h.player.event_owner.set(Connect);
+
+    h.player.handle_play();
+    assert!(!h.player.is_playing, "the cast's stopped track was resumed");
+    assert!(
+        matches!(
+            h.events.lock().unwrap().last(),
+            Some(PlayerEvent::PlayAbandoned { .. })
+        ),
+        "the Play was lost"
+    );
+
+    h.player.event_owner.set(Local);
+    h.player.handle_play();
+    assert!(h.player.is_playing, "handed back, the track stayed barred");
+
+    h.player.event_owner.set(Connect);
+    h.player.is_playing = false;
+    let next = crate::player::begin_load(Connect);
+    h.player.handle_load_started(next);
+    h.player.handle_play();
+    assert!(h.player.is_playing, "the next load left the track barred");
+}
+
 /// A clip plays through Chromium: the track must let its device go at once.
 #[test]
 fn release_frees_the_track_and_emits_stopped() {

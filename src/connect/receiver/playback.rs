@@ -121,6 +121,10 @@ impl PlaybackController {
         self.last_progress_ms
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.state == PbState::Stopped
+    }
+
     /// Whether a player event belongs to the load this controller handed the player last.
     fn hears(&self, from: EventStamp) -> bool {
         from.is_from(self.engine_gen, self.load_seq)
@@ -181,6 +185,10 @@ impl PlaybackController {
         crate::connect::bridge::ENGINE_GEN
             .store(self.engine_gen, std::sync::atomic::Ordering::Relaxed);
         self.bridge.stop();
+        // With no load handed to the player, what it holds is this host's own.
+        if self.load_seq != 0 {
+            self.bridge.abandon();
+        }
         self.current_media = None;
         self.notify_player_status();
     }
@@ -212,6 +220,7 @@ impl PlaybackController {
         crate::connect::bridge::ENGINE_GEN
             .store(self.engine_gen, std::sync::atomic::Ordering::Relaxed);
         self.state = PbState::NoEngine;
+        self.load_seq = 0;
         self.current_media = None;
         self.last_progress_ms = 0;
         self.current_duration_ms = 0;
@@ -245,6 +254,11 @@ impl PlaybackController {
     /// Player state changed.
     pub fn on_status_updated(&mut self, player_state: PlayerState, from: EventStamp) {
         if !self.hears(from) {
+            return;
+        }
+        // A stop from this host barred the load: nothing else will come for it.
+        if self.state == PbState::Preparing && player_state == PlayerState::Idle {
+            self.stop();
             return;
         }
         match player_state {

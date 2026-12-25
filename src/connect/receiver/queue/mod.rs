@@ -168,6 +168,9 @@ pub(crate) struct QueueManager {
     /// The track `playbackinfo` turned down with a 401. Played again at the controller's next
     /// content server info; any other track, a stop or a new queue drops it.
     pending_media: Option<(NamedMedia, Opening)>,
+
+    /// The last track handed to the playback: a Play on this host after a stop loads it again.
+    played: Option<NamedMedia>,
 }
 
 struct PendingChange {
@@ -194,6 +197,7 @@ impl QueueManager {
             window_awaits_token: false,
             pending_change: None,
             pending_media: None,
+            played: None,
         }
     }
 
@@ -434,11 +438,22 @@ impl QueueManager {
         self.announce(named, opening, resolution);
     }
 
+    /// Loads the last track again at `position_ms`, its url resolved anew.
+    pub async fn replay(&mut self, position_ms: u64) {
+        let Some(named) = self.played.clone() else {
+            return;
+        };
+        let duration = named.metadata.as_ref().and_then(|m| m.duration);
+        let opening = Opening::of_cast(Some(position_ms), Some(true), duration);
+        self.play(named, opening).await;
+    }
+
     /// Hands the playback a resolved track, or a refused one for it to fail. A 401 also tells
     /// the session's phones, which renew the token, and keeps the track for that token. Any
     /// newer track supplants the one kept. Any other refusal TIDAL answered goes to the phones too.
     fn announce(&mut self, named: NamedMedia, opening: Opening, resolution: Resolution) {
         self.pending_media = None;
+        self.played = Some(named.clone());
         let (media_info, source) =
             match resolution {
                 Resolution::Resolved {
@@ -626,6 +641,8 @@ impl QueueManager {
             pending_media,
             window_awaits_token,
             pending_change: _,
+            // The last track outlives the queue it came from.
+            played: _,
             http: _,
             content_server: _,
             queue_server: _,

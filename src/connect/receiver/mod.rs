@@ -333,6 +333,12 @@ async fn routing_loop(
                             session_mgr.end_from_host();
                         }
                     }
+                    BridgeEvent::PlayAbandoned { load_gen } => {
+                        crate::vprintln!("[connect::bridge] <- PlayAbandoned (load {})", load_gen);
+                        if playback_ctrl.is_stopped() && load_gen == crate::player::current_load().0 {
+                            queue_mgr.replay(playback_ctrl.position_ms()).await;
+                        }
+                    }
                     BridgeEvent::LocalLoad(load) => {
                         // Answered before anything is selected or stepped. The receiver's load of
                         // the new track mints once the turn settles; the answer reaches the
