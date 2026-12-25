@@ -63,7 +63,7 @@ fn usage() {
     eprintln!("  bundle           Build and create distributable bundle (dev by default)");
     eprintln!("                   --release  Build in release mode (optimized, slower)");
     eprintln!("                   --prebuilt-front  Reuse frontend/dist instead of running bun");
-    eprintln!("  build-updater    Build the updater crate and copy to dist/updater/");
+    eprintln!("  build-updater    Build the updater crate and copy it to dist/");
     eprintln!("                   --release  Build in release mode");
     eprintln!("  package          Build a platform installer from dist/");
     eprintln!("                   --release  Ignored: the profile is the one `bundle` built");
@@ -147,7 +147,7 @@ fn read_workspace_version() -> Result<String, String> {
     let cargo_toml = fs::read_to_string(project_root.join("Cargo.toml"))
         .map_err(|e| format!("cannot read root Cargo.toml: {e}"))?;
 
-    // Simple parse - look for version = "x.y.z" in [package] section
+    // Takes the first `version` line; CI checks there is only one.
     for line in cargo_toml.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("version")

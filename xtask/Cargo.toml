@@ -8,7 +8,6 @@ publish = false
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 updater-contract = { workspace = true }
 zip = { workspace = true }

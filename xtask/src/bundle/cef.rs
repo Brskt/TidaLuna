@@ -67,7 +67,6 @@ fn linked_dirs(msg: &Value) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Link or copy files from CEF dir to bundle (skip .exe, .lib, directories, build files).
 /// Hard-link or copy a file, removing any existing destination first.
 pub(super) fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
     let _ = fs::remove_file(dst);
@@ -77,6 +76,7 @@ pub(super) fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Link or copy files from CEF dir to bundle (skip .exe, .lib, directories, build files).
 pub(super) fn copy_cef_files(cef_dir: &Path, bundle_dir: &Path) -> Result<(), String> {
     let skip_extensions = ["exe", "lib"];
     let skip_names = ["CMakeLists.txt", "cmake", "include", "libcef_dll"];

@@ -5803,7 +5803,6 @@ dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
  "getrandom 0.4.4",
- "serde",
  "serde_json",
  "updater-contract",
  "zip",
