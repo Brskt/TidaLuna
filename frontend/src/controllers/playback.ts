@@ -174,6 +174,10 @@ export const createPlaybackController = () => {
             lastTransitionId = "";
             this.setCurrentMediaItem(lastItem);
         },
+        // Rust had nothing to play after a stop: it retains no source for a DASH track.
+        replayUnanswered() {
+            if (this.loadOwner(loadedId) === "current") this.replaySelfLoad();
+        },
         registerDelegate: (d: any) => {
             delegate = d;
             // Expose delegate and play/pause toggle for native menu controls.

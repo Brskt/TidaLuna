@@ -177,6 +177,8 @@ pub enum PlayerEvent {
     /// infers WHAT from its own bookkeeping, leaving the length measured in the same breath
     /// nothing to be judged against. `None` when the load carried no id.
     CrossfadePromoted(u32, Option<String>),
+    /// A Play after a stop had no track to resume and no source to reload. Only the page is told.
+    PlayUnanswered,
     AudioDevices(Vec<AudioDevice>),
     DeviceError(DeviceErrorKind),
     MediaFormat {

@@ -218,6 +218,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     return;
                 }
                 crate::vprintln!("[PLAY]   nothing to resume and no retained source to reload");
+                // A DASH track leaves no source to reload: the page is asked to load the track,
+                // once per stop.
+                if self.stopped_gen.is_some() && self.asked_after != self.stopped_gen {
+                    self.asked_after = self.stopped_gen;
+                    (self.callback)(PlayerEvent::PlayUnanswered);
+                }
                 return;
             }
             // Fall through to the live-pipeline resume below.

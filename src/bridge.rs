@@ -99,6 +99,17 @@ impl PlayerBridgeEvent {
         }
     }
 
+    /// The page reloads its current track if it loaded that track itself.
+    pub fn play_unanswered() -> Self {
+        Self {
+            t: "playunanswered",
+            seq: None,
+            cast: false,
+            product: None,
+            v: serde_json::Value::Null,
+        }
+    }
+
     pub fn devices(value: serde_json::Value) -> Self {
         Self {
             t: "devices",

@@ -291,6 +291,8 @@ fn route(event: &PlayerEvent, from: impl Fn(u32) -> EventStamp) -> Route {
         // An internal re-arm instruction, not a transport transition: whatever it re-arms
         // to announces itself with its own `StateChange`.
         PlayerEvent::ReplayRequest { .. } => None,
+        // Meant for this host's page alone.
+        PlayerEvent::PlayUnanswered => None,
         // The recoverable kinds re-arm playback and announce themselves through the
         // `StateChange` that follows. `FormatNotSupported` does not, and whether the
         // controller should hear that one is a question this arm does not answer.

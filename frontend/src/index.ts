@@ -308,6 +308,8 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
                     event.v?.cause,
                 );
             }
+        } else if (type === "playunanswered") {
+            window.nativeInterface.playback.replayUnanswered();
         } else if (mapped) {
             try {
                 if (!toNative) bridge.trigger(mapped, event.v, event.seq);

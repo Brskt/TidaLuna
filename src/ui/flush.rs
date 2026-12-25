@@ -287,6 +287,11 @@ pub(crate) fn handle_player_event(event: PlayerEvent, owner: crate::player::Load
                     .pending_player_events
                     .push(PlayerBridgeEvent::version(v));
             }
+            PlayerEvent::PlayUnanswered => {
+                state
+                    .pending_player_events
+                    .push(PlayerBridgeEvent::play_unanswered());
+            }
             PlayerEvent::DeviceError(kind) => {
                 state
                     .pending_player_events

@@ -197,6 +197,8 @@ pub(super) struct PlayerThread<F> {
     loading_gen: Option<u32>,
     // What the latest stop minted, until a load starts: a Play after it re-arms from there.
     stopped_gen: Option<u32>,
+    // The stop after which the page was last asked to load its track.
+    asked_after: Option<u32>,
     // The load announced and not handled yet, with the latest seek made while it fetches.
     awaited_load: Option<load::AwaitedLoad>,
     current_duration: f64,
@@ -464,6 +466,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             pending_play: None,
             loading_gen: None,
             stopped_gen: None,
+            asked_after: None,
             awaited_load: None,
             current_duration: 0.0,
             crossfade_secs,
