@@ -1,0 +1,7 @@
+#!/bin/bash
+set -e
+
+# Unload the AppArmor profile while its file is still there: dpkg deletes it before postrm runs.
+if [ "$1" = remove ] && hash apparmor_parser 2>/dev/null; then
+    apparmor_parser --remove /etc/apparmor.d/tidalunar 2>/dev/null || true
+fi

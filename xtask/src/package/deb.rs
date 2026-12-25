@@ -61,7 +61,7 @@ pub(super) fn package_linux_deb(arch: &str) -> Result<(), String> {
     .map_err(|e| format!("control.in: {e}"))?;
     fs::write(debian_dir.join("control"), control).map_err(|e| e.to_string())?;
 
-    for script in ["postinst", "postrm"] {
+    for script in ["postinst", "prerm", "postrm"] {
         let src = installer_deb.join(script);
         let dst = debian_dir.join(script);
         fs::copy(&src, &dst).map_err(|e| format!("copy {script}: {e}"))?;
