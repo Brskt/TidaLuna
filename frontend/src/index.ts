@@ -22,6 +22,7 @@ import { proxySetPlaying, proxySetTime, proxySetDuration, proxyReset, proxyIdle,
 import { askRefusedAgain, playOnRefusal, refusalDelivered, refusalStands, refusePlayback } from "./refuse-playback";
 import { installSdkFetchObserver } from "./sdk-playbackinfo";
 import { isStoreNotPublished } from "../plugins/lib/src/redux/storeNotPublished";
+import { refusalMessage, showErrorBanner } from "./banner";
 import { bannerScreen, deliverStoreRepair, observeMutations } from "./store-repair";
 import { followCommittedVolume, isOutputLevelReport, mirrorRustLevel, resyncOutputLevel } from "./volume";
 import { followNormalization } from "./loudness";
@@ -79,9 +80,10 @@ if ((window as { __TIDALUNAR_PERF__?: boolean }).__TIDALUNAR_PERF__) {
     initPerfOverlay();
 }
 
+const EXCLUSIVE_REFUSED = "deviceexclusivemodenotallowed";
 // Bridge event types that map 1:1 (event.t === trigger name, no seq).
 const PASSTHROUGH_EVENTS = new Set([
-    "devices", "devicedisconnected", "deviceexclusivemodenotallowed",
+    "devices", "devicedisconnected",
     "deviceformatnotsupported", "devicelocked", "devicenotfound",
     "deviceunknownerror", "mediaformat", "version", "mediaerror",
     "deviceasiodrivernotfound", "deviceasioformatunsupported",
@@ -324,6 +326,16 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
         } else if (type === "mediaerror" && event.v?.cause !== undefined) {
             // A device failure ended a track the SDK loaded: the device event before it already
             // reached the SDK, whose banner says why. Raw, this one would add an "unreadable file".
+            // The one refusal kept from the SDK (below) reaches it here, once it did end the track.
+            if (event.v.cause === EXCLUSIVE_REFUSED) bridge.trigger(EXCLUSIVE_REFUSED);
+        } else if (type === EXCLUSIVE_REFUSED) {
+            // Rust plays on in shared. Told of it, TIDAL stops the track with no player left to
+            // leave exclusive with: the switch stays on, each play refused again. The transient
+            // `devicelocked` still goes through: leaving there would never re-arm exclusive.
+            const { store } = require("../plugins/lib/src/redux/store");
+            // TIDAL saves the mode it commits, which a restart restores.
+            store.dispatch({ type: "player/SET_DEVICE_MODE", payload: "shared" });
+            showErrorBanner(store, "PLAYBACK", refusalMessage(() => store, "This output does not allow exclusive mode.", type));
         } else if (PASSTHROUGH_EVENTS.has(type)) {
             // `productId` is this bridge's own: the SDK's native player reads `error` and `errorCode`.
             bridge.trigger(type, type === "mediaerror" ? { error: event.v?.error, errorCode: event.v?.errorCode } : event.v);
@@ -332,19 +344,6 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
                 // SDK delegate, leaving the element it describes unaware. Kept deliberately:
                 // this is how player-side errors reach the client.
                 proxyFail();
-            }
-            if (type === "deviceexclusivemodenotallowed") {
-                // Permanent: the device doesn't support exclusive mode. Neither
-                // the native player nor the SDK reverts the store's mode; the
-                // toggle stays stuck on (Rust falls back to shared). Re-select
-                // shared for activeDeviceMode to resync. NOT for the transient
-                // 'devicelocked' case: flipping it there would never re-arm
-                // exclusive once the device frees. TIDAL saves the mode it commits with the
-                // device, which is what a restart restores.
-                try {
-                    const { store } = require("../plugins/lib/src/redux/store");
-                    store.dispatch({ type: "player/SET_DEVICE_MODE", payload: "shared" });
-                } catch (_) {}
             }
             if (
                 type === "deviceasiodrivernotfound" ||
