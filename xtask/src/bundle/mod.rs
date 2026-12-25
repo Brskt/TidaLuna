@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
@@ -193,76 +194,92 @@ pub(crate) fn build_updater(flags: &[String]) -> Result<(), String> {
 
 fn strip_binaries(bundle_dir: &Path) -> Result<(), String> {
     if cfg!(target_os = "windows") {
-        return Ok(());
-    }
-
-    let strip_args: &[&str] = if cfg!(target_os = "macos") {
-        &["-x"]
+        Ok(())
+    } else if cfg!(target_os = "macos") {
+        strip_macos_app(bundle_dir, &["-x"])
     } else {
-        &["--strip-debug", "--strip-unneeded"]
-    };
+        // `bin/` holds the third-party binaries; cargo strips the ones at the root itself.
+        strip_elfs(&bundle_dir.join("bin"))
+    }
+}
 
-    let should_strip = |name: &str| -> bool {
-        name.ends_with(".so") || name.contains(".so.") || name.ends_with(".dylib") || name == "bun"
-    };
-
-    let mut stripped = 0u32;
-    // Scan root + bin/ for strippable binaries
-    let dirs_to_scan = [bundle_dir.to_path_buf(), bundle_dir.join("bin")];
-    for scan_dir in &dirs_to_scan {
-        for entry in fs::read_dir(scan_dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-
-            if path.is_file() && should_strip(&name) {
-                let size_before = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                if run_strip(&path, strip_args)? {
-                    let size_after = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    let saved_mb = (size_before.saturating_sub(size_after)) as f64 / 1_048_576.0;
-                    println!("  Stripped {name} ({saved_mb:.1} MB saved)");
-                    stripped += 1;
-                } else {
-                    println!("  Warning: strip failed for {name}");
-                }
-            }
+/// Told by the magic number, since a list of names would miss the next file CEF ships.
+fn strip_elfs(dir: &Path) -> Result<(), String> {
+    let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
+    // Listed whole first: stripping adds and renames files in this folder.
+    let entries = fs::read_dir(dir)
+        .map_err(unreadable)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(unreadable)?;
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            strip_elfs(&path)?;
+            continue;
         }
-    }
-
-    if cfg!(target_os = "macos") {
-        strip_macos_app(bundle_dir, strip_args)?;
-    }
-
-    if stripped > 0 {
-        println!("  Stripped {stripped} binaries");
+        let mut magic = Vec::new();
+        fs::File::open(&path)
+            .and_then(|file| file.take(4).read_to_end(&mut magic))
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if magic == b"\x7fELF" {
+            strip_elf(&path)?;
+        }
     }
     Ok(())
 }
 
-fn run_strip(path: &Path, strip_args: &[&str]) -> Result<bool, String> {
+/// Written beside the file and renamed over it: the CEF files are hard links, and stripping in
+/// place would strip the CEF distribution `target/` or `CEF_PATH` holds.
+fn strip_elf(path: &Path) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("strip failed for {}: {e}", path.display());
+    let before = fs::metadata(path).map_err(failed)?;
+    let mut stripped = path.as_os_str().to_owned();
+    stripped.push(".stripped");
+
     let status = Command::new("strip")
-        .args(strip_args)
+        .args(["--strip-debug", "--strip-unneeded", "-o"])
+        .arg(&stripped)
         .arg(path)
         .status()
-        .map_err(|e| format!("strip failed for {}: {e}", path.display()))?;
-    Ok(status.success())
+        .map_err(failed)?;
+    if !status.success() {
+        return Err(format!("strip failed for {}: {status}", path.display()));
+    }
+    // `-o` creates a new file, whose mode is not the original's.
+    fs::set_permissions(&stripped, before.permissions()).map_err(failed)?;
+    fs::rename(&stripped, path).map_err(failed)?;
+
+    let after = fs::metadata(path).map_err(failed)?;
+    let saved_mb = before.len().saturating_sub(after.len()) as f64 / 1_048_576.0;
+    println!("  Stripped {} ({saved_mb:.1} MB saved)", path.display());
+    Ok(())
 }
 
-fn strip_macos_app(bundle_dir: &Path, strip_args: &[&str]) -> Result<(), String> {
-    fn walk_strip(dir: &Path, strip_args: &[&str]) -> Result<(), String> {
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk_strip(&path, strip_args)?;
-            } else if path.is_file() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if (name.ends_with(".dylib") || name == "Chromium Embedded Framework")
-                    && run_strip(&path, strip_args)?
-                {
-                    println!("  Stripped {name}");
-                }
-            }
+fn strip_macos_app(dir: &Path, strip_args: &[&str]) -> Result<(), String> {
+    let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
+    for entry in fs::read_dir(dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let path = entry.path();
+        if path.is_dir() {
+            strip_macos_app(&path, strip_args)?;
+            continue;
         }
-        Ok(())
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".dylib") || name == "Chromium Embedded Framework" {
+            let status = Command::new("strip")
+                .args(strip_args)
+                .arg(&path)
+                .status()
+                .map_err(|e| format!("strip failed for {}: {e}", path.display()))?;
+            if !status.success() {
+                return Err(format!("strip failed for {}: {status}", path.display()));
+            }
+            println!("  Stripped {name}");
+        }
     }
-    walk_strip(bundle_dir, strip_args)
+    Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/unit/bundle/strip/tests.rs"]
+mod tests;
