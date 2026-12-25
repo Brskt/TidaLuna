@@ -20,6 +20,21 @@ fn check_cancel(cancel: &CancellationToken) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the user reads for a failed download: a full disk, theirs to fix, is named.
+fn user_message(e: &anyhow::Error) -> String {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    let disk_full = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| matches!(io.kind(), StorageFull | QuotaExceeded))
+    });
+    if disk_full {
+        "Not enough disk space for the update".to_string()
+    } else {
+        e.to_string()
+    }
+}
+
 /// Tries at promoting a finished download, a pause apart: on Windows a file of the fresh tree
 /// held open refuses the folder's rename for a while. Velopack retries its own folder renames
 /// at 1 s intervals.
@@ -35,15 +50,17 @@ pub(super) async fn download_update(
     let attempt = match download_update_inner(&version, &assets, &cancel).await {
         Ok(attempt) => attempt,
         Err(e) => {
+            // A redirect refusal names the url it came from, which can be signed.
+            let chain = crate::util::redact_urls_in(&format!("{e:#}"));
             let mut state = UPDATER_STATE.lock().await;
             if state.fail_download(&cancel) {
-                crate::vprintln!("[UPDATER] Download failed for v{version}: {e}");
+                crate::verr!("[UPDATER] Download failed for v{version}: {chain}");
                 // Handed over unescaped: `emit_ipc_event_with_args` encodes every argument, and
                 // a caller that escapes first is escaping what the encoder then escapes again.
-                crate::app_state::emit_ipc_event_with_args("updater.error", &[&e.to_string()]);
+                crate::app_state::emit_ipc_event_with_args("updater.error", &[&user_message(&e)]);
             } else {
                 // Cancelled, dismissed, or replaced by a later download that keeps the phase.
-                crate::vprintln!("[UPDATER] Download of v{version} superseded: {e}");
+                crate::vprintln!("[UPDATER] Download of v{version} superseded: {chain}");
             }
             return;
         }
