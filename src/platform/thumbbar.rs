@@ -24,6 +24,7 @@ use std::sync::LazyLock;
 /// button, which resets the button's thumb toolbar. Cached (a runtime atom).
 pub(crate) static WM_TASKBAR_BUTTON_CREATED: LazyLock<u32> = LazyLock::new(|| {
     let name: Vec<u16> = "TaskbarButtonCreated\0".encode_utf16().collect();
+    // SAFETY: `name` ends with a NUL and outlives the call.
     unsafe { RegisterWindowMessageW(name.as_ptr()) }
 });
 
@@ -177,6 +178,8 @@ fn draw_next(buf: &mut [u8; 16 * 16 * 4]) {
 
 /// Create a 16×16 HICON from a drawing function.
 unsafe fn make_icon(draw: fn(&mut [u8; 16 * 16 * 4])) -> HICON {
+    // SAFETY: pixels are written only to a bitmap that was made, within the size its header gives.
+    // The icon copies both bitmaps, which are then deleted once.
     unsafe {
         let hdc = CreateCompatibleDC(core::ptr::null_mut());
 
@@ -260,6 +263,7 @@ pub struct ThumbBar {
 
 impl ThumbBar {
     pub fn new(hwnd: HWND) -> Option<Self> {
+        // SAFETY: `obj` is read only after a success; its first word is the interface's vtable.
         unsafe {
             let mut obj: *mut c_void = core::ptr::null_mut();
             let hr = CoCreateInstance(
@@ -319,6 +323,7 @@ impl ThumbBar {
             return;
         }
         let buttons = make_buttons(self.icons[0], self.center_icon(), self.icons[3]);
+        // SAFETY: `self` holds a reference to `taskbar`; `buttons` has the three entries announced.
         unsafe {
             ((*self.vtbl).thumb_bar_update_buttons)(self.taskbar, self.hwnd, 3, buttons.as_ptr());
         }
@@ -328,6 +333,7 @@ impl ThumbBar {
     /// taskbar button has no toolbar to update. Called on each `TaskbarButtonCreated`.
     pub fn add_buttons(&self) {
         let buttons = make_buttons(self.icons[0], self.center_icon(), self.icons[3]);
+        // SAFETY: as in `set_playing`.
         unsafe {
             let hr =
                 ((*self.vtbl).thumb_bar_add_buttons)(self.taskbar, self.hwnd, 3, buttons.as_ptr());
@@ -371,6 +377,7 @@ pub(crate) fn set_playing(playing: bool) {
 
 impl Drop for ThumbBar {
     fn drop(&mut self) {
+        // SAFETY: the reference and the icons are the ones `new` got, released once.
         unsafe {
             ((*self.vtbl).release)(self.taskbar);
             for &icon in &self.icons {
@@ -383,6 +390,7 @@ impl Drop for ThumbBar {
 }
 
 fn make_buttons(prev_icon: HICON, center_icon: HICON, next_icon: HICON) -> [THUMBBUTTON; 3] {
+    // SAFETY: integers and handles, for which all zeroes is a value.
     let mut buttons: [THUMBBUTTON; 3] = unsafe { core::mem::zeroed() };
 
     buttons[0].dwMask = THB_ICON;

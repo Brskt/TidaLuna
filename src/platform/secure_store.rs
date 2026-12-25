@@ -245,6 +245,7 @@ fn save_platform(data_dir: &Path, plaintext: &[u8]) -> Result<(), StoreError> {
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
 
+    // SAFETY: `input` names `plaintext`, which the call only reads and which outlives it.
     unsafe {
         CryptProtectData(
             &input,
@@ -258,6 +259,7 @@ fn save_platform(data_dir: &Path, plaintext: &[u8]) -> Result<(), StoreError> {
     }
     .map_err(|e| StoreError::Backend(e.to_string()))?;
 
+    // SAFETY: a success leaves `cbData` bytes at `pbData`, ours to free: copied, then freed once.
     let encrypted =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     unsafe { windows_sys::Win32::Foundation::LocalFree(output.pbData.cast()) };
@@ -298,6 +300,7 @@ fn load_platform(data_dir: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
 
+    // SAFETY: as in `save_platform`, over the bytes of the file.
     unsafe {
         CryptUnprotectData(
             &input,
@@ -312,6 +315,7 @@ fn load_platform(data_dir: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     // DPAPI's codes do not tell lost data from a passing failure: the cause goes to the log.
     .map_err(|e| StoreError::Backend(e.to_string()))?;
 
+    // SAFETY: as in `save_platform`.
     let decrypted =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     unsafe { windows_sys::Win32::Foundation::LocalFree(output.pbData.cast()) };

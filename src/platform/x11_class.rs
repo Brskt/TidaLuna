@@ -28,6 +28,7 @@ pub(crate) fn set_wm_class(xid: c_ulong, class: &str) {
     let Ok(c) = CString::new(class) else {
         return;
     };
+    // SAFETY: the display is checked, and closed last. Xlib only reads the hint and its strings.
     unsafe {
         let display = XOpenDisplay(std::ptr::null());
         if display.is_null() {

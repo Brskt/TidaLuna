@@ -74,6 +74,7 @@ pub(crate) fn is_helper_launch(mut args: impl Iterator<Item = OsString>) -> bool
 /// The helper's whole life: one request on stdin, one answer on stdout. It touches no log, no
 /// database and no app state, since the source it reads is a plugin's.
 pub(crate) fn run() -> ! {
+    // SAFETY: the call takes flags alone.
     #[cfg(target_os = "windows")]
     unsafe {
         use windows_sys::Win32::System::Diagnostics::Debug::{

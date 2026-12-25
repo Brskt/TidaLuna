@@ -287,6 +287,9 @@ impl AsioDriver {
         Ok(AsioDriver(ptr))
     }
 
+    // SAFETY, for the one-line calls below: `self.0` is a live object and this is its vtable. The
+    // caller answers for the rest: pointers valid for the call, and the order ASIO requires.
+
     pub(crate) unsafe fn init(&self, sys_handle: *mut c_void) -> AsioBool {
         unsafe { (self.vtbl().init)(self.0, sys_handle) }
     }

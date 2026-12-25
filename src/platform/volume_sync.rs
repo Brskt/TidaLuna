@@ -31,6 +31,7 @@ pub struct ComGuard {
 
 impl ComGuard {
     pub fn new() -> Result<Self> {
+        // SAFETY: the reserved pointer is null, as the call wants; `Drop` balances a success.
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             if hr.is_ok() {
@@ -52,6 +53,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.needs_uninit {
+            // SAFETY: balances the success of `new`; the guard stays on the thread that made it.
             unsafe {
                 CoUninitialize();
             }
@@ -86,6 +88,7 @@ impl IAudioSessionEvents_Impl for VolumeCallback_Impl {
         eventcontext: *const GUID,
     ) -> Result<()> {
         if !eventcontext.is_null() {
+            // SAFETY: not null, and Windows keeps the GUID alive for the callback.
             let ctx = unsafe { *eventcontext };
             if ctx == TIDALUNAR_VOLUME_GUID {
                 return Ok(());
@@ -147,6 +150,7 @@ pub struct VolumeSync {
 
 impl VolumeSync {
     pub fn new(output: &OpenOutput, tx: mpsc::Sender<SessionState>) -> Result<Self> {
+        // SAFETY: each interface comes from a call that succeeded; without COM the first one fails.
         unsafe {
             let dev_enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -189,6 +193,7 @@ impl VolumeSync {
     /// level of 0, which leaves a mixer's mute as it was. Level first: unmuting first plays the
     /// old level. An error can come after the level was written, which a caller must not assume.
     pub fn set(&self, level: f32) -> Result<()> {
+        // SAFETY: `simple_volume` is a live interface, and the GUID is a constant.
         unsafe {
             self.simple_volume
                 .SetMasterVolume(level, &TIDALUNAR_VOLUME_GUID)?;
@@ -200,6 +205,7 @@ impl VolumeSync {
     }
 
     pub fn state(&self) -> Result<SessionState> {
+        // SAFETY: `simple_volume` is a live interface.
         unsafe {
             Ok(SessionState {
                 level: self.simple_volume.GetMasterVolume()?,
@@ -211,6 +217,7 @@ impl VolumeSync {
 
 impl Drop for VolumeSync {
     fn drop(&mut self) {
+        // SAFETY: `new` registered this callback on this session, and COM is still up.
         unsafe {
             let _ = self
                 .session_ctl
@@ -221,6 +228,7 @@ impl Drop for VolumeSync {
 
 /// The endpoint Windows routes this process's default output to, per-app preference included.
 fn default_output_endpoint() -> Option<String> {
+    // SAFETY: as in `VolumeSync::new`.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -230,6 +238,7 @@ fn default_output_endpoint() -> Option<String> {
 }
 
 unsafe fn endpoint_id(device: &IMMDevice) -> Result<String> {
+    // SAFETY: a success hands over a NUL-terminated string COM allocated: read, then freed once.
     let id = unsafe { device.GetId()? };
     let text = unsafe { id.to_string() };
     unsafe { CoTaskMemFree(Some(id.0 as *const _)) };

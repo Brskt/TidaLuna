@@ -74,6 +74,7 @@ define_class!(
         }
     }
 
+    // SAFETY: the selector and signature are the ones CEF declares.
     unsafe impl CrAppProtocol for LunaApplication {
         #[unsafe(method(isHandlingSendEvent))]
         fn is_handling_send_event(&self) -> Bool {
@@ -81,6 +82,7 @@ define_class!(
         }
     }
 
+    // SAFETY: as above.
     unsafe impl CrAppControlProtocol for LunaApplication {
         #[unsafe(method(setHandlingSendEvent:))]
         fn set_handling_send_event(&self, handling_send_event: Bool) {
@@ -93,6 +95,7 @@ define_class!(
     // from the shipped framework, in which case objc2 skips the registration
     // without complaint. Harmless either way: the selectors live on the two
     // protocols above, and each block registers its methods on its own.
+    // SAFETY: the protocol declares no method.
     unsafe impl CefAppProtocol for LunaApplication {}
 );
 
