@@ -231,6 +231,11 @@ pub(crate) fn show_error(msg: &str) {
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn show_error(msg: &str) {
     say!("ERROR: {msg}");
+    // A menu launch shows no stderr. Not awaited, or a slow notification server would hold the
+    // relaunch.
+    let _ = Command::new("notify-send")
+        .args(["--urgency=critical", "--icon=tidalunar", "TidaLunar", msg])
+        .spawn();
 }
 
 #[cfg(test)]
