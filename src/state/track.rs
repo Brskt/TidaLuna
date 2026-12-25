@@ -140,7 +140,6 @@ impl CurrentSource {
     }
 
     /// Whether the load stamped `load_gen` is the last one that published the source.
-    #[cfg(target_os = "windows")]
     pub fn is_published_by(&self, load_gen: u32) -> bool {
         self.published == Publication(load_gen)
     }

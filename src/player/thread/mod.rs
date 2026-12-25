@@ -193,7 +193,7 @@ pub(super) struct PlayerThread<F> {
     // never applied to a track the user has since skipped past.
     pending_play: Option<u32>,
     // Generation of the in-flight load (set by LoadStarted, cleared by LoadSettled, a stop and
-    // a device rebuild). A no-track play defers to it rather than re-arm the retained source.
+    // a device rebuild). A play with nothing to resume defers to it, not to the retained source.
     loading_gen: Option<u32>,
     // What the latest stop minted, until a load starts: a Play after it re-arms from there.
     stopped_gen: Option<u32>,
@@ -239,9 +239,9 @@ pub(super) struct PlayerThread<F> {
     // stream of the load it stops.
     #[cfg(target_os = "windows")]
     load_seq: u32,
-    // The generation of the load that installed `current_buffer`: a released track is still the
-    // session's only while `CURRENT_TRACK` was last published by that load.
-    #[cfg(target_os = "windows")]
+    // The generation of the last load handled, which a fade keeps. A released track, or one a stop
+    // or a load may have replaced, counts only while that load was the last to publish
+    // `CURRENT_TRACK`.
     buffer_load_gen: Option<u32>,
     // Position tracking
     decoded_samples: Arc<AtomicU64>,
@@ -478,7 +478,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             current_seq: 0,
             #[cfg(target_os = "windows")]
             load_seq: 0,
-            #[cfg(target_os = "windows")]
             buffer_load_gen: None,
             decoded_samples: Arc::new(AtomicU64::new(0)),
             sample_rate: 44100,
@@ -611,6 +610,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.loading_gen = None;
             self.stopped_gen = Some(minted);
         }
+    }
+
+    /// Whether a Play resumes the held track. A load stopped or still in flight may have published
+    /// over it: the page then names that load's track.
+    fn holds_the_source(&self) -> bool {
+        let replaced = self.stopped_gen.is_some() || self.loading_gen.is_some();
+        self.has_track && (!replaced || self.buffer_load_gen.is_none_or(is_published_by))
     }
 
     /// What a stream opened for the committed track scales its samples by.
@@ -819,7 +825,6 @@ fn retire_reader(cancel: &mut Option<Arc<AtomicBool>>, buffer: Option<&RamBuffer
 }
 
 /// Whether the load stamped `load_gen` is the last one that published the listener's source.
-#[cfg(target_os = "windows")]
 fn is_published_by(load_gen: u32) -> bool {
     crate::state::CURRENT_TRACK
         .lock()

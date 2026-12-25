@@ -493,11 +493,12 @@ async fn a_seek_made_while_a_load_fetches_opens_that_load_there() {
 }
 
 /// A stop bars the load under way: a Play after it that waits for that load is lost, and a
-/// re-arm under that load's stamp is refused.
+/// re-arm under that load's stamp is refused. The track still held is not the page's any more.
 #[tokio::test]
 async fn a_play_after_a_stop_during_a_load_re_arms_from_the_stop() {
     use crate::player::LoadOrigin::Local;
     let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let held_gen = crate::player::begin_load(Local);
     let load_gen = crate::player::begin_load(Local);
     let _slot = crate::state::current_track_fixture::CurrentTrackSlot::holding(
         crate::state::RetainedTrack {
@@ -512,8 +513,7 @@ async fn a_play_after_a_stop_during_a_load_re_arms_from_the_stop() {
         },
     );
     let mut h = harness();
-    h.player.has_track = false;
-    h.player.is_playing = false;
+    h.player.buffer_load_gen = Some(held_gen);
     h.player.handle_load_started(load_gen);
 
     let stop_gen = crate::player::begin_load(Local);

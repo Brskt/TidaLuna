@@ -204,8 +204,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         #[cfg(target_os = "windows")]
         {
             self.load_seq = event_seq;
-            self.buffer_load_gen = Some(load_gen);
         }
+        self.buffer_load_gen = Some(load_gen);
         self.cached = cached;
         self.current_format = format;
         // Invalidated until this load's probe emits a fresh one (the ASIO/exclusive

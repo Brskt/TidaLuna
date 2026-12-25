@@ -21,18 +21,18 @@ pub(super) enum PlayAction {
     DeferTo(u32),
     /// No load is coming, but a previously-loaded source is retained: reload it.
     ReArm,
-    /// Nothing is loaded and nothing to re-arm (cold/empty): do nothing.
+    /// Nothing to resume and no retained source to re-arm.
     Ignore,
 }
 
 /// Decide what a `player.play` does. Deferring is legitimate ONLY while a load
-/// is in flight; otherwise a no-track play re-arms the retained source.
+/// is in flight; otherwise a play with nothing to resume re-arms the retained source.
 pub(super) fn decide_play(
-    has_track: bool,
+    resumable: bool,
     loading_gen: Option<u32>,
     has_retained_source: bool,
 ) -> PlayAction {
-    match (has_track, loading_gen, has_retained_source) {
+    match (resumable, loading_gen, has_retained_source) {
         (true, _, _) => PlayAction::Resume,
         (false, Some(generation), _) => PlayAction::DeferTo(generation),
         (false, None, true) => PlayAction::ReArm,
@@ -185,14 +185,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.asio_release_at = None;
         }
 
-        // Capture the retained source only when no track and no load in flight;
-        // the short-circuit skips the CURRENT_TRACK lock on the resume path.
-        let retained = if !self.has_track && self.loading_gen.is_none() {
+        let current = self.holds_the_source();
+        let retained = if !current && self.loading_gen.is_none() {
             super::retained_track()
         } else {
             None
         };
-        match decide_play(self.has_track, self.loading_gen, retained.is_some()) {
+        match decide_play(current, self.loading_gen, retained.is_some()) {
             PlayAction::DeferTo(generation) => {
                 // A load is genuinely in flight: handle_load applies this play
                 // when it delivers for the matching generation.
@@ -215,10 +214,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             }
             PlayAction::Ignore => {
                 #[cfg(target_os = "windows")]
-                if self.play_released_buffer() {
+                if !self.has_track && self.play_released_buffer() {
                     return;
                 }
-                crate::vprintln!("[PLAY]   play with no track and no retained source; ignoring");
+                crate::vprintln!("[PLAY]   nothing to resume and no retained source to reload");
                 return;
             }
             // Fall through to the live-pipeline resume below.

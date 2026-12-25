@@ -206,14 +206,12 @@ impl Player {
             });
             return;
         }
+        // `want_play` carries the SELECT's play intent: the page sends no player.play of its own.
         let opening = if same_committed && restart {
             ResumePolicy::Restart
         } else {
             opening
         };
-        // Different track (genuine select / queue advance): fresh load. `want_play` folds
-        // the SELECT's play-intent into the load: no separate player.play arrives while
-        // the OLD track is still committed (decide_play would Resume it -> audible bleed).
         self.load_with_policy(track, opening, want_play, begin_load(LoadOrigin::Local));
     }
 
