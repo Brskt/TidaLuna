@@ -56,6 +56,7 @@ pub(super) fn package_linux_tarball(arch: &str) -> Result<(), String> {
     let out_tarball = out_dir.join(format!("{bundle_name}.tar.gz"));
     run_status(
         Command::new("tar")
+            .args(["--owner=0", "--group=0", "--numeric-owner"])
             .arg("-czf")
             .arg(&out_tarball)
             .arg("-C")
