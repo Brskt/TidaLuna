@@ -126,12 +126,8 @@ pub(crate) fn bundle(flags: &[String]) -> Result<(), String> {
 
         copy_cef_files(&cef_dir, &cef_bundle_dir)?;
 
-        let locales_src = cef_dir.join("locales");
-        let locales_dst = cef_bundle_dir.join("locales");
-        if locales_src.is_dir() {
-            copy_dir_flat(&locales_src, &locales_dst)?;
-            println!("  Copied bin/cef/locales/");
-        }
+        copy_dir_flat(&cef_dir.join("locales"), &cef_bundle_dir.join("locales"))?;
+        println!("  Copied bin/cef/locales/");
     }
 
     // 5b. The front folder, read by the app at launch.

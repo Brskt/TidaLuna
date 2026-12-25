@@ -12,7 +12,8 @@ fn install_executable(src: &Path, dst: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod {}: {e}", dst.display()))?;
     }
     Ok(())
 }

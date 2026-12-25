@@ -57,8 +57,10 @@ fn collect_files(
 ) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .path();
         let name = path
             .strip_prefix(base)
             .map_err(|e| format!("strip prefix: {e}"))?

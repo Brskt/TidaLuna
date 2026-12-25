@@ -98,7 +98,8 @@ pub(super) fn copy_cef_files(cef_dir: &Path, bundle_dir: &Path) -> Result<(), St
     let entries = fs::read_dir(cef_dir).map_err(|e| format!("cannot read CEF dir: {e}"))?;
 
     let mut count = 0;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read CEF dir: {e}"))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
 
@@ -124,7 +125,9 @@ pub(super) fn copy_cef_files(cef_dir: &Path, bundle_dir: &Path) -> Result<(), St
 pub(super) fn copy_dir_flat(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
 
-    for entry in fs::read_dir(src).into_iter().flatten().flatten() {
+    let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", src.display());
+    for entry in fs::read_dir(src).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
         if entry.path().is_file() {
             let dest = dst.join(entry.file_name());
             link_or_copy(&entry.path(), &dest)?;
