@@ -157,7 +157,7 @@ fn write_info_plist(
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>13.0</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>{ui_element}{icon_file}{url_types}
 </dict>

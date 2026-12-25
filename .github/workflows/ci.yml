@@ -415,6 +415,15 @@ jobs:
           got=$("$bun_bin" --version)
           [ -n "$want" ] && [ "$got" = "$want" ] || { echo "bun version: got '$got', want '$want'"; exit 1; }
           codesign --verify --strict "$bun_bin"
+          # Info.plist must promise no macOS older than what the shipped binaries load on.
+          app=dist/tidalunar.app/Contents
+          floor=$(plutil -extract LSMinimumSystemVersion raw "$app/Info.plist")
+          framework="$app/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework"
+          for bin in "$framework" "$bun_bin"; do
+            min=$(otool -l "$bin" | grep -m1 -w minos | tr -dc '0-9.')
+            [ -n "$min" ] && [ "$(printf '%s\n' "$min" "$floor" | sort -V | tail -1)" = "$floor" ] \
+              || { echo "$bin needs macOS '$min', Info.plist promises $floor"; exit 1; }
+          done
 
       - name: Package Linux installers
         if: startsWith(matrix.target, 'linux-')
