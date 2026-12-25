@@ -297,7 +297,7 @@ fn verify_prestaged(args: &Args, staging_dir: &Path) -> Result<Verified> {
     let sig_b64 =
         fs::read_to_string(staging_dir.join(&sig_name)).context("read staged signature")?;
 
-    verify_manifest_signature(&bytes, &sig_b64)?;
+    verify_manifest_signature(&bytes, &sig_b64).inspect_err(|_| remove_staging(staging_dir))?;
 
     let manifest: Manifest = serde_json::from_slice(&bytes).context("parse staged manifest")?;
     manifest.verify_release(&args.version)?;
@@ -341,6 +341,7 @@ fn plan_updates<'a>(
         let staged_hash =
             sha256_file(&staged_path).with_context(|| format!("hash staged {rel_path}"))?;
         if staged_hash != entry.sha256 {
+            remove_staging(staging_dir);
             bail!(
                 "staged file {rel_path} hash mismatch: expected {}, got {staged_hash}",
                 entry.sha256
