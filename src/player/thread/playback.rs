@@ -479,12 +479,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         } else if incoming_finished && let Some(pending) = self.pending_crossfade.as_mut() {
             crate::vprintln!("[XFADE] the incoming track ended inside the fade");
             pending.incoming_finished = true;
-            // The same fact the callback needs, in the only form it can read. Without
-            // it an empty incoming ring is indistinguishable from a late one, and the
-            // envelope keeps advancing over silence to the end of its nominal length.
-            if let Some(xfade) = self.cpal_xfade.as_ref() {
-                xfade.in_eof.store(true, Relaxed);
-            }
         }
 
         // Arming is decided HERE rather than in the decode thread, on the played cursor

@@ -204,35 +204,6 @@ fn a_differing_rate_is_refused_only_where_the_engine_rate_moves() {
     }
 }
 
-/// A fade that outruns its incoming track has to end on audio that exists. `fade_pos`
-/// advances by the buffer length whether or not the incoming ring delivered. Without
-/// a refit the envelope reaches its end over silence: the outgoing track is already at
-/// zero gain and the incoming one has nothing left to carry.
-///
-/// Both halves of the contract are checked here. Unity must land on the last sample that
-/// exists, and the gain must not step at the splice: a step is a click, which is the
-/// failure a naive `len` substitution produces.
-#[test]
-fn a_refitted_fade_reaches_unity_without_a_gain_step() {
-    let (len, pos, available) = (1000usize, 400usize, 100usize);
-    let before = xfade_in_env(pos, len);
-
-    let (new_pos, new_len) =
-        refit_fade(pos, len, available).expect("a fade short of audio must be refitted");
-
-    assert!(
-        (xfade_in_env(new_pos, new_len) - before).abs() < 0.01,
-        "the gain jumped at the splice: {before} -> {}",
-        xfade_in_env(new_pos, new_len)
-    );
-    assert_eq!(
-        new_pos + available,
-        new_len,
-        "unity has to land on the last sample the incoming track can supply"
-    );
-    assert!((xfade_in_env(new_len, new_len) - 1.0).abs() < 1e-6);
-}
-
 /// A fade is bounded by what has actually landed, not by the track's size. Six seconds
 /// of a 4:20 CD FLAC is a fortieth of the file; demanding all of it is what made every
 /// song over two minutes forty-three a hard cut on first listen.
@@ -272,19 +243,4 @@ fn a_fade_is_bounded_by_the_bytes_actually_staged() {
         fade_len_from_staged(six_seconds, 1_000, 0, duration, per_second),
         six_seconds
     );
-}
-
-/// The refit is for a fade that cannot be honoured, never for one that can, and never for an
-/// incoming track with nothing left: forcing the position to `len` there drops the outgoing
-/// envelope to zero in one callback, and the mixer already degrades it to a plain fade-out.
-#[test]
-fn a_fade_that_can_be_honoured_or_has_no_audio_left_is_not_refitted() {
-    for (what, pos, len, available) in [
-        ("audio to spare", 400, 1000, 600),
-        ("plenty of audio", 400, 1000, 5000),
-        ("a finished fade", 1000, 1000, 0),
-        ("no audio left at all", 400, 1000, 0),
-    ] {
-        assert_eq!(refit_fade(pos, len, available), None, "{what}");
-    }
 }

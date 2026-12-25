@@ -53,35 +53,6 @@ pub(crate) fn fade_len_from_staged(
     len_samples.min(staged_samples)
 }
 
-/// Re-fit a running fade whose incoming track has no more than `available` samples left
-/// to give, ending the envelope on audio that exists instead of on silence.
-///
-/// Returns the new `(pos, len)`, or `None` when the fade already fits. Both move
-/// together on purpose: changing `len` alone jumps the phase from `pos/len` to
-/// `pos/len'`, and a gain step is a click. With `M` samples left at position `N`,
-/// `len' = M*len/(len-N)` and `pos' = len'-M` give `pos'/len' = N/len` (the phase is
-/// unchanged at the splice) and `(pos'+M)/len' = 1`; unity lands on the last sample
-/// that actually exists. Pure, to be unit-tested without the audio pipeline.
-pub(crate) fn refit_fade(pos: usize, len: usize, available: usize) -> Option<(usize, usize)> {
-    let remaining = len.saturating_sub(pos);
-    if available >= remaining {
-        return None;
-    }
-    // Nothing left at all is NOT this function's case. Jumping the position to `len`
-    // drops the OUTGOING envelope from cos(N/len) to zero in one callback (the very
-    // gain step this exists to avoid), and it does not bring the swap forward either,
-    // since that also waits on the outgoing track's own end. The result was silence on
-    // both sides for the rest of the outgoing track. An incoming track with nothing
-    // left is the "shorter than the fade" case, which the mixer already degrades to a
-    // plain fade-out by contributing exact zeros.
-    if available == 0 {
-        return None;
-    }
-    let scaled = (available as u64 * len as u64) / remaining.max(1) as u64;
-    let new_len = (scaled as usize).max(available);
-    Some((new_len - available, new_len))
-}
-
 /// Sum one callback's worth of both sources into `dst`, applying the envelopes and
 /// the master volume. `pos` is the fade position in samples at entry; the returned
 /// position saturates at `len`.

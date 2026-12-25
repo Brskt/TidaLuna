@@ -260,7 +260,6 @@ fn a_teardown_waits_out_a_swap_in_progress_and_promotes_it() {
         attach: Arc::new(Mutex::new(None)),
         cancel: Arc::new(AtomicBool::new(false)),
         out_eof: Arc::new(AtomicBool::new(false)),
-        in_eof: Arc::new(AtomicBool::new(false)),
         done: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     h.player.cpal_xfade = Some(link.clone());
@@ -382,7 +381,6 @@ fn finished_fade_link() -> crate::player::thread::output::CrossfadeLink {
         attach: Arc::new(Mutex::new(None)),
         cancel: Arc::new(AtomicBool::new(false)),
         out_eof: Arc::new(AtomicBool::new(false)),
-        in_eof: Arc::new(AtomicBool::new(false)),
         done: Arc::new(std::sync::atomic::AtomicU64::new(
             crate::player::thread::output::pack_xfade_done(1, SIX_SECONDS),
         )),
@@ -697,7 +695,6 @@ fn swapped_link() -> crate::player::thread::output::CrossfadeLink {
         attach: Arc::new(Mutex::new(None)),
         cancel: Arc::new(AtomicBool::new(false)),
         out_eof: Arc::new(AtomicBool::new(false)),
-        in_eof: Arc::new(AtomicBool::new(false)),
         done: Arc::new(std::sync::atomic::AtomicU64::new(
             crate::player::thread::output::pack_xfade_done(1, SIX_SECONDS),
         )),

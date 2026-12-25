@@ -37,7 +37,7 @@ fn apply_factor(samples: &mut [f32], factor: f32) {
     }
 }
 
-/// The three handles the control thread and the audio callback share to run a
+/// The handles the control thread and the audio callback share to run a
 /// fade. Grouped because they are only ever meaningful together: an offer, the
 /// retraction of an adopted one, and the completion word.
 #[derive(Clone)]
@@ -48,11 +48,6 @@ pub(in crate::player::thread) struct CrossfadeLink {
     /// end. The callback cannot tell an empty ring from a stalled one, and swapping
     /// on emptiness alone would retire a decoder that still had audio to produce.
     pub out_eof: Arc<AtomicBool>,
-    /// Set by the player thread once the INCOMING decoder can produce no more. The callback
-    /// sees only ring occupancy, which is mute about cause, and "late" and "over" call for
-    /// opposite answers: waiting out a late ring costs a moment of the fade, waiting out a
-    /// finished one holds the outgoing track open against silence to the end of the envelope.
-    pub in_eof: Arc<AtomicBool>,
     /// Published when a fade completes: the generation in the high 16 bits, and in the low 48
     /// how many samples of the INCOMING track were drained. One word, so a fresh generation can
     /// never be read beside a stale origin.
@@ -74,7 +69,6 @@ impl CrossfadeLink {
             attach,
             cancel: Arc::new(AtomicBool::new(false)),
             out_eof: Arc::new(AtomicBool::new(false)),
-            in_eof: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -145,9 +139,6 @@ pub(super) fn build_cpal_callback(
 ) -> impl FnMut(&mut [f32], &cpal::OutputCallbackInfo) + Send + 'static {
     let mut slot: Option<CrossfadeSlot> = None;
     let mut fade_pos: usize = 0;
-    // One rescale per fade. `M` shrinks as the tail is drained; recomputing it every
-    // tick would stretch the ending forever instead of reaching it.
-    let mut fade_rescaled = false;
     let mut xfade_gen: u16 = 0;
     // What the incoming track has actually been given to the device during the
     // overlap. This, not the stream total, is the new track's position at the swap.
@@ -200,7 +191,6 @@ pub(super) fn build_cpal_callback(
         if xfade.cancel.swap(false, Relaxed) {
             slot = None;
             fade_pos = 0;
-            fade_rescaled = false;
             xfade_in_played = 0;
         }
         // Adopt an offered slot. `try_lock` keeps the real-time path free of
@@ -217,13 +207,11 @@ pub(super) fn build_cpal_callback(
             if xfade.cancel.swap(false, Relaxed) {
                 slot = None;
                 fade_pos = 0;
-                fade_rescaled = false;
                 xfade_in_played = 0;
             }
             if attach.is_some() {
                 slot = attach.take();
                 fade_pos = 0;
-                fade_rescaled = false;
                 xfade_in_played = 0;
             }
         }
@@ -234,7 +222,7 @@ pub(super) fn build_cpal_callback(
         let out_factor = track_gains.factor(mode);
 
         // Copied out to keep no borrow of `slot` alive across the swap below.
-        let Some(mut len_samples) = slot.as_ref().map(|s| s.len_samples) else {
+        let Some(len_samples) = slot.as_ref().map(|s| s.len_samples) else {
             // One multiplier (a unity factor leaves `v` exactly as it was).
             let k = v * out_factor;
             let to_read = consumer.slots().min(data.len());
@@ -275,27 +263,6 @@ pub(super) fn build_cpal_callback(
             // Each voice at its own track's factor, before the envelopes sum them.
             apply_factor(&mut scratch_out[..out_n], out_factor);
             apply_factor(&mut scratch_in[..in_n], in_factor);
-
-            // A fade that outruns its incoming track finishes on the samples that remain
-            // rather than mixing silence. `fade_pos` advances by the pass length whether or
-            // not the incoming ring delivered, so without this the envelope runs out over
-            // nothing, leaving a hole where the new track should be at full volume. The
-            // arithmetic lives in `refit_fade`, pure and tested; only two facts come from
-            // here: where the envelope stands, and how much incoming audio will ever arrive.
-            if !fade_rescaled
-                && xfade.in_eof.load(Relaxed)
-                && let Some(active) = slot.as_mut()
-            {
-                fade_rescaled = true;
-                let available = in_n + active.consumer.slots();
-                if let Some((pos, len)) =
-                    crate::player::crossfade::refit_fade(fade_pos, len_samples, available)
-                {
-                    active.len_samples = len;
-                    len_samples = len;
-                    fade_pos = pos;
-                }
-            }
 
             fade_pos = crate::player::crossfade::mix_frames(
                 chunk,
@@ -338,7 +305,6 @@ pub(super) fn build_cpal_callback(
             // generation sees this clock.
             played_samples.store(xfade_in_played, Relaxed);
             fade_pos = 0;
-            fade_rescaled = false;
             xfade_gen = xfade_gen.wrapping_add(1).max(1);
             // Release: the player thread must not observe this generation beside a
             // stale origin.

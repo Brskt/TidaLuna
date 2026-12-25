@@ -332,10 +332,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // runs ahead and may already have parked at EOF before the fade arms. Reset
         // to false would then be a lie the callback waits on forever.
         xfade.out_eof.store(self.pending_complete, Relaxed);
-        // Cleared, unlike `out_eof` above: this decoder is spawned by this arm and
-        // cannot already have finished. A stale `true` from the previous fade would
-        // make the callback shorten this one against a full ring.
-        xfade.in_eof.store(false, Relaxed);
         *xfade.attach.lock().unwrap_or_else(|e| e.into_inner()) = Some(CrossfadeSlot {
             consumer,
             len_samples,
