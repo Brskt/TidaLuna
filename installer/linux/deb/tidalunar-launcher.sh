@@ -11,7 +11,10 @@ LOCK="${XDG_RUNTIME_DIR:-$USER_DIR}/tidalunar-launcher.lock"
 # the package. Until then a package bringing another payload (size and date) replaces it.
 # The app writes its mark under ~/.local/share, whatever XDG_DATA_HOME says.
 installed() {
-    [ -x "$USER_DIR/tidalunar" ] || return 1
+    # Neither starts when it is missing (a dead update) or empty (a power cut).
+    # A release that moves libcef must raise the sandbox protocol, to require a newer .deb.
+    [ -x "$USER_DIR/tidalunar" ] && [ -s "$USER_DIR/tidalunar" ] || return 1
+    [ -s "$USER_DIR/bin/cef/libcef.so" ] || return 1
     [ ! -e "${HOME:-}/.local/share/tidalunar/.update-mark.json" ] || return 0
     payload=$(stat -c '%s %Y' "$SYS_DIR/payload.tar.zst") || return 0
     [ "$(cat "$USER_DIR/.launcher-payload" 2>/dev/null)" = "$payload" ]
@@ -22,11 +25,14 @@ if ! installed; then
     mkdir -p "$USER_DIR"
     (
         flock -x 9
+        # The updater holds this lock while it swaps files; a filesystem without locks has no wait.
+        # The journal goes with the binary, or the app would restore its backups over these files.
+        flock -x 8 || :
         if ! installed; then
             # The binary takes its name only once the whole tree is on disk. A launch cut
             # anywhere, power loss included, extracts again.
             # Explicit --zstd (don't rely on tar autodetection).
-            if ! rm -f "$USER_DIR/tidalunar" \
+            if ! rm -f "$USER_DIR/tidalunar" "$USER_DIR/.update-journal.json" \
                 || ! stat -c '%s %Y' "$SYS_DIR/payload.tar.zst" >"$USER_DIR/.launcher-payload" \
                 || ! tar --zstd --no-same-owner --no-overwrite-dir --no-same-permissions \
                     --transform='s,^\./tidalunar$,./tidalunar.part,' \
@@ -38,7 +44,7 @@ if ! installed; then
                 exit 1
             fi
         fi
-    ) 9>"$LOCK"
+    ) 8<"$USER_DIR" 9>"$LOCK"
 fi
 
 # 2. Sandbox helper protocol-version compat check.
