@@ -1,10 +1,12 @@
 use std::fs;
-use std::io::Read;
-use std::path::Path;
-use std::process::Command;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio, exit};
+
+use serde_json::Value;
 
 use crate::manifest::generate_manifest;
-use crate::{project_root, run};
+use crate::project_root;
 
 mod bun;
 mod cef;
@@ -34,13 +36,9 @@ pub(crate) fn bundle(flags: &[String]) -> Result<(), String> {
         build_front(project_root)?;
     }
     println!("Building {profile}...");
-    let cef_dir = build_and_find_cef_dir(release)?;
+    let (cef_dir, exe_src) = build_and_find_cef_dir(release, EXE_NAME)?;
     println!("CEF dir: {}", cef_dir.display());
 
-    // 2. Locate target dir
-    let target_dir = project_root
-        .join("target")
-        .join(if release { "release" } else { "debug" });
     let bundle_dir = project_root.join("dist");
 
     // 4. Assembled from empty. A file left by another platform or an earlier build would be
@@ -67,11 +65,10 @@ pub(crate) fn bundle(flags: &[String]) -> Result<(), String> {
     // 5. Platform-specific bundling
     let bin_dir = bundle_dir.join("bin");
     if cfg!(target_os = "macos") {
-        bundle_macos(EXE_NAME, project_root, &target_dir, &cef_dir, &bundle_dir)?;
+        bundle_macos(EXE_NAME, project_root, &exe_src, &cef_dir, &bundle_dir)?;
     } else {
         // Linux/Windows: structured layout
         // Root: exe + updater + manifest
-        let exe_src = target_dir.join(EXE_NAME);
         let exe_dst = bundle_dir.join(EXE_NAME);
         link_or_copy(&exe_src, &exe_dst)?;
         println!("  Copied {EXE_NAME}");
@@ -122,15 +119,15 @@ pub(crate) fn build_updater(flags: &[String]) -> Result<(), String> {
         return Err("dist/manifest.json missing - run `cargo xtask bundle` first".into());
     }
 
-    let mut args = vec!["build", "--package", "updater"];
+    let mut args = vec!["--package", "updater"];
     if release {
         args.push("--release");
     }
-    run("cargo", &args)?;
-
-    let target_dir = project_root
-        .join("target")
-        .join(if release { "release" } else { "debug" });
+    let mut built = None;
+    cargo_build(&args, |msg| {
+        built = built_exe(msg, "updater").or(built.take())
+    })?;
+    let src = built.ok_or("cargo reported no updater binary")?;
 
     let updater_name = if cfg!(target_os = "windows") {
         "updater.exe"
@@ -138,7 +135,6 @@ pub(crate) fn build_updater(flags: &[String]) -> Result<(), String> {
         "updater"
     };
 
-    let src = target_dir.join(updater_name);
     let dst = bundle_dir.join(updater_name);
     fs::copy(&src, &dst).map_err(|e| format!("copy updater binary: {e}"))?;
 
@@ -156,6 +152,43 @@ fn refuse_unknown(flags: &[String], known: &[&str]) -> Result<(), String> {
         Some(other) => Err(format!("unknown argument: {other}")),
         None => Ok(()),
     }
+}
+
+fn cargo_build(args: &[&str], mut on_message: impl FnMut(&Value)) -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["build", "--message-format=json-render-diagnostics"])
+        .args(args);
+    // Progress and diagnostics stay on the inherited stderr; stdout carries only JSON.
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run cargo: {e}"))?;
+    let stdout = child.stdout.take().ok_or("cargo stdout was not captured")?;
+
+    // Read to the end before waiting, or a full pipe would stall cargo.
+    for line in BufReader::new(stdout).lines() {
+        let line = line.map_err(|e| format!("cannot read cargo output: {e}"))?;
+        if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+            on_message(&msg);
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for cargo: {e}"))?;
+    if !status.success() {
+        exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+/// The `name` binary where cargo says it wrote it: `CARGO_TARGET_DIR`, a `target-dir` setting
+/// or a build target each move it off `target/<profile>/`.
+fn built_exe(msg: &Value, name: &str) -> Option<PathBuf> {
+    if msg["reason"] != "compiler-artifact" || msg["target"]["name"] != name {
+        return None;
+    }
+    msg["executable"].as_str().map(PathBuf::from)
 }
 
 fn strip_binaries(bundle_dir: &Path) -> Result<(), String> {

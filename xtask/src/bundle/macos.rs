@@ -21,7 +21,7 @@ use crate::{numeric_version, read_workspace_version};
 pub(super) fn bundle_macos(
     exe_name: &str,
     project_root: &Path,
-    target_dir: &Path,
+    exe_src: &Path,
     cef_dir: &Path,
     bundle_dir: &Path,
 ) -> Result<(), String> {
@@ -41,8 +41,7 @@ pub(super) fn bundle_macos(
     let version = numeric_version(&read_workspace_version()?, 3);
 
     // Copy main binary
-    let exe_src = target_dir.join(exe_name);
-    fs::copy(&exe_src, macos_dir.join(exe_name)).map_err(|e| format!("copy main binary: {e}"))?;
+    fs::copy(exe_src, macos_dir.join(exe_name)).map_err(|e| format!("copy main binary: {e}"))?;
     println!("  Copied {exe_name}");
 
     // Copy CEF framework (recursive, preserving symlinks)
@@ -83,7 +82,7 @@ pub(super) fn bundle_macos(
         let helper_macos = helper_contents.join("MacOS");
 
         fs::create_dir_all(&helper_macos).map_err(|e| format!("create helper dir: {e}"))?;
-        fs::copy(&exe_src, helper_macos.join(&helper_name))
+        fs::copy(exe_src, helper_macos.join(&helper_name))
             .map_err(|e| format!("copy helper binary: {e}"))?;
         write_info_plist(&helper_contents, &helper_name, &version, true)?;
     }

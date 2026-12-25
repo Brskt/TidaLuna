@@ -1,15 +1,20 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio, exit};
+
+use serde_json::Value;
+
+use super::{built_exe, cargo_build};
 
 /// Kinds cargo keeps as a prefix on each `linked_paths` entry.
 const LINK_KINDS: [&str; 5] = ["native=", "dependency=", "crate=", "framework=", "all="];
 
-/// Build the binary and return the CEF distribution cef-dll-sys linked it against.
-/// The path is read from cargo's JSON messages: the build-dir layout is internal to
-/// cargo and moved in 1.100, which left a glob over it with nothing to find.
-pub(super) fn build_and_find_cef_dir(release: bool) -> Result<PathBuf, String> {
+/// Build the binary; return the CEF distribution cef-dll-sys linked it against, and `exe_name`.
+/// Both are read from cargo's JSON messages: the build-dir layout is internal to cargo and moved
+/// in 1.100, which left a glob over it with nothing to find.
+pub(super) fn build_and_find_cef_dir(
+    release: bool,
+    exe_name: &str,
+) -> Result<(PathBuf, PathBuf), String> {
     // Only match the CEF library for the current target (avoids picking Linux dirs on Windows)
     let cef_marker = if cfg!(target_os = "windows") {
         "libcef.dll"
@@ -18,39 +23,23 @@ pub(super) fn build_and_find_cef_dir(release: bool) -> Result<PathBuf, String> {
     } else {
         "libcef.so"
     };
+    let name = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
 
-    let mut cmd = Command::new("cargo");
-    cmd.args(["build", "--message-format=json-render-diagnostics"]);
-    if release {
-        cmd.arg("--release");
-    }
-    // Progress and diagnostics stay on the inherited stderr; stdout carries only JSON.
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run cargo: {e}"))?;
-    let stdout = child.stdout.take().ok_or("cargo stdout was not captured")?;
-
-    // Read to the end before waiting, or a full pipe would stall cargo.
     let mut found: Vec<PathBuf> = Vec::new();
-    for line in BufReader::new(stdout).lines() {
-        let line = line.map_err(|e| format!("cannot read cargo output: {e}"))?;
-        for dir in linked_dirs(&line) {
+    let mut exe = None;
+    let args: &[&str] = if release { &["--release"] } else { &[] };
+    cargo_build(args, |msg| {
+        for dir in linked_dirs(msg) {
             if dir.join(cef_marker).exists() && !found.contains(&dir) {
                 found.push(dir);
             }
         }
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed to wait for cargo: {e}"))?;
-    if !status.success() {
-        exit(status.code().unwrap_or(1));
-    }
+        exe = built_exe(msg, name).or(exe.take());
+    })?;
+    let exe = exe.ok_or_else(|| format!("cargo reported no {name} binary"))?;
 
     match found.as_slice() {
-        [dir] => Ok(dir.clone()),
+        [dir] => Ok((dir.clone(), exe)),
         [] => Err(format!("no library path from the build holds {cef_marker}")),
         _ => Err(format!(
             "several library paths hold {cef_marker}: {found:?}"
@@ -59,10 +48,7 @@ pub(super) fn build_and_find_cef_dir(release: bool) -> Result<PathBuf, String> {
 }
 
 /// The directories a `build-script-executed` message adds to the library search path.
-fn linked_dirs(line: &str) -> Vec<PathBuf> {
-    let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
-        return Vec::new();
-    };
+fn linked_dirs(msg: &Value) -> Vec<PathBuf> {
     if msg["reason"] != "build-script-executed" {
         return Vec::new();
     }
