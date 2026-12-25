@@ -2,11 +2,13 @@
 //! socket pair, which the test plays by hand.
 
 use super::{Playback, Server, Sink};
+use crate::platform::peer_credentials::{enable_peer_credentials, recv_with_sender};
 use crate::state::HANG_GUARD;
 use pulseaudio::protocol::stream::BufferAttr;
 use pulseaudio::protocol::{self, Command};
-use std::io::BufReader;
-use std::os::unix::net::UnixStream;
+use std::io::{BufReader, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::mpsc;
 
 /// The server's side of a stream.
@@ -100,4 +102,20 @@ fn a_stream_the_server_ends_is_reported_lost() {
         protocol::write_command_message(desk.peer.get_mut(), 0, &killed, desk.version).unwrap();
     }
     lost.recv_timeout(HANG_GUARD).expect("the end went unheard");
+}
+
+/// PulseAudio asks for credentials only once it has accepted. The greeting may be queued by then,
+/// and unsigned it names nobody.
+#[test]
+fn a_greeting_sent_before_the_server_asks_still_names_its_sender() {
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    theirs.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    std::thread::spawn(move || Server::greet(ours, Vec::new(), super::PLAYS).err());
+    // One byte here means the whole greeting is queued (it goes out in one write).
+    theirs.read_exact(&mut [0]).unwrap();
+    enable_peer_credentials(&theirs).unwrap();
+    let theirs = UnixDatagram::from(OwnedFd::from(theirs));
+    let (_, sender) = recv_with_sender(&theirs, &mut [0; 16]).unwrap();
+    // SAFETY: `getuid` takes nothing and cannot fail.
+    assert_eq!(sender, Some(unsafe { libc::getuid() }));
 }

@@ -22,7 +22,7 @@ pub(super) const PLAYS: u16 = 23;
 const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// A server drops a client whose cookie has another length. PipeWire reads nothing in it;
-/// PulseAudio compares it for a client that sends no credentials, as this one.
+/// PulseAudio compares it only for a client that its credentials do not admit.
 const COOKIE_LEN: usize = 256;
 
 /// One connection. The server ends everything it holds for it when it closes.
@@ -99,6 +99,11 @@ impl Server {
         cookie.resize(COOKIE_LEN, 0);
         socket.set_read_timeout(Some(ANSWER_WAIT))?;
         socket.set_write_timeout(Some(ANSWER_WAIT))?;
+        // Signs every send. Unasked, the kernel skips those made between the server's accept and
+        // its own request for credentials, and PulseAudio then takes this client for a stranger.
+        if let Err(e) = crate::platform::peer_credentials::enable_peer_credentials(&socket) {
+            crate::vprintln!("[PULSE]  credentials may not be sent: {e}");
+        }
         let mut server = Self {
             reader: BufReader::new(socket),
             version,
