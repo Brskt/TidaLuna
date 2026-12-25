@@ -66,7 +66,7 @@ fn usage() {
     eprintln!("  build-updater    Build the updater crate and copy to dist/updater/");
     eprintln!("                   --release  Build in release mode");
     eprintln!("  package          Build a platform installer from dist/");
-    eprintln!("                   --release  Build payload in release mode (recommended)");
+    eprintln!("                   --release  Ignored: the profile is the one `bundle` built");
     eprintln!(
         "                   --target <windows-nsis|linux-deb|linux-tarball>  Format (default: windows-nsis)"
     );

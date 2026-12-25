@@ -79,6 +79,20 @@ pub(crate) fn delta(flags: &[String]) -> Result<(), String> {
             ));
         }
     };
+    // A manifest says `windows` where the archive is named `win32`.
+    let os = if target == "win32" {
+        "windows"
+    } else {
+        &target
+    };
+    let expected = format!("{os}-{arch}");
+    if new.target != expected {
+        return Err(format!(
+            "{} holds a {} payload, not {expected}",
+            dist_dir.display(),
+            new.target
+        ));
+    }
     let version = new.version.clone();
     let out_dir = project_root.join("target").join("installer");
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;

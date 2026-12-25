@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::deb::deb_file_name;
-use super::{payload_target, render_template};
+use super::{check_dist, render_template};
 use crate::{project_root, read_workspace_version, run_status};
 
 /// The tarball's top folder, and its file name before `.tar.gz`.
@@ -14,10 +14,7 @@ fn tarball_bundle_name(version: &str, arch: &str) -> String {
 pub(super) fn package_linux_tarball(arch: &str) -> Result<(), String> {
     let project_root = project_root()?;
     let dist = project_root.join("dist");
-    if !dist.is_dir() {
-        return Err("dist/ missing - run `cargo xtask bundle` first".into());
-    }
-    payload_target(&dist, "linux", arch)?;
+    check_dist(&dist, "updater", "linux", arch)?;
 
     let version = read_workspace_version()?;
     let out_dir = project_root.join("target").join("installer");

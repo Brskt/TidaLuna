@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::manifest::Manifest;
+use crate::read_workspace_version;
 
 mod deb;
 mod nsis;
@@ -43,7 +44,8 @@ fn check_dist(dist: &Path, updater: &str, os: &str, arch: &str) -> Result<String
     payload_target(dist, os, arch)
 }
 
-/// The `{os}-{arch}` target, once `dist/manifest.json` is checked to carry it.
+/// The `{os}-{arch}` target, once `dist/manifest.json` is checked to carry it, and the version
+/// that names the package.
 fn payload_target(dist: &Path, os: &str, arch: &str) -> Result<String, String> {
     let manifest_data =
         fs::read_to_string(dist.join("manifest.json")).map_err(|e| e.to_string())?;
@@ -53,6 +55,13 @@ fn payload_target(dist: &Path, os: &str, arch: &str) -> Result<String, String> {
         return Err(format!(
             "dist/ payload target {} does not match --arch {} (expected {})",
             manifest.target, arch, expected
+        ));
+    }
+    let version = read_workspace_version()?;
+    if manifest.version != version {
+        return Err(format!(
+            "dist/ holds {}, Cargo.toml says {version} - run `cargo xtask bundle` again",
+            manifest.version
         ));
     }
     Ok(expected)
