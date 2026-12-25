@@ -248,7 +248,7 @@ pub(super) fn meets_min_version(installed: &str, min_version: &str) -> bool {
 }
 
 /// Path to the system bootstrap's protocol-version file, populated by the
-/// .deb's data.tar at install time. Track 2 (`apt upgrade tidalunar`) bumps
+/// .deb's data.tar at install time. Track 2 (installing a newer .deb) bumps
 /// this; Track 1 (in-app updater) reads it.
 #[cfg(target_os = "linux")]
 const SYSTEM_PROTOCOL_PATH: &str = "/usr/lib/tidalunar/SANDBOX_PROTOCOL_VERSION";
@@ -288,8 +288,8 @@ pub(super) fn check_sandbox_protocol(
     if required > system_protocol {
         anyhow::bail!(
             "Update v{} requires sandbox helper protocol {}, but system has {}. \
-             Run 'sudo apt upgrade tidalunar' (or download a newer .deb from \
-             https://github.com/{}/{}/releases) and try again.",
+             Download a newer .deb from https://github.com/{}/{}/releases, \
+             install it and try again.",
             manifest.version,
             required,
             system_protocol,

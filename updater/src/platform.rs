@@ -31,7 +31,7 @@ pub(crate) fn enforce_sandbox_protocol_gate(manifest: &Manifest) -> Result<(), a
     if required > system {
         bail!(
             "Update v{} requires sandbox helper protocol {}, but system has {}. \
-             Run 'sudo apt upgrade tidalunar' and re-launch.",
+             Install a newer .deb and re-launch.",
             manifest.version,
             required,
             system,
