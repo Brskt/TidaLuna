@@ -148,7 +148,8 @@ pub(super) async fn fetch_cover(url: &str) -> Option<Picture> {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(e) => {
-                crate::vprintln!("[DOWNLOAD] Cover body read failed: {e}");
+                let e = anyhow::Error::new(e);
+                crate::vprintln!("[DOWNLOAD] Cover body read failed: {e:#}");
                 return None;
             }
         };

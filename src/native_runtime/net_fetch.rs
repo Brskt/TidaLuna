@@ -249,7 +249,15 @@ async fn run_fetch(req: Value, host: &Host) {
             ));
             return;
         }
-        Err(crate::state::ReadFault::Transport(e)) => {
+        Err(fault) => {
+            let e = PluginFetchError::of_read(fault);
+            crate::vprintln!(
+                "[NATIVE:FETCH] {} {} {} ERR {}",
+                plugin,
+                method,
+                crate::util::redact_url_query(&url),
+                e
+            );
             host.send_raw(build_error_result(&parsed.req_id, &e.to_string()));
             return;
         }

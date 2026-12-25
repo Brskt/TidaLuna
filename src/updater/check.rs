@@ -40,7 +40,7 @@ pub(crate) async fn check_for_update(channel: UpdateChannel) -> CheckOutcome {
     let releases = match fetch_gh_releases(client).await {
         Ok(r) => r,
         Err(e) => {
-            crate::vprintln!("[UPDATER] Failed to fetch releases: {e}");
+            crate::vprintln!("[UPDATER] Failed to fetch releases: {e:#}");
             let reason = match e.downcast_ref::<Paused>() {
                 Some(paused) => paused.to_string(),
                 None => "Could not reach the release list".to_string(),

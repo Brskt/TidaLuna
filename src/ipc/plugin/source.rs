@@ -304,7 +304,7 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_CODE_BYTES: usize = 16 * 1024 * 1024;
 
 /// [`read_capped`] with its fault told for a plugin source: the cap as an `OverCap`, a transport
-/// failure named for `what`, a timeout kept typed for `SourceFault::of`.
+/// failure named for `what`, its causes kept for `SourceFault::of`.
 pub(super) async fn read_bytes_capped(
     resp: reqwest::Response,
     max: usize,
@@ -312,11 +312,9 @@ pub(super) async fn read_bytes_capped(
 ) -> anyhow::Result<Vec<u8>> {
     read_capped(resp, max).await.map_err(|fault| match fault {
         ReadFault::Over(cap) => anyhow::Error::new(cap),
-        // A timeout stays typed: `SourceFault::of` tells a stalled body by it.
-        ReadFault::Transport(e) if e.is_timeout() => {
+        ReadFault::Transport(e) => {
             anyhow::Error::new(e).context(format!("{what} transport failed"))
         }
-        ReadFault::Transport(e) => anyhow::anyhow!("{what} transport failed: {e}"),
     })
 }
 

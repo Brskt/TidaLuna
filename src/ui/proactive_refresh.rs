@@ -168,7 +168,14 @@ impl SentRefresh {
         };
 
         let status = resp.status().as_u16();
-        let resp_body = resp.text().await.unwrap_or_default();
+        let resp_body = match resp.text().await {
+            Ok(body) => body,
+            Err(e) => {
+                let e = anyhow::Error::new(e.without_url());
+                crate::verr!("[AUTH]   Refresh: {status}, body not read: {e:#}");
+                return RefreshVerdict::Inconclusive;
+            }
+        };
 
         let verdict = RefreshVerdict::classify(status, &resp_body);
         match &verdict {

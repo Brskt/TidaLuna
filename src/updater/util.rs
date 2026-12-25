@@ -38,10 +38,15 @@ pub(super) async fn fetch_capped(
     if !resp.status().is_success() {
         anyhow::bail!("{what} download returned {}", resp.status());
     }
-    // Formatted, not wrapped: its cap would print twice in a full chain.
     crate::state::read_capped(resp, max)
         .await
-        .map_err(|e| anyhow::anyhow!("{what}: {e}"))
+        .map_err(|fault| match fault {
+            crate::state::ReadFault::Transport(e) => {
+                anyhow::Error::new(e).context(format!("download {what}"))
+            }
+            // Formatted, not wrapped: the cap would print twice in a full chain.
+            over @ crate::state::ReadFault::Over(_) => anyhow::anyhow!("{what}: {over}"),
+        })
 }
 
 /// The shortest pause after a refusal without `retry-after`. GitHub asks for a minute when it
