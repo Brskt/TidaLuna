@@ -116,16 +116,16 @@ impl Player {
         event_seq
     }
 
-    /// `opening` applies only when the load changes track: a same-track load restarts or
-    /// re-asserts in place.
+    /// `opening` is unused by a re-assert in place, which keeps its position, and by a restart of
+    /// the committed track, which opens at 0.
     pub fn load(&self, track: TrackInfo, intent: LoadIntent, opening: ResumePolicy) {
         let LoadIntent { restart, want_play } = intent;
         // Idempotent reconcile: when the SDK re-loads the track currently COMMITTED in
         // the pipeline, either restart it (a fresh play instance) or resume it in place
-        // (a keep-position re-assert), without a full rebuild. The comparison is against
-        // the committed track (set by the player thread in handle_load), never the
-        // requested track: a duplicate load racing a still-in-flight load of a
-        // different track cannot falsely match and touch a stale pipeline. stop() is
+        // (a keep-position re-assert), without a full rebuild. A match needs the committed
+        // track (set by the player thread in handle_load), not the requested one alone: a
+        // duplicate load racing a still-in-flight load of a different track cannot falsely
+        // match and touch a stale pipeline. stop() is
         // pause-retain, and the committed track survives. A genuine track change
         // (different canonical id/format) falls through to a full load.
         let canonical_url_id = canonical_track_id(&track.url);
@@ -141,7 +141,13 @@ impl Player {
                 .as_ref()
                 .is_some_and(|c| c.names(canonical_url_id, &track.format))
         };
-        if same_committed {
+        // A newer load may have published over the committed track, which is then loaded again.
+        let still_the_source = CURRENT_TRACK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained()
+            .is_some_and(|r| canonical_track_id(&r.track.url) == canonical_url_id);
+        if same_committed && still_the_source {
             if restart {
                 // Fresh play instance (TIDAL minted a new referenceId, threaded here as
                 // `restart`): per the SDK's load contract (load = start at 0), restart from 0
@@ -200,6 +206,11 @@ impl Player {
             });
             return;
         }
+        let opening = if same_committed && restart {
+            ResumePolicy::Restart
+        } else {
+            opening
+        };
         // Different track (genuine select / queue advance): fresh load. `want_play` folds
         // the SELECT's play-intent into the load: no separate player.play arrives while
         // the OLD track is still committed (decide_play would Resume it -> audible bleed).
