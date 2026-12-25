@@ -10,6 +10,8 @@ pub(crate) mod durable_fs;
 pub(crate) mod install_guard;
 pub(crate) mod js_actions;
 pub(crate) mod media_controls;
+#[cfg(target_os = "linux")]
+pub(crate) mod peer_credentials;
 pub(crate) mod process_args;
 pub(crate) mod quit;
 pub(crate) mod refusal;
