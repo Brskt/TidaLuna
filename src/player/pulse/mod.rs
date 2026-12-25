@@ -2,6 +2,10 @@
 //! the outputs as Chromium does, and TIDAL joins the two lists by name: an ALSA name matches none,
 //! and an output only Chromium lists cannot be picked.
 
+mod playback;
+
+pub(super) use playback::Playback;
+
 use pulseaudio::protocol::{self, Command, CommandReply, Prop, Props, ProtocolError};
 use std::ffi::CString;
 use std::io::{BufReader, Read, Write};
@@ -197,3 +201,7 @@ fn identity() -> Props {
     }
     props
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/player/pulse.rs"]
+pub(super) mod tests;
