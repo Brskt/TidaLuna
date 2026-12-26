@@ -35,7 +35,6 @@ pub(crate) fn renderer_config_js() -> String {
 /// What `init_script` publishes as `window.__TIDALUNAR_*__` before the page runs.
 pub(crate) struct InitGlobals {
     pub platform: &'static str,
-    pub close_to_tray: bool,
     pub auto_check: bool,
     pub update_channel: &'static str,
     pub receiver_always_on: bool,
@@ -60,10 +59,9 @@ fn millis(d: Duration) -> Value {
 
 pub(crate) fn init_globals_js(g: &InitGlobals) -> String {
     let mut js = String::new();
-    let globals: [(&str, Value); 15] = [
+    let globals: [(&str, Value); 14] = [
         ("PLATFORM", json!(g.platform)),
         ("HOST_VERSION", json!(crate::state::PRODUCT_TOKEN)),
-        ("CLOSE_TO_TRAY", json!(g.close_to_tray)),
         ("AUTO_CHECK", json!(g.auto_check)),
         ("UPDATE_CHANNEL", json!(g.update_channel)),
         ("RECEIVER_ALWAYS_ON", json!(g.receiver_always_on)),

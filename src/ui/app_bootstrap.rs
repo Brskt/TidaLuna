@@ -389,7 +389,6 @@ wrap_browser_process_handler! {
             };
             let globals = crate::frontend::prologue::InitGlobals {
                 platform,
-                close_to_tray,
                 auto_check,
                 update_channel,
                 receiver_always_on,

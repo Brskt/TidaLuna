@@ -95,6 +95,8 @@ fn is_invoke_channel(channel: &str) -> bool {
         || channel == "settings.set_audio_cache_size"
         || channel == "settings.plugin_update_at_boot"
         || channel == "settings.store_repair"
+        || channel == "settings.close_to_tray_state"
+        || channel == "settings.set_close_to_tray"
 }
 
 /// Privileged-frame gate decision: an untrusted frame's privileged channel is refused

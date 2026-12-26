@@ -147,40 +147,6 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         "web.loaded" => {
             crate::ui::proactive_refresh::trigger_if_needed();
         }
-        "settings.close_to_tray" => {
-            crate::vprintln!("[TRAY]   IPC settings.close_to_tray received");
-            let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(false);
-            crate::state::db().post_latest(Setting::CloseToTray, move |_, conn| {
-                crate::settings::save_close_to_tray(conn, enabled);
-            });
-            if enabled {
-                let created = if !crate::platform::tray::has_tray() {
-                    crate::platform::tray::create_tray()
-                } else {
-                    true
-                };
-                with_state(|state| {
-                    state.close_to_tray = created;
-                });
-                if !created {
-                    crate::state::db().post_latest(Setting::CloseToTray, |_, conn| {
-                        crate::settings::save_close_to_tray(conn, false);
-                    });
-                    crate::app_state::eval_js(
-                        "if(typeof window.__LUNAR_SET_CLOSE_TO_TRAY__==='function')\
-                         window.__LUNAR_SET_CLOSE_TO_TRAY__(false);",
-                    );
-                }
-            } else {
-                with_state(|state| {
-                    state.close_to_tray = false;
-                });
-                crate::platform::tray::destroy_tray();
-                if let Some(window) = AppWindow::current() {
-                    window.show();
-                }
-            }
-        }
         #[cfg(target_os = "windows")]
         "settings.volume_sync" => {
             let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(true);
@@ -346,6 +312,24 @@ fn open_for_page<T: AsRef<std::ffi::OsStr>>(channel: &str, target: impl FnOnce()
         return;
     };
     open_in_os(target(), Opener::Page(ticket));
+}
+
+/// Creates or removes the tray and answers whether closing the window now keeps the app running.
+pub(crate) fn set_close_to_tray(enabled: bool) -> bool {
+    let on = enabled && (crate::platform::tray::has_tray() || crate::platform::tray::create_tray());
+    crate::state::db().post_latest(Setting::CloseToTray, move |_, conn| {
+        crate::settings::save_close_to_tray(conn, on);
+    });
+    with_state(|state| {
+        state.close_to_tray = on;
+    });
+    if !enabled {
+        crate::platform::tray::destroy_tray();
+        if let Some(window) = AppWindow::current() {
+            window.show();
+        }
+    }
+    on
 }
 
 pub(crate) fn notify_window_state(

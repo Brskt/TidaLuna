@@ -412,22 +412,6 @@ const init = async () => {
         console.error("[luna] Output level resync failed:", e),
     );
 
-    // Hydrate close-to-tray from Rust-persisted value and expose setter for Rust
-    {
-        const { store } = require("../plugins/lib/src/redux/store");
-        const setCloseToTray = (enabled: boolean) => {
-            const desktop = store.getState().settings?.desktop;
-            if (desktop && desktop.closeToTray !== enabled) {
-                store.dispatch({
-                    type: "settings/DESKTOP_SETTINGS_UPDATED",
-                    payload: { ...desktop, closeToTray: enabled },
-                });
-            }
-        };
-        (window as any).__LUNAR_SET_CLOSE_TO_TRAY__ = setCloseToTray;
-        setCloseToTray(!!(window as any).__TIDALUNAR_CLOSE_TO_TRAY__);
-    }
-
     // The native menu's Log Out calls this. Read now, before `jsrt.load_plugins`, because a
     // plugin can overwrite `__lunaRawDispatch` afterwards.
     pinLogout(window, store.__lunaRawDispatch);
@@ -566,11 +550,6 @@ const init = async () => {
             if (refusalStands()) return;
             sendIpc("player.seek", time);
             _forceTimeDispatch = true;
-        });
-        add("settings/TOGGLE_CLOSE_TO_TRAY", () => {
-            const { store } = require("../plugins/lib/src/redux/store");
-            const current = store.getState().settings?.desktop?.closeToTray ?? false;
-            sendIpc("settings.close_to_tray", !current);
         });
     }
 

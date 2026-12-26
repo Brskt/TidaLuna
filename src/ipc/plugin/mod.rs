@@ -296,6 +296,16 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             );
             crate::vprintln!("[CACHE]  Cap set to {gb} GB");
         }
+        "settings.close_to_tray_state" => {
+            let on = with_state(|state| state.close_to_tray).unwrap_or(false);
+            ipc_callback_ok(&callback, &on.to_string());
+        }
+        // On the UI thread, which owns the tray.
+        "settings.set_close_to_tray" => {
+            let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+            let on = crate::ipc::window::set_close_to_tray(enabled);
+            ipc_callback_ok(&callback, &on.to_string());
+        }
         "settings.plugin_update_at_boot" => {
             plugin_db::answer_from_db(PAGE, msg.raw_len, callback, |_, settings| {
                 Ok(crate::settings::load_plugin_update_at_boot(settings).to_string())
