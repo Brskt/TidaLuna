@@ -463,7 +463,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if let Some(ref tx) = self.decode_cmd_tx {
             let _ = tx.send(DecodeCommand::Pause);
         }
-        // A fade's decoder too, or it polls its full ring every millisecond until the resume.
+        // A fade's decoder too, or it keeps waking on its full ring until the resume.
         if let Some(ref fade) = self.pending_crossfade {
             let _ = fade.cmd_tx.send(DecodeCommand::Pause);
         }

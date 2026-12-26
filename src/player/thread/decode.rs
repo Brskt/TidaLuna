@@ -49,6 +49,10 @@ enum PushOutcome {
     Interrupted(PushInterrupt, usize),
 }
 
+/// How long a push waits on a full ring before it looks again. The ring holds two seconds of
+/// audio, and a command ends the wait at once.
+const FULL_RING_WAIT: Duration = Duration::from_millis(100);
+
 /// The one path samples take to the ring. A push that cannot answer `Stop` leaves a decode
 /// thread nothing can retire, and both callers need that handling.
 fn push_samples(
@@ -60,8 +64,9 @@ fn push_samples(
     first_push_logged: &mut bool,
 ) -> PushOutcome {
     let mut offset = 0;
+    let mut received = None;
     while offset < samples.len() {
-        if let Ok(cmd) = cmd_rx.try_recv() {
+        if let Some(cmd) = received.take().or_else(|| cmd_rx.try_recv().ok()) {
             let interrupt = match cmd {
                 DecodeCommand::Stop => Some(PushInterrupt::Stop),
                 DecodeCommand::Pause => Some(PushInterrupt::Pause),
@@ -75,13 +80,20 @@ fn push_samples(
 
         // Gated until the callback adopted the last seek: audio pushed before its drain would be
         // drained with the old position's. The command poll above keeps running while gated.
-        let available = if epoch.caught_up() {
-            producer.slots()
-        } else {
-            0
-        };
-        if available == 0 {
+        if !epoch.caught_up() {
             std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let available = producer.slots();
+        if available == 0 {
+            match cmd_rx.recv_timeout(FULL_RING_WAIT) {
+                Ok(cmd) => received = Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Nobody is left to send a `Stop`, and waiting again would return at once.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return PushOutcome::Interrupted(PushInterrupt::Stop, offset);
+                }
+            }
             continue;
         }
 
@@ -578,7 +590,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                             return;
                         }
                         // A pause does not make these samples uninteresting, it only stops the
-                        // ring from draining. Pushing through would spin on a ring nothing
+                        // ring from draining. Pushing through would wait on a ring nothing
                         // empties; the resume delivers them instead.
                         PushRun::Paused(rest) => {
                             pending_tail = rest;
@@ -601,7 +613,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                         Ok(DecodeCommand::Seek(time, gen_id)) => {
                             // A refusal leaves the reader at EOF with the tail still owed, so
                             // this stays parked to keep it. Pushing it here is not the
-                            // alternative: arriving paused, it would spin on a ring the pause
+                            // alternative: arriving paused, it would wait on a ring the pause
                             // stopped draining.
                             // No folding while parked: the first seek that moves the reader leaves
                             // this loop, and the command loop folds whatever queued behind it.
