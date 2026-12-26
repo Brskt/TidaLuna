@@ -135,19 +135,13 @@ fn run(args: Args) -> Result<()> {
     #[cfg(target_os = "windows")]
     let install_lock = match lock::try_acquire()? {
         Some(lock) => lock,
-        None => {
-            show_error("Another TidaLunar installer is running. Update aborted.");
-            bail!("install/update mutex held by another process");
-        }
+        None => bail!("another TidaLunar installer or updater is running"),
     };
     // A filesystem that takes no lock leaves the apply unmarked.
     #[cfg(target_os = "linux")]
     let install_lock = match install_lock::try_acquire_in(&args.app_dir) {
         Ok(Some(lock)) => Some(lock),
-        Ok(None) => {
-            show_error("Another TidaLunar update is running. Update aborted.");
-            bail!("update lock held by another process");
-        }
+        Ok(None) => bail!("another TidaLunar update is running"),
         Err(e) => {
             say!("[updater] Update lock unavailable ({e}); applying without it");
             None
