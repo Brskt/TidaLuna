@@ -1,4 +1,5 @@
 pub(crate) mod app_lock;
+pub(crate) mod autostart;
 #[cfg(target_os = "macos")]
 pub(crate) mod cef_app;
 #[cfg(target_os = "macos")]

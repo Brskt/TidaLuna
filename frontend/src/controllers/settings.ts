@@ -1,6 +1,9 @@
 import { showErrorBanner } from "../banner";
 import { invokeIpc } from "../ipc";
 
+// TIDAL's Startup and close-to-tray switches, which it reads here as its page boots. Rust holds
+// their state: the system's login entry, the tray.
+
 const ask = (channel: string): Promise<boolean> =>
     invokeIpc(channel).then(
         (on) => on === true,
@@ -12,7 +15,7 @@ const ask = (channel: string): Promise<boolean> =>
 
 const appStore = () => require("../../plugins/lib/src/redux/store").store;
 
-const showDesktop = (change: { closeToTray?: boolean }) => {
+const showDesktop = (change: { autoStartMode?: number; closeToTray?: boolean }) => {
     const store = appStore();
     const desktop = store.getState().settings?.desktop;
     store.dispatch({ type: "settings/DESKTOP_SETTINGS_UPDATED", payload: { ...desktop, ...change } });
@@ -51,11 +54,22 @@ export const createUserSettings = () => {
 
     return {
         get: (key: string) => {
+            if (key === "autostart") return ask("settings.autostart_state").then(Number);
             if (key === "closeToTray") return closeToTray;
             return others.get(key);
         },
         set: (key: string, value: any) => {
-            if (key === "closeToTray") {
+            if (key === "autostart") {
+                void apply(
+                    "settings.set_autostart",
+                    !!value,
+                    (actual) => showDesktop({ autoStartMode: Number(actual) }),
+                    (why) =>
+                        why
+                            ? `TidaLunar could not change its launch at login: ${why}.`
+                            : "Launch at login is switched off in your system's startup apps.",
+                );
+            } else if (key === "closeToTray") {
                 closeToTray = !!value;
                 void apply(
                     "settings.set_close_to_tray",

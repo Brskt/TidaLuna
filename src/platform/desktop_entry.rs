@@ -188,7 +188,7 @@ const EXEC_RESERVED: &[char] = &[
 /// One `Exec` argument, quoted only when it has to be: a path that needs
 /// nothing stays byte for byte what earlier versions wrote. `%` is doubled
 /// either way, because the launcher reads it as a field code.
-fn quote_exec_arg(arg: &str) -> String {
+pub(crate) fn quote_exec_arg(arg: &str) -> String {
     let quoted = arg.contains(EXEC_RESERVED);
     let mut out = String::with_capacity(arg.len() + 2);
     if quoted {

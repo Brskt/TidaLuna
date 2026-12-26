@@ -583,6 +583,14 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Classes\tidal"
   ${EndIf}
 
+  ; Launch at login, written by the app: removed only while it names this install. Must match
+  ; run_command in src/platform/autostart/windows.rs.
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TidaLunar"
+  ${If} $0 == '"$INSTDIR\tidalunar.exe"'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TidaLunar"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "TidaLunar"
+  ${EndIf}
+
   ; What Windows keeps of the native plugins' containers, which nothing else removes. Must match
   ; name_for in src/native_runtime/barrier/container.rs.
   FindFirst $R3 $R4 "$LOCALAPPDATA\Packages\tidalunar-native-*"

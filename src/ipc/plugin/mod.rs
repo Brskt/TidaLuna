@@ -296,6 +296,21 @@ pub(crate) fn handle_plugin_ipc(msg: IpcMessage, query_id: i64, callback: IpcCal
             );
             crate::vprintln!("[CACHE]  Cap set to {gb} GB");
         }
+        "settings.autostart_state" => {
+            plugin_db::answer_from_db(PAGE, msg.raw_len, callback, |_, _| {
+                Ok(crate::platform::autostart::enabled().to_string())
+            });
+        }
+        // On the database thread, in the order of the clicks. Answers the state read back, or the reason
+        // for the page's banner.
+        "settings.set_autostart" => {
+            let enabled = msg.args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+            plugin_db::answer_from_db(PAGE, msg.raw_len, callback, move |_, _| {
+                crate::platform::autostart::set(enabled)
+                    .inspect_err(|why| crate::verr!("[AUTOSTART] {why}"))?;
+                Ok(crate::platform::autostart::enabled().to_string())
+            });
+        }
         "settings.close_to_tray_state" => {
             let on = with_state(|state| state.close_to_tray).unwrap_or(false);
             ipc_callback_ok(&callback, &on.to_string());
