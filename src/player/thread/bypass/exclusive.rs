@@ -303,11 +303,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             crate::vprintln!("[WASAPI] Device not found: {e}");
                             self.end_stream_on_lost_endpoint(LostEndpoint::GoneAtOpen);
                         }
+                        ExclusiveEvent::ModeDisabled(e) => {
+                            crate::vprintln!(
+                                "[WASAPI] Exclusive mode disabled, falling back to shared mode: {e}"
+                            );
+                            self.fall_back_from_exclusive(DeviceErrorKind::ExclusiveModeNotAllowed);
+                        }
                         ExclusiveEvent::InitFailed(e) => {
                             crate::vprintln!(
                                 "[WASAPI] Init failed, falling back to shared mode: {e}"
                             );
-                            self.fall_back_from_exclusive(DeviceErrorKind::ExclusiveModeNotAllowed);
+                            self.fall_back_from_exclusive(DeviceErrorKind::ExclusiveInitFailed);
                         }
                         ExclusiveEvent::DeviceLocked(e) => {
                             crate::vprintln!("[WASAPI] Device locked by another process: {e}");

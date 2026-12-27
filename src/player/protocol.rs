@@ -44,6 +44,8 @@ pub enum DeviceErrorKind {
     FormatNotSupported,
     ExclusiveModeNotAllowed,
     #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+    ExclusiveInitFailed,
+    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     ExclusiveFormatUnsupported,
     Locked,
     Disconnected,
@@ -72,6 +74,7 @@ impl DeviceErrorKind {
             Self::NotFound => "devicenotfound",
             Self::FormatNotSupported => "deviceformatnotsupported",
             Self::ExclusiveModeNotAllowed => "deviceexclusivemodenotallowed",
+            Self::ExclusiveInitFailed => "deviceexclusiveinitfailed",
             Self::ExclusiveFormatUnsupported => "deviceexclusiveformatunsupported",
             Self::Locked => "devicelocked",
             Self::Disconnected => "devicedisconnected",

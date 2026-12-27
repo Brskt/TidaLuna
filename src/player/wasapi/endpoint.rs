@@ -122,7 +122,7 @@ impl OpenFailure {
             // Per-track: exclusive itself works for other rates. The track plays shared and
             // exclusive stays on, unlike the device-wide ExclusiveModeNotAllowed.
             Self::NoFormat => ExclusiveEvent::FormatUnsupported { stream_id },
-            Self::ExclusiveDisabled(e) => ExclusiveEvent::InitFailed(e.to_string()),
+            Self::ExclusiveDisabled(e) => ExclusiveEvent::ModeDisabled(e.to_string()),
             Self::Gone(e) => {
                 ExclusiveEvent::EndpointFailed(EndpointFailure::GoneAtOpen(e.to_string()))
             }

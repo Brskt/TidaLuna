@@ -146,6 +146,8 @@ pub(super) enum ExclusiveEvent {
         stream_id: u32,
         secs: f64,
     },
+    /// Exclusive control is switched off for this device in Windows' sound settings.
+    ModeDisabled(String),
     InitFailed(String),
     /// The requested endpoint is not among the active ones. The official engine answers
     /// `notFound` there, with no fallback.
