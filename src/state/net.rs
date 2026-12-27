@@ -338,6 +338,11 @@ impl std::fmt::Display for AudioFetchError {
 
 impl std::error::Error for AudioFetchError {}
 
+/// Whether a status says the host could not serve right now, rather than no.
+pub(crate) fn status_may_pass(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+}
+
 /// The client for plugin sources, in the plugin class. A source may send a version for longer
 /// than a [`PluginClient`] request may last; its `read_timeout` ends one that stops sending. Its
 /// own jar keeps a source's redirect cookies apart from those of `plugin.fetch`.

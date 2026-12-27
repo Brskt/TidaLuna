@@ -22,10 +22,10 @@ const SEEK_LOOKAHEAD: u64 = 32 * 1024; // 32 KB
 /// failure borrowed the network's answer.
 #[derive(Clone, Copy)]
 pub enum DownloadFailure {
-    /// The connection is gone: a send that never left, or a reconnect budget spent.
+    /// The connection is gone: a send that never left, or a reconnect budget spent unanswered.
     Network,
-    /// The connection worked and its answer is unusable: a rejected status, a key that
-    /// does not decrypt. The same request would fail the same way.
+    /// The connection worked and its answer is unusable: a rejected status, a key that does not
+    /// decrypt, or a status the reconnects still met when their budget ran out.
     Source,
 }
 
@@ -809,6 +809,12 @@ impl RamBufferWriter {
     /// to change with it.
     pub fn owner(&self) -> DownloadOwner {
         DownloadOwner::from_bits(self.shared.download.owner.load(Relaxed))
+    }
+
+    /// Whether the next byte is waited for: by a reader out of audio, or by any staging. A staging
+    /// has to be able to fail: a load refuses a failed one, but would adopt a stuck one.
+    pub fn is_awaited(&self) -> bool {
+        self.owner() == DownloadOwner::Preload || self.shared.stalled.load(Relaxed)
     }
 
     /// The governor every chunk of this download waits on, whichever owner it has.

@@ -104,3 +104,107 @@ async fn a_refused_range_restart_publishes_no_credential() {
         "the url survived into the failure text: {text}"
     );
 }
+
+/// The network drops for longer than the eight reconnects last, and comes back with audio still
+/// held, to a 503 and then to 403s until the page re-signs the url: the track plays on. A refused
+/// url is sent again only for a waiting reader. The outage is real, like the reconnects.
+#[tokio::test]
+async fn a_network_back_before_the_held_audio_runs_out_loses_nothing() {
+    use std::io::Read as _;
+    const HALF: usize = 1024;
+    const OUTAGE: std::time::Duration = std::time::Duration::from_secs(10);
+    warm_process_globals();
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/track.flac");
+    let _slot = crate::state::current_track_fixture::CurrentTrackSlot::holding(
+        crate::state::RetainedTrack {
+            track: crate::audio::preload::tests::staged(&url),
+            load_gen: 0,
+        },
+    );
+    let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut request = [0u8; 1024];
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut request).await;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 2 * HALF);
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(&[1u8; HALF]).await.unwrap();
+        drop(sock);
+        let cut = std::time::Instant::now();
+        let mut status = "503 Service Unavailable";
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let read = sock.read(&mut request).await.unwrap();
+            // Closed with no answer while the network is down.
+            if cut.elapsed() < OUTAGE {
+                continue;
+            }
+            if String::from_utf8_lossy(&request[..read]).contains("token=new") {
+                let head =
+                    format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {HALF}\r\n\r\n");
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(&[2u8; HALF]).await.unwrap();
+                continue;
+            }
+            let _ = asked_tx.send(());
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            sock.write_all(head.as_bytes()).await.unwrap();
+            status = "403 Forbidden";
+        }
+    });
+
+    let resp = crate::state::HTTP_CLIENT_PLAYBACK
+        .get(
+            &url,
+            &ByteBudget::new(crate::audio::download::LOAD_BYTE_BUDGET),
+        )
+        .send()
+        .await
+        .expect("the fixture accepts the first request");
+    let (mut buffer, writer) = crate::player::buffer::RamBuffer::new(
+        2 * HALF as u64,
+        DownloadOwner::Playback,
+        CancellationToken::new(),
+        GovernorHandle::ungoverned(),
+    );
+    tokio::spawn(download_stream(resp, url.clone(), String::new(), writer));
+    let mut next_ask = async || {
+        tokio::time::timeout(HANG_GUARD, asked.recv())
+            .await
+            .expect("the download stopped asking")
+    };
+
+    next_ask().await;
+    next_ask().await;
+    // Longer than the longest backoff, with nobody waiting.
+    let quiet = tokio::time::timeout(std::time::Duration::from_secs(3), next_ask()).await;
+    assert!(quiet.is_err(), "the refused url was sent again");
+
+    let heard = tokio::task::spawn_blocking(move || {
+        let mut heard = Vec::new();
+        buffer.read_to_end(&mut heard).map(|_| heard)
+    });
+    next_ask().await;
+    crate::player::refresh_retained_credential(
+        crate::state::CURRENT_TRACK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained_mut(),
+        crate::player::canonical_track_id(&url),
+        &format!("{url}?token=new"),
+        "",
+        None,
+    );
+    assert_eq!(
+        heard
+            .await
+            .unwrap()
+            .expect("the download gave up with audio still held"),
+        [[1u8; HALF], [2u8; HALF]].concat()
+    );
+}

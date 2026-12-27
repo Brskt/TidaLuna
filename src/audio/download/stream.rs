@@ -1,7 +1,7 @@
 use super::{open_cipher_sink, park_ciphertext};
 use crate::audio::decrypt::FlacDecryptor;
 use crate::player::buffer::{DownloadFailure, RamBufferWriter};
-use crate::state::MediaResponse;
+use crate::state::{MediaResponse, status_may_pass};
 use crate::util::fmt::format_ms;
 
 /// Start a streaming download into a RamBufferWriter.
@@ -56,6 +56,8 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
     // reset on the next successful chunk. Bounds a truly-dead network.
     let mut reconnect_attempts: u32 = 0;
     const MAX_RECONNECTS: u32 = 8;
+    // The attempts made while audio is still held: they pace the next one and end nothing.
+    let mut held_attempts: u32 = 0;
     // The ciphertext staging copy follows the head, not the stream: frozen while a restart
     // fills a window, resumed when the stream comes back to the head's end.
     let mut cipher_sink = open_cipher_sink(task_canonical_id);
@@ -75,6 +77,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
             // A seek restart starts a fresh stream: clear the reconnect
             // budget - a `continue 'outer` from the reconnect loop lands here.
             reconnect_attempts = 0;
+            held_attempts = 0;
 
             // Brief debounce to coalesce rapid seeks
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -232,6 +235,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                     }
                     offset += chunk.len() as u64;
                     reconnect_attempts = 0; // progress made; reset the reconnect budget
+                    held_attempts = 0;
                     let written = writer.write_counted(&decrypt_buf);
                     // `chunk` is still ciphertext: decryption ran on the copy
                     // in `decrypt_buf`. A discarded write is skipped by both;
@@ -285,23 +289,43 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                         );
                         return;
                     }
+                    // The status the last request met, if any: it names a spent budget's failure.
+                    let mut answered = None;
+                    // The last url answered 403: nothing sends it again until somebody waits.
+                    let mut refused: Option<String> = None;
                     stream = 'reconnect: loop {
                         if writer.has_restart_pending() {
                             continue 'outer; // a seek supersedes the reconnect
                         }
-                        reconnect_attempts += 1;
+                        // The network may be back before the held audio runs out: only an attempt
+                        // somebody waits on spends the budget.
+                        let backoff_step = if writer.is_awaited() {
+                            reconnect_attempts += 1;
+                            reconnect_attempts
+                        } else {
+                            held_attempts += 1;
+                            held_attempts.min(MAX_RECONNECTS)
+                        };
+                        let attempt = held_attempts + reconnect_attempts;
                         if reconnect_attempts > MAX_RECONNECTS {
                             crate::vprintln3!(
                                 "[STREAM] DOWNLOAD DIED: {MAX_RECONNECTS} reconnects exhausted at byte {offset} | restarts={range_restarts}"
                             );
-                            writer.finish_with_error(
-                                DownloadFailure::Network,
-                                format!("network error after {MAX_RECONNECTS} reconnects: {e}"),
-                            );
+                            // A host that answered is no lost connection.
+                            let (cause, why) = match answered {
+                                Some(status) => (
+                                    DownloadFailure::Source,
+                                    format!("reconnect status: {status}"),
+                                ),
+                                None => (
+                                    DownloadFailure::Network,
+                                    format!("network error after {MAX_RECONNECTS} reconnects: {e}"),
+                                ),
+                            };
+                            writer.finish_with_error(cause, why);
                             return;
                         }
-                        let backoff =
-                            std::time::Duration::from_millis(250 * reconnect_attempts as u64);
+                        let backoff = std::time::Duration::from_millis(250 * backoff_step as u64);
                         tokio::select! {
                             biased;
                             _ = writer.wait_for_restart_or_cancel() => {
@@ -318,6 +342,9 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                             // The retained track is no longer ours. This task is stale.
                             return;
                         };
+                        if refused.as_ref() == Some(&fetch_url) && !writer.is_awaited() {
+                            continue 'reconnect;
+                        }
                         let send_fut = owner
                             .http_client()
                             .get(&fetch_url, &budget)
@@ -338,7 +365,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                             Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
                                 http_requests += 1;
                                 crate::vprintln!(
-                                    "[STREAM] Reconnected at byte {offset} (attempt {reconnect_attempts})"
+                                    "[STREAM] Reconnected at byte {offset} (attempt {attempt})"
                                 );
                                 break 'reconnect r.body();
                             }
@@ -352,6 +379,22 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                                 writer.finish();
                                 return;
                             }
+                            // A 403 may be a lapsed signature, which the page can renew for a
+                            // playback download.
+                            Ok(r)
+                                if status_may_pass(r.status())
+                                    || r.status() == reqwest::StatusCode::FORBIDDEN =>
+                            {
+                                crate::vprintln!(
+                                    "[STREAM] reconnect attempt {attempt} answered {}",
+                                    r.status()
+                                );
+                                answered = Some(r.status());
+                                if r.status() == reqwest::StatusCode::FORBIDDEN {
+                                    refused = Some(fetch_url);
+                                }
+                                continue 'reconnect;
+                            }
                             Ok(r) => {
                                 crate::vprintln3!(
                                     "[STREAM] DOWNLOAD DIED: reconnect status {} at byte {offset}",
@@ -364,13 +407,14 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                                 return;
                             }
                             Err(send_err) => {
+                                answered = None;
                                 // Same pair as the preload twin above. Worth naming here in
                                 // particular: this loop re-derives `fetch_url` every attempt,
                                 // so a re-signed credential can move the download to another
                                 // edge mid-reconnect, and the host is the only thing on the
                                 // line that would say so.
                                 crate::vprintln!(
-                                    "[STREAM] reconnect attempt {reconnect_attempts} to {} failed: {}",
+                                    "[STREAM] reconnect attempt {attempt} to {} failed: {}",
                                     crate::util::redact_url_query(&fetch_url),
                                     send_err
                                 );

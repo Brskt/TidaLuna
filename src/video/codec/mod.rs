@@ -37,7 +37,7 @@ pub(crate) enum FailureClass {
 impl FailureClass {
     /// A host that answered without success: it could not serve right now, or it said no.
     pub(crate) fn of_status(status: reqwest::StatusCode) -> Self {
-        if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        if crate::state::status_may_pass(status) {
             Self::Network
         } else {
             Self::Refused
