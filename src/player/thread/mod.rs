@@ -678,6 +678,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.xfade_waiting_url = None;
     }
 
+    /// Let go of a finished track's bytes, and of a download still parked on a window. An empty
+    /// buffer and not `None`, which reads as nothing loaded yet: a change of output mode would
+    /// then replay the finished track.
+    pub(super) fn release_finished_buffer(&mut self) {
+        self.set_current_buffer(crate::player::buffer::RamBuffer::from_complete(Vec::new()));
+    }
+
     pub fn run(&mut self) {
         loop {
             while let Ok(cmd) = self.cmd_rx.try_recv() {

@@ -611,6 +611,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // Left alone it holds a live command channel, and a seek on a finished track
                 // revives it to decode for nobody. The fatal-error settle above does the same.
                 self.stop_decode();
+                self.release_finished_buffer();
                 self.has_track = false;
                 self.is_playing = false;
                 self.current_track_id = None;
