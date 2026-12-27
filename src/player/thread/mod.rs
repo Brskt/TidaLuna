@@ -738,6 +738,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // Same split `ControlCtx::run` already makes on its own `cmd_rx`.
             let timeout = if self.seeking || self.reposition.is_some() {
                 Duration::from_millis(1)
+            } else if self.pending_complete
+                && self.pending_crossfade.is_none()
+                && self.is_playing
+                && self.cpal_stream.is_some()
+            {
+                // A late look at the drain lengthens the gap to the next track.
+                Duration::from_millis(10)
             } else {
                 IDLE_POLL
             };
