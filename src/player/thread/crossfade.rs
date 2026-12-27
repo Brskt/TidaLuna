@@ -37,8 +37,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // keeps the length it was armed with rather than changing mid-ramp.
         self.crossfade_secs = secs;
         // The governor sizes what a preload may draw through a shut gate from
-        // this: a fade needs its own seconds of the incoming track, and the
-        // gate is shut for most of a track whose download is paced at real time.
+        // this: a fade needs its own seconds of the incoming track, even while
+        // the gate is shut.
         self.governor.buffer_progress().set_crossfade_secs(secs);
         crate::vprintln!("[XFADE] overlap set to {secs}s");
     }

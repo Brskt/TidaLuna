@@ -261,8 +261,8 @@ const FALLBACK_BURST: f64 = 48_000.0; // 48 KB
 
 // Buffer-aware playback throttle: avoid downloading the entire file upfront.
 // When the buffer is far enough ahead, pause token grants; resume when low.
-const PLAYBACK_HIGH_WATER_SECS: f64 = 5.0; // pause download when 5s ahead
-const PLAYBACK_LOW_WATER_SECS: f64 = 2.0; // resume when drops to 2s
+const PLAYBACK_HIGH_WATER_SECS: f64 = 40.0; // pause download when 40s ahead
+const PLAYBACK_LOW_WATER_SECS: f64 = 36.0; // resume when drops to 36s
 
 // Seek boost: multipliers relative to track bitrate
 const BOOST_MULT: f64 = 30.0; // 30× real-time after seek
@@ -315,10 +315,9 @@ struct GovernorState {
     track_gen: u64,
     /// Bytes granted to the preload queue THROUGH a shut gate, for the current track.
     ///
-    /// The gate pauses preloading whenever playback is under a second ahead, and a playback
-    /// download paced at real time keeps it there for the whole track, so a crossfade was handed
-    /// exactly zero bytes and never armed. The allowance is `head_allowance`, the fade's own
-    /// seconds of audio once per track; everything past it still waits for the gate.
+    /// The gate pauses preloading whenever playback is under a second ahead: a track's start, a
+    /// far seek, a link no faster than the track. The allowance is `head_allowance`, the fade's
+    /// own seconds of audio once per track; everything past it still waits for the gate.
     preload_head_granted: u64,
 }
 
