@@ -70,14 +70,14 @@ fn a_refused_seek_leaves_the_reader_where_it_stood() {
     }
 }
 
-/// The refused seek drops what the reader had pending, and no fresh one opens over a lost
-/// download: the next read says the connection is gone, not that the file is unreadable.
+/// The refused seek drops what the reader had pending: past the held bytes, the next read says
+/// the connection is gone, not that the file is unreadable.
 #[test]
 fn a_download_lost_during_a_refused_seek_still_reads_as_the_network() {
     // A shorter track would sit whole in the read-ahead and hide the loss.
     let data = dash_track(&[1000; 4], Durations::PerSample);
     let (source, writer) = RamBuffer::new_for_test(data.len() as u64);
-    writer.write_counted(&data);
+    writer.write_counted(&data[..data.len() / 2]);
     let mut reader = open_over(&source);
     assert_eq!(starts(&mut *reader, 1), [0]);
 

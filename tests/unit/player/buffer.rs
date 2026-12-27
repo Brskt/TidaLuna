@@ -473,3 +473,18 @@ fn a_body_that_ends_under_its_announced_length_is_not_a_whole_file() {
         "a complete buffer still in memory is what a device switch reuses"
     );
 }
+
+/// A download can die with audio still held, on a 404 for one: it is played before the failure
+/// speaks.
+#[test]
+fn a_dead_download_serves_what_it_holds_before_it_fails() {
+    let (mut buffer, writer) = RamBuffer::new_for_test(1024);
+    writer.write_counted(&[7u8; 100]);
+    writer.finish_with_error(DownloadFailure::Network, "gone".to_string());
+    let mut sink = [0u8; 64];
+
+    assert_eq!(buffer.read(&mut sink).expect("held bytes"), 64);
+    assert_eq!(buffer.read(&mut sink).expect("held bytes"), 36);
+    let failed = buffer.read(&mut sink).expect_err("past the held bytes");
+    assert_eq!(failed.kind(), std::io::ErrorKind::ConnectionAborted);
+}

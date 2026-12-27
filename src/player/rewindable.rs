@@ -46,7 +46,8 @@ pub(crate) fn rewindable(
 impl Rewindable {
     fn open(&self) -> Result<Box<dyn FormatReader>> {
         let mut source = self.source.clone();
-        // The probe swallows read errors: reading one byte first reports a lost download as one.
+        // The probe swallows read errors. Reading one byte first keeps the error of a stop, or of
+        // a download lost before any byte.
         source.seek(SeekFrom::Start(0))?;
         source.read_exact(&mut [0])?;
         source.seek(SeekFrom::Start(0))?;

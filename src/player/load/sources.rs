@@ -310,11 +310,8 @@ pub(super) async fn start_stream_load(ctx: &LoadContext, url: &str, key: &str, t
         }
         match buffer.head_status(PRE_BUFFER_TARGET) {
             HeadStatus::Landed => break,
-            // Published all the same, and that is deliberate: the buffer carries the failure,
-            // `RamBuffer::read` hands it to the decode thread on the first read before any
-            // range check, and the listener gets a media error out of it. Refusing to publish
-            // would swallow the only report of the failure there is. Only the waiting was
-            // ever wrong here: only the waiting ends.
+            // Published all the same: after what landed, `RamBuffer::read` hands any failure to
+            // the decode thread, and nothing else reports it.
             HeadStatus::Ended(_) => {
                 crate::vprintln!(
                     "[LOAD #{load_gen}] download ended at {}KB/{}KB, publishing what landed",

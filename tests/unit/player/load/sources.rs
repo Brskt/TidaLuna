@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 /// `PRE_BUFFER_TIMEOUT_MS`, then publish what was never going to arrive anyway.
 ///
 /// What it must STILL do is publish. The buffer carries the failure, `RamBuffer::read` hands
-/// it back on the first read before any range check, and the decode thread turns that into a
+/// it back at the first read past what landed, and the decode thread turns that into a
 /// listener-visible error. A wait that refused to publish would swallow the only report of
 /// it. This test pins the publish as hard as it pins the delay.
 #[tokio::test]

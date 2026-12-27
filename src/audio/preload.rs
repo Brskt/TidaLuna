@@ -350,9 +350,8 @@ impl PreloadState {
 
     fn peek_data(&self) -> Option<PeekedTrack> {
         let staged = self.data.as_ref()?;
-        // Failure before bytes, the order `RamBuffer::read` itself judges by: a dead download
-        // refuses its very next read however much already arrived; clearing the head target
-        // below proves nothing about a corpse. That is why this is asked first.
+        // Checked before the head target below: a dead download can already have passed that
+        // target, and its remaining bytes will never come.
         if staged.buffer.has_failed() {
             return None;
         }

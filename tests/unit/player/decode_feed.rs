@@ -271,7 +271,7 @@ fn a_download_lost_before_the_initial_seek_refuses_nothing() {
     // A shorter track would sit whole in the read-ahead and hide the loss.
     let data = dash_track(&[1000; 4], Durations::PerSample);
     let (source, writer) = RamBuffer::new_for_test(data.len() as u64);
-    writer.write_counted(&data);
+    writer.write_counted(&data[..data.len() / 2]);
     let (seen_tx, seen) = mpsc::channel();
     let (_, seek_rx) = mpsc::channel();
     let whole = source.clone();

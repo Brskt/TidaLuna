@@ -555,16 +555,6 @@ impl Read for RamBuffer {
                 return Err(io::Error::other(ReadStop::ReaderRetired));
             }
 
-            // Three ways out reach a reader from here, and the decoder owes each a different
-            // answer: the named `ReadStop` says nothing because someone asked for it,
-            // `ConnectionAborted` raises the no-connection banner and holds the queue, and
-            // `InvalidData` reports a media error and lets it advance. The download gives up
-            // for six reasons and only two are the network: reported as one kind, an expired
-            // url's 403 announced "no internet" over a healthy connection.
-            if let Some((cause, ref err)) = inner.error {
-                return Err(io::Error::new(cause.kind(), err.clone()));
-            }
-
             if let Some(held) = inner.bytes_at(self.cursor) {
                 let n = held.len().min(buf.len());
                 buf[..n].copy_from_slice(&held[..n]);
@@ -572,6 +562,13 @@ impl Read for RamBuffer {
                 self.shared.read_cursor.store(self.cursor, Relaxed);
                 self.shared.stalled.store(false, Relaxed);
                 return Ok(n);
+            }
+
+            // Held bytes are served above, even from a dead download. Past them, the error's kind
+            // tells the decoder a lost connection (`ConnectionAborted`) from an unusable source
+            // (`InvalidData`).
+            if let Some((cause, ref err)) = inner.error {
+                return Err(io::Error::new(cause.kind(), err.clone()));
             }
 
             let (grow_start, grow_end) = inner.growing();

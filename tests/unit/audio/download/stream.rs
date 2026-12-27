@@ -88,10 +88,11 @@ async fn a_refused_range_restart_publishes_no_credential() {
     download.await.expect("the download task must not panic");
 
     let mut settled = buffer.clone();
+    settled.seek(std::io::SeekFrom::Start(1024)).unwrap();
     let mut sink = [0u8; 64];
     let text = settled
         .read(&mut sink)
-        .expect_err("a refused restart ends the download, and every later read carries that")
+        .expect_err("a refused restart ends the download, and a read past its bytes carries that")
         .to_string();
 
     assert!(
