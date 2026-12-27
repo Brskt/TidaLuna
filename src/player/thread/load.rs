@@ -187,6 +187,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.resume_store.clear(prev);
         }
 
+        // Buffer, id and format still name the outgoing track, skipped or not.
+        self.store_finished_ciphertext();
         self.current_track_id = Some(track_id.clone());
         self.current_product_id = product_id;
         // Set, never kept: a load that names none plays untouched, not at the last track's.

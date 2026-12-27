@@ -488,3 +488,17 @@ fn a_dead_download_serves_what_it_holds_before_it_fails() {
     let failed = buffer.read(&mut sink).expect_err("past the held bytes");
     assert_eq!(failed.kind(), std::io::ErrorKind::ConnectionAborted);
 }
+
+/// A decoder rejected the bytes while the download was still arriving: completing it later must
+/// not put them in the disk cache.
+#[test]
+fn barred_bytes_never_reach_the_cache() {
+    let (buffer, writer) = RamBuffer::new_for_test(4);
+    buffer.bar_from_cache();
+    writer.write_counted(&[1u8; 4]);
+    writer.set_ciphertext(tempfile::NamedTempFile::new().expect("a temp file"), 4);
+    writer.finish();
+
+    assert!(buffer.is_complete());
+    assert!(buffer.take_ciphertext().is_none());
+}

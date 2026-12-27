@@ -174,6 +174,8 @@ struct Inner {
     /// loop owns it while streaming and parks it here only at EOF: no per-chunk
     /// write ever takes this lock.
     ciphertext: Option<(tempfile::NamedTempFile, u64)>,
+    /// A decoder rejected these bytes: they never reach the disk cache.
+    unfit: bool,
 }
 
 impl Inner {
@@ -284,6 +286,7 @@ impl RamBuffer {
                 error: None,
                 restart_target: None,
                 ciphertext: None,
+                unfit: false,
             }),
             cvar: Condvar::new(),
             written: AtomicU64::new(0),
@@ -328,6 +331,7 @@ impl RamBuffer {
                 error: None,
                 restart_target: None,
                 ciphertext,
+                unfit: false,
             }),
             cvar: Condvar::new(),
             written: AtomicU64::new(total_len),
@@ -477,11 +481,17 @@ impl RamBuffer {
     /// yields one; the caller cannot index as whole what arrived in part.
     pub fn take_ciphertext(&self) -> Option<(tempfile::NamedTempFile, u64)> {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.is_whole() {
+        if inner.is_whole() && !inner.unfit {
             inner.ciphertext.take()
         } else {
             None
         }
+    }
+
+    /// These bytes failed to decode: whatever the download parks, none of it is cached.
+    pub fn bar_from_cache(&self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.unfit = true;
     }
 
     pub fn written(&self) -> u64 {

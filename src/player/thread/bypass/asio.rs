@@ -300,6 +300,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             // its sender dies below, and the pin would hold the command loop at
                             // its 1ms seeking cadence until the next load.
                             self.clear_seek_pin();
+                            self.store_finished_ciphertext();
                             self.current_track_id = None;
                             self.set_committed_track(None);
                             self.last_asio_pos = None;

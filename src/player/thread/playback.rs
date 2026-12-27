@@ -228,11 +228,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                 "from stream"
                             }
                         );
-                        // A decoder that failed sends its error first: those bytes stay out
-                        // of the cache.
-                        if !fatal_decode {
-                            self.store_finished_ciphertext();
-                        }
+                        // A failed decoder sent its error first, and that bars these bytes from
+                        // the cache.
+                        self.store_finished_ciphertext();
 
                         self.pending_complete = true;
                         self.drain_watch = DrainWatch::default();
@@ -381,6 +379,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             && let Some(tid) = self.current_track_id.clone()
                         {
                             crate::player::cache::AudioCache::drop_entry_detached(tid, seen);
+                        }
+                        // A skip during the drain would store this buffer, whose bytes failed to
+                        // decode.
+                        if let Some(ref buf) = self.current_buffer {
+                            buf.bar_from_cache();
                         }
                         (self.callback)(PlayerEvent::MediaError {
                             error: e,
