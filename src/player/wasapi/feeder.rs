@@ -1,40 +1,11 @@
-use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, mpsc};
 
 use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::audio::AudioCodecParameters;
-use symphonia::core::io::MediaSource;
 
 use super::{ExclusiveCommand, StreamStart};
 use crate::player::decode_feed::{self, Closed, Feed, FeedSink};
-
-struct SizedMediaSource {
-    inner: crate::player::buffer::RamBuffer,
-    byte_len: u64,
-}
-
-impl Read for SizedMediaSource {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(buf)
-    }
-}
-
-impl Seek for SizedMediaSource {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.inner.seek(pos)
-    }
-}
-
-impl MediaSource for SizedMediaSource {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        Some(self.byte_len)
-    }
-}
 
 fn append_interleaved_i32_as_pcm(samples: &[i32], bits_per_sample: u32, out: &mut Vec<u8>) {
     if bits_per_sample <= 16 {
@@ -190,7 +161,6 @@ impl FeedSink for WasapiFeed {
 #[expect(clippy::too_many_arguments)]
 pub(in crate::player) fn stream_flac_reader_to_wasapi(
     reader: crate::player::buffer::RamBuffer,
-    byte_len: u64,
     stream_id: u32,
     opened_under: u32,
     cmd_tx: mpsc::Sender<ExclusiveCommand>,
@@ -205,12 +175,9 @@ pub(in crate::player) fn stream_flac_reader_to_wasapi(
     gains: crate::player::normalization::TrackGains,
 ) -> Result<(), String> {
     let whole = reader.clone();
-    let source = Box::new(SizedMediaSource {
-        inner: reader,
-        byte_len,
-    });
+    let source = Box::new(reader);
 
-    crate::vprintln!("[WASAPI-DBG] flac reader: starting probe (byte_len={byte_len})");
+    crate::vprintln!("[WASAPI-DBG] flac reader: starting probe");
     let sink = WasapiFeed {
         cmd_tx,
         stream_id,

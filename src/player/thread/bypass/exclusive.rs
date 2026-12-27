@@ -46,7 +46,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let consumed = Arc::new(AtomicU64::new(0));
 
         let reader = buffer.clone().with_reader_cancel(cancel.clone());
-        let total_len = buffer.total_len();
         let stream_id = EXCLUSIVE_STREAM_SEQ.fetch_add(1, Relaxed) + 1;
         let opened_under = self.load_seq;
         // The committed track's, read here: every exclusive spawn, re-spawn included, funnels
@@ -59,7 +58,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             .spawn(move || {
                 if let Err(e) = wasapi::stream_flac_reader_to_wasapi(
                     reader,
-                    total_len,
                     stream_id,
                     opened_under,
                     cmd_tx,
@@ -81,6 +79,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return false;
         }
 
+        // The start waits on its cushion: fetch at the boosted rate, like a far seek.
+        self.governor.buffer_progress().request_seek_boost();
         // Installed once the stream exists; its events are only read by the poll, on this thread.
         self.exclusive_stream_cancel = Some(cancel);
         self.exclusive_seek_tx = Some(seek_tx);

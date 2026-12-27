@@ -80,6 +80,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return false;
         }
 
+        // The start waits on its cushion: fetch at the boosted rate, like a far seek.
+        self.governor.buffer_progress().request_seek_boost();
         // Installed once the stream exists; its events are only read by the poll, on this thread.
         self.asio_stream_cancel = Some(cancel);
         self.asio_seek_tx = Some(seek_tx);
