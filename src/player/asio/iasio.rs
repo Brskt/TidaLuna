@@ -350,10 +350,6 @@ impl AsioDriver {
         unsafe { (self.vtbl().dispose_buffers)(self.0) }
     }
 
-    pub(crate) unsafe fn control_panel(&self) -> AsioError {
-        unsafe { (self.vtbl().control_panel)(self.0) }
-    }
-
     /// The raw `IASIO` COM pointer; the real-time callback (which holds no
     /// `AsioDriver`) can signal `outputReady` via [`output_ready_raw`].
     pub(crate) fn as_ptr(&self) -> *mut c_void {

@@ -20,11 +20,9 @@ use crate::player::packet_failure::PacketFailure;
 
 mod control;
 mod feeder;
-mod smoke;
 
 pub(crate) use control::AsioHandle;
 pub(crate) use feeder::stream_reader_to_asio;
-pub(crate) use smoke::{run_flac_test, run_ring_tone_test, run_tone_test};
 
 /// Stereo: TIDAL streams only stereo PCM, and ASIO4ALL exposes 2 output channels.
 const CHANNELS: usize = 2;
@@ -168,7 +166,7 @@ unsafe extern "system" fn stream_buffer_switch(
     STREAM_SWITCHES.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `STREAM_CTX` is published (Release) before `ASIOStart` and freed only by
     // `dispose_stream` after `ASIOStop`, past which the SDK bars any bufferSwitch call:
-    // a non-null pointer is live while the driver is started (smoke.rs never frees its own).
+    // a non-null pointer is live while the driver is started.
     let ctx = unsafe { &*ctx };
     let half = (double_buffer_index & 1) as usize;
     let frames = ctx.frames;

@@ -157,9 +157,8 @@ fn read_clsid_value(
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
-/// Log detected ASIO drivers at startup. Env vars run a smoke test against the first
-/// driver: `ASIO_PROBE` (capabilities), `ASIO_TONE`/`ASIO_RING` (tone), `ASIO_FILE=<path>`
-/// (decode a file).
+/// Log detected ASIO drivers at startup. `ASIO_PROBE` also opens the first one and logs its
+/// capabilities.
 #[cfg(target_os = "windows")]
 pub(crate) fn log_asio_drivers() {
     let drivers = enumerate_asio_drivers();
@@ -171,21 +170,6 @@ pub(crate) fn log_asio_drivers() {
         && let Some(first) = drivers.first()
     {
         probe_driver(first);
-    }
-    if std::env::var_os("ASIO_TONE").is_some()
-        && let Some(first) = drivers.first()
-    {
-        super::host::run_tone_test(first);
-    }
-    if std::env::var_os("ASIO_RING").is_some()
-        && let Some(first) = drivers.first()
-    {
-        super::host::run_ring_tone_test(first);
-    }
-    if let Some(path) = std::env::var_os("ASIO_FILE")
-        && let Some(first) = drivers.first()
-    {
-        super::host::run_flac_test(first, path);
     }
 }
 
