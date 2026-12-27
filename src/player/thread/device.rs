@@ -484,7 +484,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // stream still says which endpoint the session is on.
         self.drain_session_events();
         self.stop_decode();
-        self.cpal_stream = None;
         self.cpal_stream_error = None;
 
         // ASIO bypasses the OS mixer: seed the shared digital gain from the
@@ -579,8 +578,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // stream still says which endpoint the session is on.
         self.drain_session_events();
         self.stop_decode();
-        self.cpal_stream = None;
-        // Drop the shared-stream error flag too: a stale device-loss signal must not
+        // Drop the shared-stream error flag: a stale device-loss signal must not
         // trigger a shared-cpal rebuild while we are in exclusive mode.
         self.cpal_stream_error = None;
 
@@ -776,7 +774,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             .reposition
             .unwrap_or_else(|| self.played_position_secs());
         self.stop_decode();
-        self.cpal_stream = None;
         // Nothing reads what the old stream may still write to its flag.
         self.cpal_stream_error = None;
         match self.current_buffer.clone() {

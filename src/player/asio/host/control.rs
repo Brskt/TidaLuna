@@ -489,7 +489,7 @@ impl ControlCtx {
             // armed track bleeding into the next select) since maybe_start assumes a fresh
             // ring. The clock is stopped here, leaving the control thread free to drain it.
             if !self.client_started && self.stream_id != Some(stream_id) {
-                self.discard_ring_leftovers();
+                self.drain_ring_leftovers();
             }
             // Reuse the open buffers; the clock stays RUNNING (continuous device hold).
             // Bump flush_gen, making the RT callback drain the previous track's audio from the
@@ -1042,26 +1042,6 @@ impl ControlCtx {
             chunk.commit_all();
         }
         out
-    }
-
-    /// Discard whatever PCM the ring still holds (superseded stream's head).
-    /// Only legal while the clock is stopped: then the control thread is the
-    /// sole reader of the leaked StreamCtx consumer, same contract as
-    /// `drain_ring_leftovers`, but the content is dropped, never restaged.
-    fn discard_ring_leftovers(&mut self) {
-        self.stop_driver_if_running();
-        if self.ctx_ptr.is_null() {
-            return;
-        }
-        // SAFETY: the clock is stopped (no RT callback in flight), which leaves the control
-        // thread as the only reader of the leaked StreamCtx.
-        let consumer = unsafe { &mut *(*self.ctx_ptr).consumer.get() };
-        let avail = consumer.slots();
-        if avail > 0
-            && let Ok(chunk) = consumer.read_chunk(avail)
-        {
-            chunk.commit_all();
-        }
     }
 
     fn teardown(&mut self) {

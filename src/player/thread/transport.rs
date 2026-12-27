@@ -676,7 +676,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         // reports the pre-seek position, which would walk the bar back.
                         self.seeking = true;
                         self.seek_target = Some(target);
-                        self.seek_wall_start = Some(std::time::Instant::now());
                         (self.callback)(PlayerEvent::StateChange(
                             PlaybackState::Seeking,
                             self.current_seq,

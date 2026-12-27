@@ -1,5 +1,6 @@
 use cpal::traits::DeviceTrait;
 
+use crate::player::asio::convert::apply_gain;
 use wasapi::{
     AudioClient, AudioRenderClient, DeviceEnumerator, DeviceState, Direction, Handle, SampleType,
     StreamMode, WasapiError, WaveFormat, calculate_period_100ns,
@@ -424,11 +425,7 @@ pub(super) fn convert_pcm_frame(
         };
 
         // Digital gain (<1.0 attenuates; 1.0 leaves the sample untouched).
-        let sample_i32 = if gain < 1.0 {
-            ((sample_i32 as f32) * gain) as i32
-        } else {
-            sample_i32
-        };
+        let sample_i32 = apply_gain(sample_i32, gain);
 
         write_sample(sample_i32, src_bps, dst_store_bits, dst_sample_type, out);
     }

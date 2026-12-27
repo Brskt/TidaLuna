@@ -259,7 +259,7 @@ impl AsioDriver {
     /// class id and the interface id (the ASIO quirk). Returns the failing
     /// `HRESULT` on error.
     pub(crate) unsafe fn create(clsid: u128) -> Result<AsioDriver, i32> {
-        let guid = guid_from_u128(clsid);
+        let guid = GUID::from_u128(clsid);
         // STA. S_OK or S_FALSE (already initialized on this thread) are both fine.
         // SAFETY: `pvReserved` is null as the API requires and no other pointer is passed.
         let hr = unsafe { CoInitializeEx(core::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
@@ -378,24 +378,4 @@ pub(crate) unsafe fn output_ready_raw(this: *mut c_void) -> AsioError {
     // caller guarantees the pointer is valid for the duration of this call.
     let vtbl = unsafe { &**(this as *mut *const IAsioVtbl) };
     unsafe { (vtbl.output_ready)(this) }
-}
-
-/// Build a windows-sys `GUID` from a `u128` in the textual GUID order
-/// (matching `GUID::from_u128`).
-fn guid_from_u128(v: u128) -> GUID {
-    GUID {
-        data1: (v >> 96) as u32,
-        data2: (v >> 80) as u16,
-        data3: (v >> 64) as u16,
-        data4: [
-            (v >> 56) as u8,
-            (v >> 48) as u8,
-            (v >> 40) as u8,
-            (v >> 32) as u8,
-            (v >> 24) as u8,
-            (v >> 16) as u8,
-            (v >> 8) as u8,
-            v as u8,
-        ],
-    }
 }
