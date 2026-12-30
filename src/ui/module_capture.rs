@@ -9,7 +9,8 @@
 //! `tap_saga_put` reaches what no export carries either, the one path a saga's `put` takes
 //! to the store; `route_volume_restore` hands the page-load choice between
 //! TIDAL's saved volume and Rust's level to the early runtime; `end_stall_watchdog` lets a STOP
-//! end TIDAL's stall watchdog. All three are no-ops on a miss too.
+//! end TIDAL's stall watchdog; `disarm_sdk_reload` keeps the player SDK from loading the track
+//! again when the network returns, which Rust already recovers from. No-ops on a miss too.
 //!
 //! `native_scroll`, `settle_drag_source` and `once_in_view` carry Inrixia's three fixes of the
 //! libraries TIDAL bundles, no-ops on a miss as well.
@@ -83,6 +84,8 @@ pub(crate) enum ChunkRewrite {
     TagCreateRoot,
     RouteVolumeRestore,
     EndStallWatchdog,
+    /// Player SDK: its connection handler never listens.
+    DisarmSdkReload,
     /// Make Shaka's MediaSource test answer no, whatever the global `MediaSource` holds.
     BlindShaka,
     /// overlayscrollbars-react: the host scrolls natively through `globalThis.__lunaNativeScroll`.
@@ -126,6 +129,11 @@ pub(crate) fn chunk_rewrites(js: &str) -> Vec<ChunkRewrite> {
     if js.contains("timeout1:") && js.contains(STOP_ACTION) {
         out.push(ChunkRewrite::EndStallWatchdog);
     }
+    // Asked of the player SDK's chunk, not of the pattern: a changed class is then reported.
+    let player_sdk = js.contains("setNext:()=>") && js.contains("startNativePlayer:()=>");
+    if player_sdk {
+        out.push(ChunkRewrite::DisarmSdkReload);
+    }
     if js.contains(".ManagedMediaSource||") && js.contains(".isTypeSupported)}") {
         out.push(ChunkRewrite::BlindShaka);
     }
@@ -142,10 +150,7 @@ pub(crate) fn chunk_rewrites(js: &str) -> Vec<ChunkRewrite> {
         (js.contains(".useState="), "react"),
         (js.contains(".jsxs="), "react/jsx-runtime"),
         (js.contains(".createPortal="), "react-dom/client"),
-        (
-            js.contains("setNext:()=>") && js.contains("startNativePlayer:()=>"),
-            SDK_PLAYER_API,
-        ),
+        (player_sdk, SDK_PLAYER_API),
         (js.contains(" as outputDevices"), SDK_OUTPUT_DEVICES),
     ] {
         if carries {
@@ -601,6 +606,47 @@ pub(crate) fn end_stall_watchdog(js: &str) -> String {
     js.to_string()
 }
 
+/// The head of the one `enable` in TIDAL's chunks that sets a private flag: the SDK's
+/// `ConnectionHandler`.
+const SDK_ENABLE: &str = "static enable(){this.#";
+
+/// Empties that `enable`. Listening, the SDK reloads a track that is not playing when the browser
+/// comes back online: the reload ends the play session first, which on the last entry of the queue
+/// pauses or starts the autoplay mix, and never plays the new one.
+pub(crate) fn disarm_sdk_reload(js: &str) -> String {
+    let Some(start) = js.find(SDK_ENABLE) else {
+        return js.to_string();
+    };
+    let mut c = Cursor {
+        js,
+        at: start + SDK_ENABLE.len(),
+    };
+    let matched = (|| {
+        c.ident()?;
+        c.lit("||=(this.#")?;
+        let online = c.ident()?;
+        c.lit("=()=>this.#")?;
+        c.ident()?;
+        c.lit("(),this.#")?;
+        let offline = c.ident()?;
+        c.lit("=()=>this.#")?;
+        c.ident()?;
+        c.lit("(),window.addEventListener(")?;
+        c.quoted("offline")?;
+        c.lit(",this.#")?;
+        c.same(offline)?;
+        c.lit(",!1),window.addEventListener(")?;
+        c.quoted("online")?;
+        c.lit(",this.#")?;
+        c.same(online)?;
+        c.lit(",!1),!0)}")
+    })();
+    match matched {
+        Some(()) => format!("{}static enable(){{}}{}", &js[..start], &js[c.at..]),
+        None => js.to_string(),
+    }
+}
+
 /// Shaka stays in `src=` mode even once the clips install a MediaSource, keeping audio on our
 /// `src` setter. Every gate keeps its head and loses its body, valid wherever a function stands;
 /// `globalThis.__lunaShakaBlind`, set at the chunk's end, says the rewrite ran. Unchanged on no match.
@@ -830,6 +876,7 @@ pub(crate) fn rewrite_chunk(js: &str) -> Option<RewrittenChunk> {
             ChunkRewrite::TagCreateRoot => tag_create_root,
             ChunkRewrite::RouteVolumeRestore => route_volume_restore,
             ChunkRewrite::EndStallWatchdog => end_stall_watchdog,
+            ChunkRewrite::DisarmSdkReload => disarm_sdk_reload,
             ChunkRewrite::BlindShaka => blind_shaka,
             ChunkRewrite::NativeScroll => native_scroll,
             ChunkRewrite::SettleDragSource => settle_drag_source,

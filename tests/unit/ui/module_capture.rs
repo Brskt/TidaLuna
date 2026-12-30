@@ -322,6 +322,22 @@ fn a_watchdog_signal_with_no_watchdog_behind_is_reported_inert() {
     assert!(rewrite_chunk(WATCHDOG).is_none());
 }
 
+// The player SDK's `ConnectionHandler.enable`, verbatim from TIDAL's vendor chunk
+// (vendor-8EKYkJn3.js), and the method beside it.
+const SDK_CONNECTION: &str = "var e9=class{static#t;static#i;static#r;static#o(){}static#s(){}static disable(){this.#t&&=!1}static enable(){this.#t||=(this.#i=()=>this.#s(),\
+this.#r=()=>this.#o(),window.addEventListener(`offline`,this.#r,!1),\
+window.addEventListener(`online`,this.#i,!1),!0)}};var api={setNext:()=>1,startNativePlayer:()=>2};export{api};";
+
+#[test]
+fn the_sdk_never_listens_for_the_network() {
+    let out = rewrite_chunk(SDK_CONNECTION).expect("the player SDK's chunk");
+    assert!(out.inert.is_empty(), "{:?}", out.inert);
+    assert!(
+        out.js
+            .contains("static disable(){this.#t&&=!1}static enable(){}};var api=")
+    );
+}
+
 // Shaka's device constructor and its MediaSource test, verbatim from TIDAL's vendor chunk
 // (vendor-DHZY3U3e.js).
 const SHAKA_HT: &str = "function VT(){this.j=new ye(function(){for(var e=navigator.userAgent.toLowerCase(),\
