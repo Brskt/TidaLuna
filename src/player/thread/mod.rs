@@ -172,6 +172,9 @@ pub(super) struct PlayerThread<F> {
     cached: Option<crate::player::cache::Generation>,
     is_playing: bool,
     has_track: bool,
+    /// The bypass backend's last word on the current stream was `active`, said once its device
+    /// is open.
+    backend_live: bool,
     // The transport state to put back when a seek settles while not playing. `is_playing`
     // covers Active; this REMEMBERS the one the seek interrupted instead of deriving it,
     // because no combination of booleans can tell a fresh load (Ready) from an explicit
@@ -465,6 +468,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             is_playing: false,
             idle_state: crate::player::PlaybackState::Ready,
             has_track: false,
+            backend_live: false,
             resume_on_reassert: false,
             orphaned: false,
             abandoned: false,
@@ -655,11 +659,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// feature three waves of omissions; a single owner for the swap is what stops the fourth.
     ///
     /// Every shared-mode path that makes a DIFFERENT track current comes through here. The
-    /// Windows bypass paths install their own buffer without it, and may: neither mirror is
-    /// live there, `poll_playback` skipping the stall check outright in exclusive and ASIO mode
-    /// and `arm_crossfade` refusing to arm at all. Nor do the paths that reinstall a CLONE of
-    /// the current buffer (a device rebuild, an exclusive or ASIO respawn): same track, same
-    /// shared state, both mirrors still correct.
+    /// Windows bypass paths install their own buffer without it, and may: `handle_load` has
+    /// cleared the stall mirror by then, and `arm_crossfade` refuses to arm there. Nor do the
+    /// paths that reinstall a CLONE of the current buffer (a device rebuild, an exclusive or ASIO
+    /// respawn): same track, same shared state, both mirrors still correct.
     pub(super) fn set_current_buffer(&mut self, buffer: crate::player::buffer::RamBuffer) {
         // A buffer that stops being current has nobody left to feed, and only the buffer that
         // IS current is ever read for its ciphertext. Both of today's callers already stop it

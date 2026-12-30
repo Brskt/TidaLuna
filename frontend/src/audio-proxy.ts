@@ -370,6 +370,15 @@ export function proxySetPlaying(playing: boolean) {
 	}
 }
 
+// Rust ran out of audio and still means to play: the element waits, paused as Shaka requires of
+// a stall, and TIDAL keeps the listener's Play.
+export function proxyStalled() {
+	if (!mirrorsRust() || !_proxyPlaying) return;
+	if (_handover || holdsAnotherTrack()) return;
+	_proxyPlaying = false;
+	_proxyElement?.dispatchEvent(new Event("waiting"));
+}
+
 export function proxySetTime(time: number) {
 	if (!mirrorsRust()) return;
 	if (_handover || holdsAnotherTrack()) return;

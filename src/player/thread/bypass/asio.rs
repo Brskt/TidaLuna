@@ -32,6 +32,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // track: its target must not pin this track's progress bar.
         self.seeking = false;
         self.seek_target = None;
+        // The new stream's device is not open until its backend reports it.
+        self.backend_live = false;
         // The buffer-reuse mode switch spawns this directly, bypassing handle_load: a fresh
         // stream must not inherit a stale progress-watchdog timer, which would trip at once.
         self.asio_watchdog_at = None;
@@ -196,7 +198,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                 self.asio_watchdog_pos = position;
                                 self.asio_watchdog_at = Some(std::time::Instant::now());
                             }
-                            // handle_seek announced Seeking; its end is owed.
+                            // handle_seek announced Seeking; its end is owed. A reader parked
+                            // again is told by the next poll.
+                            self.buffer_stalled = false;
                             (self.callback)(PlayerEvent::StateChange(
                                 self.settled_state(),
                                 self.current_seq,
@@ -272,6 +276,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             self.asio_watchdog_at = Some(std::time::Instant::now());
                         } else if matches!(state, PlaybackState::Paused | PlaybackState::Stopped) {
                             self.asio_watchdog_at = None;
+                        }
+                        // An earlier load's stream says nothing of this one's device.
+                        if opened_under == self.load_seq {
+                            self.backend_live = state == PlaybackState::Active;
+                        }
+                        // The page now reads Active: a reader still parked is told again.
+                        if state == PlaybackState::Active {
+                            self.buffer_stalled = false;
                         }
                         // Relayed whichever stream it describes, as the exclusive twin does.
                         if relays_backend_state(

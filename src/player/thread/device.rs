@@ -737,6 +737,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.asio_seek_tx = None;
         // Left armed through an unbounded drain, the watchdog ejects the track.
         self.asio_watchdog_at = None;
+        // No device is left to play on until the parked switch opens one.
+        self.backend_live = false;
         self.asio_teardown = old.shutdown();
         self.pending_device_switch = Some((id, mode));
     }

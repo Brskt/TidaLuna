@@ -179,16 +179,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             _ => {}
         }
 
-        // The decode thread answers a seek while paused: it dequeues the command, seeks, and
-        // reports SeekComplete. Draining its channel cannot wait for playback to resume.
-        if !should_poll || !self.has_track {
-            return;
-        }
-
         // Detect decode thread stalling on RamBuffer (buffering). Read before the drain
         // below, letting a seek landing this tick still count as in flight: a range restart
         // always blocks the reader, and that stall is the seek's own doing.
+        // Every mode reads the same buffer. A bypass stream not yet open has its own state.
         if self.is_playing
+            && self.has_track
+            && (should_poll || self.duration_announced)
             && self.cached.is_none()
             && !self.seeking
             && let Some(ref buf) = self.current_buffer
@@ -200,13 +197,20 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     PlaybackState::Idle,
                     self.current_seq,
                 ));
-            } else if !stalled && self.buffer_stalled {
+            } else if !stalled && self.buffer_stalled && (should_poll || self.backend_live) {
+                // An output still opening waits for its backend's own `active`.
                 self.buffer_stalled = false;
                 (self.callback)(PlayerEvent::StateChange(
                     PlaybackState::Active,
                     self.current_seq,
                 ));
             }
+        }
+
+        // The decode thread answers a seek while paused: it dequeues the command, seeks, and
+        // reports SeekComplete. Draining its channel cannot wait for playback to resume.
+        if !should_poll || !self.has_track {
+            return;
         }
 
         let mut fatal_decode = false;
@@ -313,7 +317,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                 }
                             );
                             // handle_seek announced Seeking over the state it interrupted; that
-                            // state goes back here.
+                            // state goes back here. A reader parked again is told by the next poll.
+                            self.buffer_stalled = false;
                             (self.callback)(PlayerEvent::StateChange(
                                 self.settled_state(),
                                 self.current_seq,

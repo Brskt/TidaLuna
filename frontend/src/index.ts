@@ -18,7 +18,7 @@ import { followCastQueue, isCastQueue } from "./connect/middleware";
 import { shownCast } from "./connect/cast-indicator";
 import { castShowsModes } from "./connect/modes";
 import { updatePlaybackState } from "./controllers/mediasession";
-import { proxySetPlaying, proxySetTime, proxySetDuration, proxyReset, proxyIdle, proxyFail, proxyEnded, isSelfLoad } from "./audio-proxy";
+import { proxySetPlaying, proxyStalled, proxySetTime, proxySetDuration, proxyReset, proxyIdle, proxyFail, proxyEnded, isSelfLoad } from "./audio-proxy";
 import { askRefusedAgain, playOnRefusal, refusalDelivered, refusalStands, refusePlayback } from "./refuse-playback";
 import { installSdkFetchObserver } from "./sdk-playbackinfo";
 import { isStoreNotPublished } from "../plugins/lib/src/redux/storeNotPublished";
@@ -239,6 +239,8 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
                 } else {
                     proxyIdle();
                 }
+            } else if (event.v === "idle") {
+                proxyStalled();
             } else {
                 proxySetPlaying(playing);
             }

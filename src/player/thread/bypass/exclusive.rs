@@ -37,6 +37,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Holds the opening position until the stream reports one: a refused open reports none,
         // and the shared replay or the next Play reads it.
         self.last_exclusive_pos = Some(seek_to.unwrap_or(0.0));
+        // The new stream's device is not open until its backend reports it.
+        self.backend_live = false;
         let cancel = Arc::new(AtomicBool::new(false));
         let (seek_tx, seek_rx) = mpsc::channel::<crate::player::seek_request::SeekRequest>();
         // Minted here, beside the stream_id, rather than at any call site: one caller
@@ -154,7 +156,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                                     self.resume_store.flush_if_due(refused);
                                 }
                                 self.last_exclusive_pos = Some(position);
-                                // handle_seek announced Seeking; its end is owed.
+                                // handle_seek announced Seeking; its end is owed. A reader parked
+                                // again is told by the next poll.
+                                self.buffer_stalled = false;
                                 (self.callback)(PlayerEvent::StateChange(
                                     self.settled_state(),
                                     self.current_seq,
@@ -224,6 +228,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             opened_under,
                             state,
                         } => {
+                            // An earlier load's stream says nothing of this one's device.
+                            if opened_under == self.load_seq {
+                                self.backend_live = state == PlaybackState::Active;
+                            }
+                            // The page now reads Active: a reader still parked is told again.
+                            if state == PlaybackState::Active {
+                                self.buffer_stalled = false;
+                            }
                             // Relayed whichever stream it describes: the retired stream's
                             // pause is the plugins' only NOT_PLAYING in this mode. Only the seq
                             // names the stream; the load that replaced it never hears it.
