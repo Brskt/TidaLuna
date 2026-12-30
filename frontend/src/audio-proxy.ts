@@ -58,6 +58,13 @@ const holdsAnotherTrack = () => {
 	const held = productOfStream((_proxyElement as any)?._lunarSrc);
 	return held !== undefined && _rustProduct !== undefined && held !== _rustProduct;
 };
+// The track a play would start in Rust: the last one it named, which it plays again even once ended.
+// No name under a cast, nor before the first load.
+const resumesAnotherTrack = () => {
+	const stream = productOfStream((_proxyElement as any)?._lunarSrc);
+	const last = (window as any).__LUNAR_RUST_PRODUCT_ID__;
+	return stream !== undefined && last !== undefined && stream !== last;
+};
 let _proxyTime = 0;
 let _proxyPlaying = false;
 // Rust has the track the page last loaded into it and has reported its length. TIDAL reloads the
@@ -226,7 +233,10 @@ HTMLMediaElement.prototype.play = function () {
 			mirrorTaken(this);
 			_proxyPlaying = true;
 			this.dispatchEvent(new Event("play"));
-			sendIpc("player.play");
+			// Rust would play the track before this stream's, under this one's name. The play goes out
+			// with the length Rust reports next.
+			if (holdsAnotherTrack() || resumesAnotherTrack()) _handover = true;
+			else sendIpc("player.play");
 		} else {
 			// Shaka plays its preloaded element: the track changes over to it. Rust has the old
 			// track until the page loads the next. This is no command for Rust.

@@ -23,6 +23,7 @@ import { askRefusedAgain, playOnRefusal, refusalDelivered, refusalStands, refuse
 import { installSdkFetchObserver } from "./sdk-playbackinfo";
 import { isStoreNotPublished } from "../plugins/lib/src/redux/storeNotPublished";
 import { exclusiveRefusal, showErrorBanner } from "./banner";
+import { playsTheTrackBefore } from "./play-intent";
 import { bannerScreen, deliverStoreRepair, observeMutations } from "./store-repair";
 import { followCommittedVolume, isOutputLevelReport, mirrorRustLevel, resyncOutputLevel } from "./volume";
 import { followNormalization } from "./loudness";
@@ -448,6 +449,7 @@ const init = async () => {
                 case "resume":
                     break;
             }
+            if (playsTheTrackBefore(store.getState()?.playbackControls, (window as any).__LUNAR_RUST_PRODUCT_ID__)) return;
             // Self-load (DASH/AAC) keeps its direct path. An SDK track's Play that TIDAL's own reload
             // starts is left to it (`playRoute`); any other goes through the deduped intent, as TIDAL
             // sometimes resumes via stop+load(same) without calling nativePlayer.play().

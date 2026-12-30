@@ -81,6 +81,34 @@ test("the time, state and end Rust reports for another track are not the element
 	expect(seen).toEqual([]);
 });
 
+test("a play on another track than Rust's waits for that track, and never resumes Rust's", async () => {
+	const el = await bound("9021", "9022", 5);
+	sent.length = 0;
+
+	await el.play();
+	expect(sent.map((s) => s.channel)).toEqual([]);
+
+	proxySetDuration(7, "9021");
+	expect(sent.map((s) => s.channel)).toEqual(["player.play"]);
+});
+
+// Rust keeps an ended track, and a play starts it again. An SDK-native one is never the mirror's.
+test("a play before Rust has the next track does not start the one that ended", async () => {
+	for (const selfLoad of [true, false]) {
+		setSelfLoad(selfLoad);
+		(window as any).__LUNAR_RUST_PRODUCT_ID__ = "9031";
+		proxyIdle();
+		const el = document.createElement("audio");
+		el.src = await named("9032");
+		await flush();
+		sent.length = 0;
+		await el.play();
+		expect(sent.map((s) => s.channel), `after a ${selfLoad ? "self-loaded" : "native"} track`).toEqual([]);
+		proxyReset();
+	}
+	(window as any).__LUNAR_RUST_PRODUCT_ID__ = undefined;
+});
+
 test("Rust's track ending is no end of an element that holds another track, and Rust holds nothing after it", async () => {
 	const el = await bound("9007", "9008", 5);
 	const ended = eventsOf(el, ["ended"]);

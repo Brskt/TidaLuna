@@ -17,6 +17,16 @@ export interface PlayFacts {
 	castShown: boolean;
 }
 
+/**
+ * TIDAL has picked a track that is still loading, and Rust holds the one before (`held`: the last it
+ * named, none under a cast). A Play sent now is heard as that one, under the new one's name, while
+ * TIDAL's PLAY saga waits for the pick's transition by itself, then plays.
+ */
+export const playsTheTrackBefore = (
+	controls: { prefilled?: unknown; mediaProduct?: { productId?: unknown } | null } | undefined,
+	held: string | undefined,
+): boolean => controls?.prefilled === true && held !== undefined && String(controls.mediaProduct?.productId ?? "") !== held;
+
 export function playRoute(facts: PlayFacts): PlayRoute {
 	const { controls, queue } = facts;
 	const reloads = controls?.playbackState === "IDLE" && controls.prefilled !== true;
