@@ -67,3 +67,23 @@ export function showErrorBanner(store: { dispatch: (action: unknown) => void }, 
         },
     });
 }
+
+const CONNECTION_LOST = "TidaLunar lost its internet connection.\nThe music may stop until it is back.";
+
+// Once per loss: a repeat would reopen a notice the listener closed.
+let lossTold = false;
+
+/** The grey notice stays until the connection is back, which removes it and announces the return. */
+export function showConnectionNotice(store: { dispatch: (action: unknown) => void }, online: boolean): void {
+    if (online) {
+        lossTold = false;
+        store.dispatch({ type: "message/CLEAR_MESSAGES_BY_MESSAGE", payload: { message: CONNECTION_LOST } });
+        store.dispatch({ type: "message/MESSAGE_INFO", payload: { id: Date.now(), category: "OTHER", severity: "INFO", message: "TidaLunar is back online." } });
+        return;
+    }
+    if (lossTold) return;
+    keepLineBreaks();
+    store.dispatch({ type: "message/MESSAGE_WARN", payload: { id: Date.now(), category: "OTHER", severity: "WARN", message: CONNECTION_LOST } });
+    // After the dispatch, which throws while the store is not there yet.
+    lossTold = true;
+}

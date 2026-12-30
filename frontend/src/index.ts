@@ -22,7 +22,7 @@ import { proxySetPlaying, proxyStalled, proxySetTime, proxySetDuration, proxyRes
 import { askRefusedAgain, playOnRefusal, refusalDelivered, refusalStands, refusePlayback } from "./refuse-playback";
 import { installSdkFetchObserver } from "./sdk-playbackinfo";
 import { isStoreNotPublished } from "../plugins/lib/src/redux/storeNotPublished";
-import { exclusiveRefusal, showErrorBanner } from "./banner";
+import { exclusiveRefusal, showConnectionNotice, showErrorBanner } from "./banner";
 import { playsTheTrackBefore, waitsForAudio } from "./play-intent";
 import { bannerScreen, deliverStoreRepair, observeMutations } from "./store-repair";
 import { followCommittedVolume, isOutputLevelReport, mirrorRustLevel, resyncOutputLevel } from "./volume";
@@ -256,6 +256,11 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
             // self-load or a cast's track is no session of its own: the refusal ends those.
             if (event.v?.announced && !event.cast && !isSelfLoad()) bridge.trigger("mediamaxconnectionsreached");
             else refusePlayback("TidaLunar cannot play music without an internet connection. Please try again when you're connected.");
+        } else if (type === "medianetworklink") {
+            // Rust's word on the connection. `notice`: the change lasted long enough to be told. A page
+            // whose store is not there yet asks again once it is (`player.normalization`).
+            const { store } = require("../plugins/lib/src/redux/store");
+            if (event.v?.notice) showConnectionNotice(store, !!event.v.online);
         } else if (type === "mediacastowned") {
             // Rust refused a load: a TIDAL Connect controller owns the player. `load` names the
             // SDK load refused (none for a self-load, which the SDK does not wait on). The SDK

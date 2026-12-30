@@ -219,6 +219,8 @@ async fn fetch_and_answer(
             return;
         }
     };
+    // Some for the page's `tidal.fetch`: the url the connection watch asks about when it fails.
+    let own = matches!(egress, Egress::Shared).then(|| request.url().as_str().to_string());
     let result = match egress.client().await {
         Ok(client) => crate::plugins::fetch::plugin_fetch(client, plugin_id, request, token).await,
         Err(e) => Err(PluginFetchError::of_send(e)),
@@ -233,17 +235,34 @@ async fn fetch_and_answer(
     });
     match json {
         Ok(json) => ipc_callback_ok(&cb, &json),
-        Err(e @ PluginFetchError::Refused(_)) => {
-            ipc_callback_err(&cb, 403, &format!("{channel} {e}"))
-        }
-        Err(e @ PluginFetchError::TooLarge(_)) => {
+        Err(e) => {
             // Never gated: a legitimate plugin cut by the cap leaves a trace.
-            crate::verr!("[PLUGIN:FETCH] '{plugin_id}' reply {e}");
-            ipc_callback_err(&cb, 502, &format!("{channel} {e}"))
+            if let PluginFetchError::TooLarge(_) = e {
+                crate::verr!("[PLUGIN:FETCH] '{plugin_id}' reply {e}");
+            }
+            let status = failure_status(&e, own.is_some());
+            if let Some(url) = own
+                && status == 504
+            {
+                crate::audio::outage::suspect(&url, false);
+            }
+            ipc_callback_err(&cb, status, &format!("{channel} {e}"))
         }
-        Err(e @ PluginFetchError::TimedOut) => {
-            ipc_callback_err(&cb, 504, &format!("{channel} {e}"))
-        }
-        Err(e) => ipc_callback_err(&cb, 500, &format!("{channel} {e}")),
     }
 }
+
+/// The status a failed fetch is answered with. `own` is a `tidal.fetch`, which gets 504 whenever
+/// no answer came. A `plugin.fetch` tells a timeout from a failed send.
+fn failure_status(e: &PluginFetchError, own: bool) -> i32 {
+    match e {
+        PluginFetchError::Refused(_) => 403,
+        PluginFetchError::TooLarge(_) => 502,
+        PluginFetchError::TimedOut => 504,
+        PluginFetchError::Transport(_) | PluginFetchError::Body(_) if own => 504,
+        PluginFetchError::Transport(_) | PluginFetchError::Body(_) => 500,
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/ipc/auth_fetch.rs"]
+mod tests;

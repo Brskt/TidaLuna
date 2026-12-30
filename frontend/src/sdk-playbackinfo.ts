@@ -7,6 +7,7 @@
 // attempt. The page's `fetch` sees each answer. Only the answers are read, from a clone: the SDK's
 // body is never consumed, and its answer reaches it unchanged, delayed until the read is recorded.
 
+import { sendIpc } from "./ipc";
 import type { ReplayGains } from "./loudness";
 
 // What the SDK's `parseManifest` builds the stream from: the BTS manifest's first url, or the DASH
@@ -95,8 +96,15 @@ const urlOf = (input: unknown): string | undefined => {
 	return typeof (input as { url?: unknown })?.url === "string" ? (input as { url: string }).url : undefined;
 };
 
+// The SDK asks again for up to two minutes before it fails: Rust looks at the connection now.
+const noAnswer = () => sendIpc("player.network_failed");
+
 const read = async (response: Response, endpoint: Endpoint, productId: string) => {
-	const body = await response.json();
+	// A body that stops coming is no answer either. One that does not parse did arrive.
+	const body = await response.json().catch((e) => {
+		if (!(e instanceof SyntaxError)) noAnswer();
+		throw e;
+	});
 	const stream = endpoint.streamOf(body);
 	if (stream) record(productId, stream, endpoint.gainsOf(body));
 };
@@ -116,6 +124,8 @@ export function observeSdkFetch(input: unknown, answer: Promise<Response>): Prom
 		for (const endpoint of ENDPOINTS) {
 			const match = endpoint.pattern.exec(path);
 			if (!match) continue;
+			// `fetch` rejects only without an answer: a network error, or the SDK's own 10 s abort.
+			answer.catch(noAnswer);
 			// Cloned inside the first reaction on the promise, which runs before the SDK's own
 			// continuation reads the body.
 			return answer

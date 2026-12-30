@@ -149,6 +149,12 @@ pub(crate) fn suspect(url: &str, dry: bool) {
     }
 }
 
+/// A load of the page's got no answer: the page waits to be told that the internet is back. No
+/// sound ran dry on it, and the loss has to last like any other.
+pub(crate) fn suspect_for_page() {
+    crate::state::rt_handle().spawn(async { suspect("", false) });
+}
+
 /// Asked beside the failing host, which tells a lost connection from that host being down.
 /// A test asks no TIDAL server.
 const ALSO_ASKED: &[&str] = if cfg!(test) {
@@ -212,9 +218,21 @@ async fn run(targets: Vec<String>) {
     tell(true, told);
 }
 
+/// The notice is up: a page that reloads asks for it.
+static SHOWN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn tell_again() {
+    if SHOWN.load(Relaxed) {
+        tell(false, true);
+    }
+}
+
 /// To the page alone: the OS controls and Connect have no notice to show. `notice`: whether
 /// the listener is owed the message.
 fn tell(online: bool, notice: bool) {
+    if notice {
+        SHOWN.store(!online, Relaxed);
+    }
     crate::vprintln!("[NET]    internet answers: {online}, notice: {notice}");
     let event = crate::bridge::PlayerBridgeEvent::network_link(online, notice);
     crate::ui::flush::post_player_event(event);

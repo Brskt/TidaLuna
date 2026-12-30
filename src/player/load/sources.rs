@@ -221,6 +221,9 @@ pub(super) async fn start_stream_load(ctx: &LoadContext, url: &str, key: &str, t
             r
         }
         Err(e) => {
+            if !e.is_final() {
+                crate::audio::outage::suspect(url, false);
+            }
             let text = e.to_string();
             crate::vprintln!("[ERROR]  Request failed: {text}");
             ctx.fail_load(

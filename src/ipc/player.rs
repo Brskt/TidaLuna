@@ -55,6 +55,15 @@ pub(crate) fn handle_ipc_message(msg: &IpcMessage) {
         return;
     }
 
+    if msg.channel == "player.network_failed" {
+        crate::audio::outage::suspect_for_page();
+        return;
+    }
+    // Every new page says this once its store is up: it missed a notice told before it.
+    if msg.channel == "player.normalization" {
+        crate::audio::outage::tell_again();
+    }
+
     // Args may carry secrets (tokens, signed URLs, AES keys): they must never hit the
     // persistent sink.
     crate::vprintln!("IPC Message: {}", LoggableRequest(msg));
