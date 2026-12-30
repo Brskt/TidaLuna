@@ -228,7 +228,7 @@ pub(super) async fn start_stream_load(ctx: &LoadContext, url: &str, key: &str, t
             crate::vprintln!("[ERROR]  Request failed: {text}");
             ctx.fail_load(
                 format!("request failed: {text}"),
-                MediaErrorCode::NoSuchFile,
+                MediaErrorCode::of_fetch(&e),
             );
             return;
         }

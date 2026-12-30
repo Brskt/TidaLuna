@@ -624,6 +624,8 @@ export const createNativePlayerComponent = () => {
         },
         // Whether a PRELOAD_ITEM naming `requested` leaves the stream Rust staged behind (see `leavesStagedBehind`).
         supersedesStaged: (requested: unknown): boolean => leavesStagedBehind(stagedProduct, nextProductOf(requested)),
+        // Whether Rust holds a staged next, which it loads by itself when the current track ends.
+        hasStagedNext: () => stagedProduct !== null,
         // Ends the SDK's wait on a load Rust did not run and gives its player back the state Rust
         // last reported (see reportedState). A refused pick is not settled here: its refusal
         // stops the transport on purpose.

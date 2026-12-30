@@ -163,6 +163,37 @@ async fn a_fetch_failure_names_the_track_its_load_carried_unless_superseded() {
     }
 }
 
+/// No answer leaves a page's load pending, with no length to settle it. A cast's is told, as any
+/// failed fetch.
+#[tokio::test]
+async fn an_unanswered_load_stays_pending_unless_it_is_a_casts() {
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    for (origin, code, settled) in [
+        (crate::player::LoadOrigin::Local, "no_connection", false),
+        (crate::player::LoadOrigin::Connect, "no_such_file", true),
+    ] {
+        let mut h = harness();
+
+        h.player.handle_command(PlayerCommand::LoadFailed {
+            error: "request failed".to_string(),
+            code: crate::player::MediaErrorCode::NoConnection,
+            seq: 9,
+            load_gen: crate::player::begin_load(origin),
+            product_id: None,
+        });
+
+        let events = h.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            PlayerEvent::MediaError { code: told, .. } if told.as_str() == code
+        )));
+        let length = events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Duration(..)));
+        assert_eq!(length, settled, "{code}");
+    }
+}
+
 /// The re-assert is the one load path that never reaches `handle_load`; it is the only one that
 /// has to carry the id itself. Dropping it there left a gapless-advanced track nameless for the
 /// rest of its life, with every length it measured publishable under nothing.

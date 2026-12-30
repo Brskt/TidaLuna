@@ -25,6 +25,14 @@ let tooltip: { text: Node; label: string } | undefined;
 
 export const shownCast = (): ShownCast | null => shown;
 
+// Whether Rust's latest state was a cast's. A live session alone takes no player.
+let playing = false;
+export const noteCastState = (cast: boolean): void => {
+	playing = cast;
+};
+/** Whether the cast shown owns the player. A connected phone may never cast. */
+export const castOwnsPlayer = (): boolean => playing && shown !== null;
+
 type Store = {
 	dispatch: (action: { type: string; payload?: unknown }) => void;
 	getState: () => any;
@@ -46,6 +54,8 @@ const rowPlaced = (): boolean => observer !== undefined && document.querySelecto
 export function showCast(store: Store, cast: ShownCast | null): void {
 	const before = rowPlaced();
 	page = store;
+	// A new cast has played nothing, and the latest state can be the end of the one before.
+	if (cast?.id !== shown?.id) playing = false;
 	shown = cast;
 	if (cast === null) clear();
 	else watch();

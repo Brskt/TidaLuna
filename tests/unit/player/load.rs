@@ -169,10 +169,11 @@ async fn a_refused_connection_publishes_no_credential() {
     let url = "http://127.0.0.1:1/track.flac?token=SECRET&exp=1";
     start_stream_load(&ctx, url, "", "track-a").await;
 
-    let Ok(PlayerCommand::LoadFailed { error, .. }) = cmd_rx.try_recv() else {
+    let Ok(PlayerCommand::LoadFailed { error, code, .. }) = cmd_rx.try_recv() else {
         panic!("a refused connection has to settle the load, and nothing else was published");
     };
     assert_no_credential(&error);
+    assert_eq!(code, crate::player::MediaErrorCode::NoConnection);
 }
 
 /// What a DASH fetch meets: port 1 refuses the connection, the others answer whole or cut short.

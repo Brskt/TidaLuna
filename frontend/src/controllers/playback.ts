@@ -42,7 +42,10 @@ const selfLoadFactors = (productId: string, pbi: any): [number, number] =>
 // `foreign`: anything else, which the SDK loaded and TIDAL's native player reports.
 export type LoadOwner = "current" | "superseded" | "foreign";
 
-export const createPlaybackController = () => {
+// Rust got no answer to this page's request (`tidal.fetch`, `failure_status` in `auth_fetch.rs`).
+const UNANSWERED = 504;
+
+export const createPlaybackController = (onUnanswered: () => void = () => {}) => {
     let delegate: any = null;
     let lastTransitionId = "";
     // The last audio item announced: what a replay asks the load of again.
@@ -170,11 +173,12 @@ export const createPlaybackController = () => {
         },
         // The same track again, with nothing to announce it: TIDAL announces only when the current
         // item changes, and the guard below drops a repeated id.
-        replaySelfLoad() {
-            if (!lastItem) return;
+        replaySelfLoad(productId?: string) {
+            if (!lastItem || (productId !== undefined && String(lastItem.productId ?? lastItem.id ?? "") !== productId)) return;
             lastTransitionId = "";
             this.setCurrentMediaItem(lastItem);
         },
+        announcement: () => announcements,
         // Rust had nothing to play after a stop: it retains no source for a DASH track.
         replayUnanswered() {
             if (this.loadOwner(loadedId) === "current") this.replaySelfLoad();
@@ -261,6 +265,7 @@ export const createPlaybackController = () => {
                             // Whether this page handed Rust the track, or refused it itself.
                             let handed = false;
                             let refusedHere = false;
+                            let unanswered = false;
 
                             // Get actual audio quality from playbackInfo API (same as TIDAL's SDK)
                             let pbi: any;
@@ -325,6 +330,7 @@ export const createPlaybackController = () => {
                                 // the SDK's own request failed too, and a network hiccup is not
                                 // a quality problem.
                                 const failure = e as { code?: number; channel?: string };
+                                unanswered = failure?.channel === "tidal.fetch" && failure.code === UNANSWERED;
                                 if (failure?.code === UNDECODABLE_PROFILE) {
                                     // 415 is the failure a listener can act on: no decoder for
                                     // this codec. Rust names it for the console, the banner
@@ -349,7 +355,8 @@ export const createPlaybackController = () => {
                                 unloaded = () => {
                                     if (announcement !== announcements) return true;
                                     if (productOfStream(proxyOwnerSrc()) !== productId) return false;
-                                    refuse("TidaLunar could not load this track. Please try again or pick another one.");
+                                    if (unanswered) onUnanswered();
+                                    else refuse("TidaLunar could not load this track. Please try again or pick another one.");
                                     return true;
                                 };
                                 settle();

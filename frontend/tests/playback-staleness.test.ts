@@ -526,6 +526,19 @@ test("our request failing while the SDK takes the track to the element refuses i
 	expect(seen).toEqual([]);
 });
 
+test("our request getting no answer while the SDK takes the track is the network's, and refuses nothing", async () => {
+	let told = 0;
+	const stream = await sdkAnswers("2032");
+	const controller = createPlaybackController(() => told++);
+	await announce(controller, "2032");
+	// Rust's "no answer" (`failure_status` in `auth_fetch.rs`).
+	rejectPbi?.(Object.assign(new Error("tidal.fetch failed"), { code: 504, channel: "tidal.fetch" }));
+	await flush();
+	await bindStream(document.createElement("audio"), stream);
+
+	expect({ told, ...refusedTracks() }).toEqual({ told: 1, stops: 0, banners: 0 });
+});
+
 test("every way this page ends without loading the track refuses it once the element holds it", async () => {
 	for (const [what, id] of [["forbidden", "2009"], ["bts", "2010"], ["incomplete-dash", "2011"]] as const) {
 		dispatched = [];

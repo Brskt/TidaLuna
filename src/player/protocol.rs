@@ -1,5 +1,5 @@
 use crate::player::{LoadRequest, StopOwners, Volume};
-use crate::state::TrackInfo;
+use crate::state::{AudioFetchError, TrackInfo};
 use crate::util::latest_slot::LatestSlot;
 
 #[derive(Debug, serde::Serialize, Clone)]
@@ -98,13 +98,26 @@ pub enum MediaErrorCode {
     NoSuchFile,
     /// NPO03 - the source was fetched but can't be read (probe/decode failure).
     UnreadableFile,
+    /// No answer from the host. Sent only for a page's load, which the page asks for again once the
+    /// network is back: the SDK never hears this code.
+    NoConnection,
 }
 
 impl MediaErrorCode {
+    /// What a request that brought no usable response leaves its load with.
+    pub fn of_fetch(e: &AudioFetchError) -> Self {
+        if e.is_final() {
+            Self::NoSuchFile
+        } else {
+            Self::NoConnection
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NoSuchFile => "no_such_file",
             Self::UnreadableFile => "unreadable_file",
+            Self::NoConnection => "no_connection",
         }
     }
 }

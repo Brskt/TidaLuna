@@ -15,7 +15,7 @@ import { createNativePlayerComponent, intentOfTrackList, moveOf, pickOf, PRELOAD
 import { sdkPlayer, startSdkPlayer } from "./sdk-player";
 import type { LoadRefusal, TrackListPayload } from "./controllers/player";
 import { followCastQueue, isCastQueue } from "./connect/middleware";
-import { shownCast } from "./connect/cast-indicator";
+import { castOwnsPlayer, noteCastState, shownCast } from "./connect/cast-indicator";
 import { castShowsModes } from "./connect/modes";
 import { updatePlaybackState } from "./controllers/mediasession";
 import { proxySetPlaying, proxyStalled, proxySetTime, proxySetDuration, proxyReset, proxyIdle, proxyFail, proxyEnded, isSelfLoad } from "./audio-proxy";
@@ -23,6 +23,7 @@ import { askRefusedAgain, playOnRefusal, refusalDelivered, refusalStands, refuse
 import { installSdkFetchObserver } from "./sdk-playbackinfo";
 import { isStoreNotPublished } from "../plugins/lib/src/redux/storeNotPublished";
 import { exclusiveRefusal, showConnectionNotice, showErrorBanner } from "./banner";
+import { createNetworkRetry } from "./network-retry";
 import { playsTheTrackBefore, waitsForAudio } from "./play-intent";
 import { bannerScreen, deliverStoreRepair, observeMutations } from "./store-repair";
 import { followCommittedVolume, isOutputLevelReport, mirrorRustLevel, resyncOutputLevel } from "./volume";
@@ -57,7 +58,7 @@ window.nativeInterface = {
     chromecast: undefined,
     features: { chromecast: false, tidalConnect: true, remoteDesktop: true },
     navigation: createNavigationController(),
-    playback: createPlaybackController(),
+    playback: createPlaybackController(() => networkRetry.unanswered()),
     remoteDesktop: createRemoteDesktopController(),
     tidalConnect: createTidalConnectController(() => require("../plugins/lib/src/redux/store").store.getState()),
     userSession: createUserSession(),
@@ -137,6 +138,26 @@ let _mediaFormatResolvers: Array<(data: any) => void> = [];
     _mediaFormatResolvers = [];
 };
 
+// Rust's latest state. A track it stopped or finished is no longer in its player.
+let rustState = "stopped";
+const rustHolds = () => rustState !== "stopped" && rustState !== "completed";
+
+const networkRetry = createNetworkRetry({
+    store: () => require("../plugins/lib/src/redux/store").store,
+    castOwns: castOwnsPlayer,
+    holdStale: (productId, ofSdk) => {
+        // The SDK's own player has a load of its own under way, which a pause would start silent.
+        if (ofSdk && !isSelfLoad()) return;
+        const held = (window as any).__LUNAR_RUST_PRODUCT_ID__;
+        // Rust can still be heard while out of audio, mid-seek or opening its output.
+        if (rustHolds() && rustState !== "paused" && held !== undefined && held !== productId) sendIpc("player.pause_own");
+    },
+    holds: (productId) => rustHolds() && (window as any).__LUNAR_RUST_PRODUCT_ID__ === productId,
+    replaySelfLoad: (productId) => window.nativeInterface.playback.replaySelfLoad(productId),
+    announcement: () => window.nativeInterface.playback.announcement(),
+    dropPreload: () => void sdkPlayer()?.setNext(undefined).catch((e) => console.error("[luna] dropping the failed preload:", e)),
+});
+
 // Whether the last track to end was a cast's. This page's queue misses a cast's track whose lookup failed.
 let castCompleted = false;
 
@@ -200,7 +221,10 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
             // reads it when `active` arrives, to know whose time the segment it opens is.
             (window as any).__LUNAR_RUST_PRODUCT_ID__ = product;
             proxySetDuration(event.v, product);
-            if (event.v > 0) refusalDelivered(product);
+            if (event.v > 0) {
+                refusalDelivered(product);
+                networkRetry.loaded(product);
+            }
         } else if (type === "volume") {
             // The OS mixer moved the level: mirrored as a controller's move is. A store not yet
             // there misses it, and the page catches up with it once the store is found.
@@ -211,8 +235,10 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
                 if (!isStoreNotPublished(e)) throw e;
             }
         } else if (type === "state") {
+            noteCastState(!!event.cast);
             stateWrite = beginStateWrite(event.v, !!event.cast, storePlaybackState);
             const playing = event.v === "active";
+            rustState = event.v;
             // A cast's tracks are named in Connect's space, which is never compared with this page's:
             // under a cast no track Rust holds can be named here.
             if (event.cast) (window as any).__LUNAR_RUST_PRODUCT_ID__ = undefined;
@@ -220,6 +246,8 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
             updatePlaybackState(playing);
             if (event.v === "completed") {
                 castCompleted = !!event.cast;
+                // Read before the SDK's player hears `completed`: it forgets the staged next there.
+                if (!event.cast && bridge.hasStagedNext?.()) networkRetry.advancing();
                 // `cast`: a TIDAL Connect controller owns the player, so the track that ended
                 // is one this queue never chose, and the controller has its next already.
                 // `_selfLoad` cannot say so: it names the last load THIS page issued.
@@ -261,6 +289,8 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
             // whose store is not there yet asks again once it is (`player.normalization`).
             const { store } = require("../plugins/lib/src/redux/store");
             if (event.v?.notice) showConnectionNotice(store, !!event.v.online);
+            if (event.v?.online) networkRetry.online();
+            else networkRetry.offline();
         } else if (type === "mediacastowned") {
             // Rust refused a load: a TIDAL Connect controller owns the player. `load` names the
             // SDK load refused (none for a self-load, which the SDK does not wait on). The SDK
@@ -306,6 +336,11 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
                     }
                 });
             }
+        } else if (type === "mediaerror" && event.v?.errorCode === "no_connection") {
+            // Rust got no answer for a load. The SDK's load() stays pending, as it does when its own
+            // request gets none. TIDAL's error for that case is raised here, which arms the retry.
+            if (loadOwner === "superseded") return;
+            networkRetry.unanswered(event.v?.productId);
         } else if (loadOwner !== "foreign") {
             // Rust could not load a track this page loaded itself. The SDK never heard of it, and
             // nothing refuses it but this page: raw, the failure reaches no listener while TIDAL's
@@ -449,6 +484,7 @@ const init = async () => {
         add("playbackControls/PLAY", () => {
             // A clip's play, pause, stop and seek are its element's, which TIDAL's Shaka drives.
             if (clipActive()) return;
+            if (networkRetry.play()) return true;
             // A track this page refused asks for the load again, and Rust's own track stays as it is.
             // The Play is cancelled: it goes out again once the track is loaded.
             switch (playOnRefusal()) {
@@ -515,10 +551,16 @@ const init = async () => {
         add(
             "playbackControls/PREFILL_MEDIA_PRODUCT_TRANSITION",
             (p: { mediaProduct?: { productId?: unknown } } | undefined) => {
-                if (askRefusedAgain(String(p?.mediaProduct?.productId ?? ""))) window.nativeInterface.playback.replaySelfLoad();
+                const product = String(p?.mediaProduct?.productId ?? "");
+                if (askRefusedAgain(product)) window.nativeInterface.playback.replaySelfLoad();
+                else networkRetry.picked(product);
             },
             bridgeHooks.put,
         );
+        add("player/ERROR", (p: { errorId?: unknown; errorCode?: unknown } | undefined) => networkRetry.failed(p), bridgeHooks.put);
+        add("playQueue/SET_REPEAT_MODE", () => networkRetry.keepsRepeat(), bridgeHooks.put);
+        // Previous past the first seconds of a track is a SEEK TIDAL's saga puts.
+        add("playbackControls/SEEK", () => networkRetry.stays(), bridgeHooks.put);
         // TIDAL stops by resetting the SDK's players. The native player's reset() sends Rust a stop
         // only for a session it loaded itself, and Shaka's only unloads the element. A track this
         // page loaded (Rust's, behind an element that mirrors it) kept playing under a stopped
@@ -577,6 +619,7 @@ const init = async () => {
         add(PRELOAD_ITEM, onPreloadItem, bridgeHooks.put);
         add("playbackControls/SEEK", (time: number) => {
             if (clipActive()) return;
+            networkRetry.stays();
             // The bar names the refused track, and Rust's is the one the refusal left behind.
             if (refusalStands()) return;
             sendIpc("player.seek", time);

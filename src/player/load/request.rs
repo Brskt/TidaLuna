@@ -299,11 +299,11 @@ impl Player {
             let load_start = std::time::Instant::now();
             let is_stale = || current_gen() != load_gen;
 
-            let fail = |error: String| {
+            let fail = |(code, error): (MediaErrorCode, String)| {
                 crate::vprintln!("[ERROR]  {error}");
                 let _ = cmd_tx.send(PlayerCommand::LoadFailed {
                     error,
-                    code: MediaErrorCode::NoSuchFile,
+                    code,
                     seq: event_seq,
                     load_gen,
                     product_id: product_id.clone(),
@@ -449,23 +449,32 @@ enum DashPart {
     Segment(usize),
 }
 
-/// One DASH part whole, or the text its load fails with. That text reaches the page and plugins
-/// as a `mediaerror`: it keeps each part's exact wording.
+/// One DASH part whole, or the code and text its load fails with. That text reaches the page and
+/// plugins as a `mediaerror`: it keeps each part's exact wording.
 async fn fetch_dash_part(
     url: &str,
     part: DashPart,
     budget: &ByteBudget,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, (MediaErrorCode, String)> {
     let name = match part {
         DashPart::Init => "init".to_string(),
         DashPart::Segment(i) => format!("segment {i}"),
     };
     match HTTP_CLIENT_PLAYBACK.get(url, budget).send().await {
-        Ok(r) if r.status().is_success() => r.bytes().await.map_err(|e| match part {
-            DashPart::Init => format!("DASH init segment: {e}"),
-            DashPart::Segment(i) => format!("DASH segment {i} read: {e}"),
+        Ok(r) if r.status().is_success() => r.bytes().await.map_err(|e| {
+            let text = match part {
+                DashPart::Init => format!("DASH init segment: {e}"),
+                DashPart::Segment(i) => format!("DASH segment {i} read: {e}"),
+            };
+            (MediaErrorCode::of_fetch(&e), text)
         }),
-        Ok(r) => Err(format!("DASH {name} HTTP {}", r.status())),
-        Err(e) => Err(format!("DASH {name} request: {e}")),
+        Ok(r) => Err((
+            MediaErrorCode::NoSuchFile,
+            format!("DASH {name} HTTP {}", r.status()),
+        )),
+        Err(e) => Err((
+            MediaErrorCode::of_fetch(&e),
+            format!("DASH {name} request: {e}"),
+        )),
     }
 }

@@ -730,6 +730,22 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         // The failed load's own owner: a cast's that failed is the controller's to hear.
         self.own_events_of(load_gen);
+        // No answer for a page's load: no length follows, which leaves the SDK's load() pending
+        // for the page to load again. A cast's controller hears it as any failed fetch.
+        let pending = code == MediaErrorCode::NoConnection
+            && self.event_owner.get() == crate::player::LoadOrigin::Local;
+        let code = match code {
+            MediaErrorCode::NoConnection if !pending => MediaErrorCode::NoSuchFile,
+            code => code,
+        };
+        // The SDK's reset() left the replaced track paused; a Play would now resume it under
+        // the failed product. Ended at this load's seq, the next Play re-arms the failed track.
+        let retire = super::transport::decide_failed_load(self.has_track, self.is_playing)
+            == super::transport::FailedLoad::Retire;
+        // Ahead of the error for a pending load: the page's state for it has to outlast Stopped.
+        if retire && pending {
+            self.handle_release(seq);
+        }
         // Error first (cause), then Duration(0) (effect): the SDK's load()
         // awaits `mediaduration` with no timeout, and 0 is its own
         // unknown-duration sentinel.
@@ -743,13 +759,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             product_id: product_id.clone(),
             cause: None,
         });
-        (self.callback)(PlayerEvent::Duration(0.0, seq, product_id));
-        // The SDK's reset() left the replaced track paused; a Play would now resume it under
-        // the failed product. Ended at this load's seq, the next Play re-arms the failed track.
-        if super::transport::decide_failed_load(self.has_track, self.is_playing)
-            == super::transport::FailedLoad::Retire
-        {
-            self.handle_release(seq);
+        if pending {
+            crate::vprintln!("[LOAD #{load_gen}] no answer: left to the page");
+        } else {
+            (self.callback)(PlayerEvent::Duration(0.0, seq, product_id));
+            if retire {
+                self.handle_release(seq);
+            }
         }
     }
 }
