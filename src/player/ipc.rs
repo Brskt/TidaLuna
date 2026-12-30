@@ -48,6 +48,8 @@ pub(crate) enum PlayerIpc {
     },
     Play,
     Pause,
+    /// A pause the page makes on its own, for a track of its own it has left.
+    PauseOwn,
     Stop,
     /// Free the track and its output device now: a clip is about to play through Chromium.
     Release,
@@ -156,7 +158,8 @@ impl PlayerIpc {
                 CastGate::Refuse
             }
             // None may touch the cast's music: a release frees the device only for this page's clip.
-            PlayerIpc::Stop
+            PlayerIpc::PauseOwn
+            | PlayerIpc::Stop
             | PlayerIpc::Release
             | PlayerIpc::ClipState(_)
             | PlayerIpc::Metadata { .. } => CastGate::Drop,
@@ -360,6 +363,7 @@ pub(crate) fn parse_player_ipc(
             .ok_or(PlayerIpcParseError::InvalidArgs("player.metadata")),
         "player.play" => Ok(PlayerIpc::Play),
         "player.pause" => Ok(PlayerIpc::Pause),
+        "player.pause_own" => Ok(PlayerIpc::PauseOwn),
         "player.stop" => Ok(PlayerIpc::Stop),
         "player.release" => Ok(PlayerIpc::Release),
         "player.clip_state" => match args.first().and_then(|v| v.as_str()) {

@@ -233,7 +233,7 @@ fn handle_player_ipc(msg: &IpcMessage) {
                     let _ = state.player.play();
                     PlayerIpcEffects::default()
                 }
-                PlayerIpc::Pause => {
+                PlayerIpc::Pause | PlayerIpc::PauseOwn => {
                     let _ = state.player.pause();
                     PlayerIpcEffects::default()
                 }

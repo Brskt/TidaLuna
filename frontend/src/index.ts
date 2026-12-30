@@ -539,6 +539,13 @@ const init = async () => {
             const onMove = () => {
                 try {
                     const { store } = require("../plugins/lib/src/redux/store");
+                    // Shaka's reset sends Rust nothing: the track left would play on if the next fails.
+                    // Read after the reducers: a move at an end of the queue may change nothing.
+                    if (isSelfLoad() && !clipActive()) {
+                        const current = () => store.getState()?.playQueue?.elements?.[store.getState().playQueue.currentIndex]?.mediaItemId;
+                        const left = current();
+                        queueMicrotask(() => { if (current() !== left) sendIpc("player.pause_own"); });
+                    }
                     const move = moveOf(act, store.getState()?.playQueue);
                     if (move) (window.NativePlayerComponent as any)?.actOnQueue?.(move);
                 } catch (_) {}
