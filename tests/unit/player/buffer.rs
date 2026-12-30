@@ -609,6 +609,19 @@ fn a_probe_is_no_listener() {
     let _ = parked.join();
 }
 
+/// A head still arriving is the track: another output starts on it with no new load. A download
+/// that failed is not, and takes one.
+#[test]
+fn a_held_head_is_reusable_while_its_download_stands() {
+    let (buffer, writer) = RamBuffer::new_for_test(1_000);
+    let _ = writer.write_counted(b"head");
+    assert!(buffer.is_reusable());
+    // Failed while filling a far window: the head stands, the rest cannot come.
+    writer.reset_for_range(500);
+    writer.finish_with_error(DownloadFailure::Source, "refused".into());
+    assert!(!buffer.is_reusable());
+}
+
 /// A download that ended is asking no more, whatever it met on the way: a reader of a hole would
 /// wait for ever.
 #[test]

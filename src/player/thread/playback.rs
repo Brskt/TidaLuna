@@ -96,6 +96,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.samples_to_secs(self.played_samples.load(Relaxed))
     }
 
+    pub(super) fn set_played_position(&self, secs: f64) {
+        let frames = (secs * f64::from(self.sample_rate)).round() as u64;
+        self.played_samples
+            .store(frames.saturating_mul(self.channels as u64), Relaxed);
+    }
+
     /// Persist the ciphertext the download staged for whichever track is current.
     /// The decoded bytes stay in the buffer: taking them would empty it and cost the
     /// track its reusability (see `RamBuffer::is_reusable`).
@@ -268,8 +274,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         // Ring accounting: where decode stands now, not `position`. An accepted
                         // seek's old ring is dropped uncounted, and a held decoder pushed nothing.
                         // Any other refusal leaves decode a ring ahead: rebasing there teleports.
-                        let repositioned = self.reposition.take().is_some();
-                        if !refused || repositioned {
+                        let target = self.reposition.take();
+                        let repositioned = target.is_some();
+                        // A decoder a lost download kept from its target pushes nothing: the
+                        // target stays the position, for the bar and the next Play.
+                        let failed = self.current_buffer.as_ref().is_some_and(|b| b.has_failed());
+                        if let Some(target) = target.filter(|_| refused && failed) {
+                            self.set_played_position(target);
+                        } else if !refused || repositioned {
                             self.played_samples
                                 .store(self.decoded_samples.load(Relaxed), Relaxed);
                         }

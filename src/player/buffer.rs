@@ -599,20 +599,16 @@ impl RamBuffer {
         inner.error.is_some()
     }
 
-    /// Like `is_complete()` but also requires the data to still be in memory. A
-    /// reused decoder needs the bytes present; a complete but empty buffer would
-    /// read instant EOF (silence). A `true` here guarantees a fresh decoder can
-    /// read the track.
+    /// Whether a fresh decoder can start on the held bytes: a head, whole or still arriving, of a
+    /// download neither cancelled, failed nor ended short. An empty one would read instant EOF.
     // Callers are all cfg(windows) (the buffer-reuse gates in thread/device.rs), and
     // Linux clippy therefore sees it as dead; keep it compiled/type-checked there anyway
     // (same pattern as declick.rs / convert.rs).
     #[cfg_attr(all(not(target_os = "windows"), not(test)), expect(dead_code))]
     pub fn is_reusable(&self) -> bool {
         let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // A cancel outlives the download it stopped and there is no un-cancel: every later
-        // read fails; a finished buffer that was cancelled reads no better than an empty
-        // one.
-        inner.is_whole() && !inner.cancelled && !inner.data.is_empty()
+        let cut_short = inner.finished && inner.window.is_none() && !inner.is_whole();
+        !inner.cancelled && inner.error.is_none() && !inner.data.is_empty() && !cut_short
     }
 
     pub fn total_len(&self) -> u64 {

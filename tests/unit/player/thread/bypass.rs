@@ -497,6 +497,24 @@ fn a_queued_seek_survives_a_parked_switch_through_the_reap() {
     );
 }
 
+/// A mode picked while the driver drains is judged against the track playing at the reap. One it
+/// cannot play goes to shared: keeping the current output would keep none.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_mode_the_track_cannot_play_parked_behind_the_drain_ends_in_shared() {
+    let mut h = harness();
+    let _track = ReplayableTrack::set("https://example.invalid/track-1.flac");
+    h.player.current_buffer = None;
+    h.player.is_asio_mode = true;
+    h.player.asio_skip_track = Some("track-1".to_string());
+    h.player.pending_device_switch = Some(("dev-1".to_string(), crate::player::OutputMode::Asio));
+
+    h.player.poll_asio_teardown();
+
+    assert!(!h.player.is_asio_mode);
+    assert!(replay_requested(&h.events), "nothing plays the track");
+}
+
 /// Names no endpoint on any machine: an exclusive render thread fails its device lookup and
 /// exits. The ASIO control thread opens a driver only on a stream start, which a three-byte
 /// buffer never reaches: nothing in these tests opens real hardware.
@@ -1251,5 +1269,47 @@ fn a_replay_takes_the_held_position_only_for_the_source_it_measured() {
         assert!(h.events.lock().unwrap().iter().any(
             |ev| matches!(ev, PlayerEvent::ReplayRequest { position, .. } if *position == expected)
         ));
+    }
+}
+
+/// An idle release or a lost backend leaves the head in memory: the track comes back on it, where
+/// a new load would fail offline. Only a length the page still awaits takes one.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_held_head_comes_back_without_a_new_load() {
+    use crate::player::wasapi::ExclusiveHandle;
+    let _track = ReplayableTrack::set("https://example.invalid/track-1.flac");
+    let published = crate::player::thread::retained_track().unwrap().load_gen;
+    for (released, announced, replayed) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let mut h = harness();
+        let (buffer, writer) = crate::player::buffer::RamBuffer::new_for_test(1_000);
+        let _ = writer.write_counted(b"fLaC");
+        let (handle, _events, _commands) = ExclusiveHandle::for_test();
+        h.player.is_exclusive_mode = true;
+        h.player.exclusive_handle = Some(handle);
+        h.player.current_device_id = Some(NO_SUCH_DEVICE_A.to_string());
+        h.player.current_buffer = Some(buffer);
+        h.player.buffer_load_gen = Some(published);
+        h.player.duration_announced = announced;
+        h.player.has_track = !released;
+
+        if released {
+            h.player.handle_play();
+        } else {
+            h.player.is_exclusive_mode = false;
+            h.player
+                .rearm_shared_after_exclusive_failure(DeviceErrorKind::Locked);
+        }
+
+        assert_eq!(
+            replay_requested(&h.events),
+            replayed,
+            "released {released}, announced {announced}"
+        );
+        h.player.stop_decode();
     }
 }

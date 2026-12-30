@@ -2,7 +2,7 @@ use super::{seek_ack_is_current, verdict_names_current_stream};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::thread::PlayerThread;
 #[cfg(target_os = "windows")]
-use crate::player::thread::device::Held;
+use crate::player::thread::device::{Held, SwitchRearm};
 use crate::player::thread::playback::{relays_backend_state, stream_state_seq};
 use crate::player::wasapi::{EndpointFailure, ExclusiveEvent};
 use crate::player::{
@@ -447,15 +447,25 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.rearm_shared_after_exclusive_failure(kind);
     }
 
-    /// Exclusive WASAPI failed (OS denied exclusive, or the device is locked): re-arm a
-    /// fresh shared load at the live position; the current track keeps playing instead
-    /// of stopping. Mirrors `rearm_shared_after_asio_failure`. No-op without a track.
+    /// Exclusive WASAPI failed (OS denied exclusive, or the device is locked): bring the track
+    /// back in shared at the live position, on the held bytes where they serve and by a fresh
+    /// load otherwise. Mirrors `rearm_shared_after_asio_failure`. No-op without a track.
     /// `kind` is the failure just reported, which ends a track nothing can re-arm.
     #[cfg(target_os = "windows")]
     pub(super) fn rearm_shared_after_exclusive_failure(&mut self, kind: DeviceErrorKind) {
         // An ended track is not played again. Asked before the reset below, which makes a
         // live one read the same.
         if matches!(self.held(), Held::Gone) {
+            return;
+        }
+        // Held bytes come back as a switch to shared brings them, network or not.
+        if self.duration_announced && matches!(self.switch_rearm(None), SwitchRearm::Reuse(_)) {
+            self.current_exclusive_stream_id = None;
+            self.exclusive_seek_tx = None;
+            self.loading_gen = None;
+            self.pending_play = None;
+            let device = self.current_device_id.clone();
+            self.exclusive_to_shared(device.unwrap_or_else(|| "default".into()));
             return;
         }
         let (had_track, was_playing) = self.release_failed_exclusive_track();

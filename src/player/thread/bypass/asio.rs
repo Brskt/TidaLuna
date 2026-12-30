@@ -3,9 +3,11 @@ use crate::player::asio::host::{AsioEvent, AsioHandle};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::thread::PlayerThread;
 #[cfg(target_os = "windows")]
-use crate::player::thread::device::Held;
+use crate::player::thread::device::{Held, SwitchRearm};
 use crate::player::thread::playback::{relays_backend_state, stream_state_seq};
-use crate::player::{ASIO_STREAM_SEQ, DeviceErrorKind, MediaErrorCode, PlaybackState, PlayerEvent};
+use crate::player::{
+    ASIO_STREAM_SEQ, DeviceErrorKind, MediaErrorCode, OutputMode, PlaybackState, PlayerEvent,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -40,6 +42,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Holds the opening position until the stream reports one: a refused open reports none,
         // and the shared replay or the next Play reads it.
         self.last_asio_pos = Some(seek_to.unwrap_or(0.0));
+        // Zero asks for no seek, which nothing would answer.
+        self.asio_opening_at = seek_to.filter(|secs| *secs > 0.0);
         let cancel = Arc::new(AtomicBool::new(false));
         let (seek_tx, seek_rx) = mpsc::channel::<crate::player::seek_request::SeekRequest>();
         // Minted here, beside the stream_id, rather than at any call site: one caller
@@ -181,6 +185,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             gen_id,
                         ) {
                             self.clear_seek_pin();
+                            self.asio_opening_at = None;
                             if let Some(track_id) = self.current_track_id.clone() {
                                 // Clear first, accepted or refused: `set` drops anything at or
                                 // under RESUME_MIN_SECONDS, which leaves an older and later
@@ -220,12 +225,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         // the pin held for the rest of the track.
                         let report = match self.seek_target {
                             Some(target) if self.seeking => target,
-                            _ => t,
+                            _ => self.asio_opening_at.unwrap_or(t),
                         };
                         // Only a settled seek writes a seek position: the pin is a target no
                         // backend has accepted, and a pause arriving mid-seek forces a flush
                         // that would put it on disk.
                         if !self.seeking
+                            && self.asio_opening_at.is_none()
                             && let Some(track_id) = self.current_track_id.as_ref()
                         {
                             self.resume_store.set(track_id, report);
@@ -502,6 +508,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             && let Some((id, mode)) = self.pending_device_switch.take()
         {
             crate::vprintln!("[ASIO] teardown: parked switch re-dispatched");
+            // The driver is gone. A mode this track cannot play would keep the current output,
+            // and there is none: shared plays it.
+            let mode = if self.is_asio_mode && self.skips_current_track(mode) {
+                OutputMode::Shared
+            } else {
+                mode
+            };
             self.apply_device_switch(id, mode);
         }
     }
@@ -539,15 +552,26 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.rearm_shared_after_asio_failure(kind);
     }
 
-    /// ASIO failed: re-arm a fresh shared load at the live position; the current track
-    /// recovers immediately (the custom `deviceasio*` events aren't TIDAL-native, and the
-    /// frontend won't re-arm). Mirrors the device.rs asio->shared switch. No-op without a track.
+    /// Brings the track back in shared at the live position, on the held bytes where they serve
+    /// and by a fresh load otherwise: the page never re-arms after a `deviceasio*` event.
     /// `kind` is the failure just reported, which ends a track nothing can re-arm.
     #[cfg(target_os = "windows")]
     pub(super) fn rearm_shared_after_asio_failure(&mut self, kind: DeviceErrorKind) {
         // An ended track is not played again. Asked before the reset below, which makes a
         // live one read the same.
         if matches!(self.held(), Held::Gone) {
+            return;
+        }
+        // Held bytes come back as a switch to shared brings them, network or not.
+        if self.duration_announced && matches!(self.switch_rearm(None), SwitchRearm::Reuse(_)) {
+            // The switch leaves ASIO itself, once the driver has drained.
+            self.is_asio_mode = true;
+            self.asio_seek_tx = None;
+            self.loading_gen = None;
+            self.pending_play = None;
+            let device = self.current_device_id.clone();
+            let device = device.unwrap_or_else(|| "default".into());
+            self.asio_to_shared(device, OutputMode::Shared);
             return;
         }
         let had_track = self.has_track;

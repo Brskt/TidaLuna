@@ -80,17 +80,17 @@ struct Refused {
 
 /// How a mode switch brings back the track it tears down.
 ///
-/// The bytes in memory are asked first. A whole track restarts on them at the live position,
+/// The bytes in memory are asked first. A held head restarts on them at the live position,
 /// whether or not a source is retained: a DASH track retains none (`load_dash` publishes
 /// `None`) and still switches like a cached one.
 #[cfg(any(target_os = "windows", test))]
 pub(super) enum SwitchRearm {
-    /// The whole track is in memory: the new backend starts on it directly.
+    /// The head is held and its download stands: the new backend starts on it directly.
     Reuse(RamBuffer),
-    /// Bytes still arriving: a fresh load of the retained source probes cleanly.
+    /// The held bytes cannot serve: a fresh load of the retained source.
     Replay(RetainedTrack),
     /// Nothing to bring back here: the track ended, a newer load owns the session, or the bytes
-    /// are still arriving with nothing retained. A load in flight is the one the new mode plays.
+    /// cannot serve with nothing retained. A load in flight is the one the new mode plays.
     AwaitLoad,
 }
 
@@ -199,8 +199,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// `retained` is read first by the caller: read after the stamp, it could be a newer
     /// load's beside a stamp that still matches this buffer.
     #[cfg(target_os = "windows")]
-    fn switch_rearm(&self, retained: Option<RetainedTrack>) -> SwitchRearm {
-        SwitchRearm::for_held(self.held(), retained)
+    pub(super) fn switch_rearm(&self, retained: Option<RetainedTrack>) -> SwitchRearm {
+        match SwitchRearm::for_held(self.held(), retained.clone()) {
+            // Only a load announces a length the page still awaits.
+            SwitchRearm::Reuse(buffer) if !self.duration_announced && !buffer.is_complete() => {
+                SwitchRearm::choose(None, retained)
+            }
+            other => other,
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -214,8 +220,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         })
     }
 
-    /// A released DASH track has no source to load again, and its bytes are still in memory:
-    /// a Play starts a bypass decoder on them. `false`: nothing of this kind is held.
+    /// A release left the bytes in memory: a Play starts a bypass decoder on them, with no new
+    /// load. `false`: no reusable buffer is held.
     #[cfg(target_os = "windows")]
     pub(super) fn play_released_buffer(&mut self) -> bool {
         let SwitchRearm::Reuse(buffer) = self.switch_rearm(None) else {
@@ -246,9 +252,24 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let started = self.start_asio_playback(buffer.clone(), false) != idle
             || self.start_exclusive_playback(buffer, false) != idle;
         if started {
+            self.recommit_released_track();
             self.governor.buffer_progress().set_playback_active(true);
         }
         started
+    }
+
+    /// Commits the track again: the release dropped that, and a same-track re-assert reads it. A
+    /// refused start has already ended the track, and nothing is committed then.
+    #[cfg(target_os = "windows")]
+    fn recommit_released_track(&self) {
+        if self.has_track
+            && let Some(id) = self.current_track_id.clone()
+        {
+            self.set_committed_track(Some(crate::player::track_identity::CommittedTrack {
+                id,
+                format: self.current_format.clone(),
+            }));
+        }
     }
 
     /// `SwitchRearm::Reuse` into shared output, a released track included: its pipeline is gone
@@ -270,18 +291,35 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     .and_then(|tid| self.resume_store.get(tid))
             })
             .unwrap_or(0.0);
+        // A bypass output never moved the shared counter, which a refused rebuild keeps.
+        self.set_played_position(seek_to);
         match self.rebuild_held_pipeline(seek_to, OpenBy::Request, was_seeking) {
-            Ok(()) => {}
+            // No backend announces shared output. A starved reader is told by its recovery,
+            // a seek by its settle.
+            Ok(()) => {
+                self.recommit_released_track();
+                if self.is_playing && !was_seeking && !self.buffer_stalled {
+                    (self.callback)(PlayerEvent::StateChange(
+                        crate::player::PlaybackState::Active,
+                        self.current_seq,
+                    ));
+                }
+            }
             Err(refused) if released => self.end_failed_track(
                 "shared output refused a released track".into(),
                 MediaErrorCode::UnreadableFile,
                 Some(refused.kind),
             ),
+            // Nothing plays: told as a pause, and the listener's next Play rebuilds.
             Err(refused) => {
                 crate::vprintln!(
                     "[AUDIO] shared rebuild refused ({}); Play retries",
                     refused.kind.as_str()
-                )
+                );
+                if self.is_playing {
+                    self.handle_pause();
+                }
+                self.answer_abandoned_seek(was_seeking.then_some(seek_to));
             }
         }
     }
@@ -306,14 +344,24 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 );
                 self.reuse_in_shared(position, was_seeking);
             }
-            // Still streaming: a window swap or a from-0 restart can pull bytes from under the
-            // decoder probe. The track is re-loaded instead, as the siblings do.
+            // The held bytes cannot serve: the track is loaded again, as the siblings do.
             SwitchRearm::Replay(retained) => {
                 crate::vprintln!("{backend} spawn failed; re-arming shared");
                 self.replay_switched_track(retained, position, was_playing);
             }
             SwitchRearm::AwaitLoad => self.await_load_after_switch(),
         }
+    }
+
+    /// Whether the current track is marked as one `mode` cannot play.
+    #[cfg(target_os = "windows")]
+    pub(super) fn skips_current_track(&self, mode: OutputMode) -> bool {
+        let marked = match mode {
+            OutputMode::Asio => &self.asio_skip_track,
+            OutputMode::Exclusive => &self.exclusive_skip_track,
+            OutputMode::Shared => return false,
+        };
+        self.current_track_id.is_some() && *marked == self.current_track_id
     }
 
     pub(super) fn handle_set_audio_device(&mut self, id: String, mode: OutputMode) {
@@ -410,10 +458,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // leaves silence with stale is_playing/mode flags. Keep the current backend
             // playing; the skip clears on the next different-track load.
             match mode {
-                OutputMode::Asio
-                    if self.current_track_id.is_some()
-                        && self.asio_skip_track.as_deref() == self.current_track_id.as_deref() =>
-                {
+                OutputMode::Asio if self.skips_current_track(mode) => {
                     self.current_device_id = Some(id);
                     // A rate rejection and the progress watchdog both set this flag, and each
                     // logs its own reason where it decides: name the effect here, never a cause.
@@ -422,11 +467,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     );
                     return;
                 }
-                OutputMode::Exclusive
-                    if self.current_track_id.is_some()
-                        && self.exclusive_skip_track.as_deref()
-                            == self.current_track_id.as_deref() =>
-                {
+                OutputMode::Exclusive if self.skips_current_track(mode) => {
                     self.current_device_id = Some(id);
                     crate::vprintln!(
                         "[WASAPI] skip: device can't do this track's format in exclusive; keeping the current output"
@@ -529,9 +570,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.asio_handle = Some(handle);
         self.current_device_id = Some(id.clone());
 
-        // A buffer fully in memory feeds the ASIO decoder directly: no re-download, no idle stall.
-        // Only a still-STREAMING one races the decoder probe (a window swap or a from-0 restart
-        // pulls bytes from under it). No new load: clear the load bookkeeping.
+        // A reusable buffer feeds the ASIO decoder directly: no re-download, network or not.
+        // No new load: clear the load bookkeeping.
         match self.switch_rearm(super::retained_track()) {
             SwitchRearm::Reuse(buffer) => {
                 self.loading_gen = None;
@@ -542,9 +582,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 let seek_to = self.take_user_seek_override().or(position);
                 // A refused decoder ends the track itself: nothing is left to rebuild here.
                 self.spawn_asio_decoder(buffer, seek_to, !was_playing);
+                self.recommit_released_track();
             }
-            // Still-streaming buffer: a fresh load re-probes cleanly (handle_load takes
-            // the ASIO branch since is_asio_mode is set).
+            // A fresh load, which handle_load routes to ASIO: is_asio_mode is set.
             SwitchRearm::Replay(retained) => {
                 crate::vprintln!("[AUDIO] Switched to ASIO output");
                 self.replay_switched_track(retained, position, was_playing);
@@ -626,8 +666,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.exclusive_handle = Some(handle);
         self.current_device_id = Some(id.clone());
 
-        // A buffer fully in memory feeds the exclusive decoder directly: no re-download, no idle
-        // stall. Only a still-STREAMING one races the probe that motivated the fresh load.
+        // A reusable buffer feeds the exclusive decoder directly: no re-download, network or not.
         match self.switch_rearm(super::retained_track()) {
             SwitchRearm::Reuse(buffer) => {
                 self.loading_gen = None;
@@ -643,10 +682,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 let seek_to = self.take_user_seek_override().or(position);
                 // A refused decoder ends the track itself: nothing is left to rebuild here.
                 self.spawn_exclusive_decoder(buffer, seek_to, !was_playing);
+                self.recommit_released_track();
             }
-            // Still-streaming buffer: symphonia's probe would race the mid-stream churn
-            // (silence). Re-arm a fresh load that probes cleanly; handle_load takes
-            // the exclusive branch since is_exclusive_mode is set.
+            // A fresh load, which handle_load routes to exclusive: is_exclusive_mode is set.
             SwitchRearm::Replay(retained) => {
                 crate::vprintln!("[AUDIO] Switched to exclusive WASAPI: {}", id);
                 self.replay_switched_track(retained, position, was_playing);
@@ -659,7 +697,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     #[cfg(target_os = "windows")]
-    fn exclusive_to_shared(&mut self, id: String) {
+    pub(super) fn exclusive_to_shared(&mut self, id: String) {
         if let Some(old) = self.exclusive_handle.take() {
             old.shutdown();
         }
@@ -671,18 +709,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let position = self.last_exclusive_pos;
         let retained = super::retained_track();
 
-        // Reuse the retained buffer when the track is fully in memory: rebuild the
-        // shared pipeline on it in place (the device-switch path), no network
-        // re-download and no idle stall. A seek the exclusive handle never acked is
-        // re-armed there, and the rebuilt decoder's ack settles it.
+        // Reuse the retained buffer where it can serve: rebuild the shared pipeline on it
+        // in place (the device-switch path), no network re-download. A seek the exclusive
+        // handle never acked is re-armed there, and the rebuilt decoder's ack settles it.
         let was_playing = self.is_playing;
         match self.switch_rearm(retained) {
             SwitchRearm::Reuse(_) => {
                 crate::vprintln!("[AUDIO] Switched back to shared mode (retained buffer)");
                 self.reuse_in_shared(position, self.seeking);
             }
-            // Still-streaming buffer: the exclusive reader parks it mid-range, and a
-            // fresh shared load probes cleanly instead of blocking the player loop.
             SwitchRearm::Replay(retained) => {
                 crate::vprintln!("[AUDIO] Switched back to shared mode");
                 self.replay_switched_track(retained, position, was_playing);
@@ -695,7 +730,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     #[cfg(target_os = "windows")]
-    fn asio_to_shared(&mut self, id: String, mode: OutputMode) {
+    pub(super) fn asio_to_shared(&mut self, id: String, mode: OutputMode) {
         if let Some(old) = self.asio_handle.take() {
             return self.park_behind_asio_teardown(old, id, mode);
         }
@@ -706,9 +741,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let position = self.last_asio_pos;
         let retained = super::retained_track();
 
-        // Reuse the retained buffer when the track is fully in memory: rebuild the
-        // shared pipeline on it in place (the device-switch path), no network
-        // re-download and no idle stall.
         let was_playing = self.is_playing;
         match self.switch_rearm(retained) {
             SwitchRearm::Reuse(_) => {
@@ -783,9 +815,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 .rebuild_pipeline_on_device(buffer, was_playing, was_seeking, position, by)
                 .map_err(|kind| {
                     // No decoder is left: the counter is what the next Play rebuilds from.
-                    let frames = (heard * f64::from(self.sample_rate)).round() as u64;
-                    self.played_samples
-                        .store(frames.saturating_mul(self.channels as u64), Relaxed);
+                    self.set_played_position(heard);
                     Refused {
                         kind,
                         unanswered_seek: (was_seeking && !by.reports_failure()).then_some(heard),

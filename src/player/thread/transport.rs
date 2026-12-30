@@ -198,7 +198,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         } else {
             None
         };
-        match decide_play(current, self.loading_gen, retained.is_some()) {
+        let action = decide_play(current, self.loading_gen, retained.is_some());
+        // An idle release left the bytes: the device reopens on them, network or not.
+        #[cfg(target_os = "windows")]
+        if matches!(action, PlayAction::ReArm | PlayAction::Ignore)
+            && !self.has_track
+            && self.play_released_buffer()
+        {
+            return;
+        }
+        match action {
             PlayAction::DeferTo(generation) => {
                 // A load is genuinely in flight: handle_load applies this play
                 // when it delivers for the matching generation.
@@ -220,10 +229,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 return;
             }
             PlayAction::Ignore => {
-                #[cfg(target_os = "windows")]
-                if !self.has_track && self.play_released_buffer() {
-                    return;
-                }
                 crate::vprintln!("[PLAY]   nothing to resume and no retained source to reload");
                 // A DASH track leaves no source to reload: the page is asked to load the track,
                 // once per stop.
@@ -426,6 +431,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                             crate::vprintln!("[ASIO]   pause: no live stream id; nothing to pause");
                         }
                     }
+                } else if announce && self.is_playing {
+                    // The driver still drains: no backend is left to say it.
+                    (self.callback)(PlayerEvent::StateChange(
+                        PlaybackState::Paused,
+                        self.current_seq,
+                    ));
                 }
                 self.is_playing = false;
                 self.governor.buffer_progress().set_playback_active(false);
