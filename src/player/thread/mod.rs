@@ -808,7 +808,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             }
             PlayerCommand::Orphan => self.handle_orphan(),
             PlayerCommand::Abandon => self.abandoned = true,
-            PlayerCommand::Seek(time) => self.handle_seek(time),
+            PlayerCommand::Seek(time) => {
+                self.handle_seek(time);
+                // After the dispatch: a decoder parked for bytes comes back to take it.
+                if self.seeking
+                    && let Some(ref buf) = self.current_buffer
+                {
+                    buf.interrupt_for_seek(self.seek_ack_gen);
+                }
+            }
             PlayerCommand::SetVolume(vol) => self.handle_set_volume(vol),
             PlayerCommand::GetAudioDevices => {
                 if self.device_requests.list.take().is_some() {

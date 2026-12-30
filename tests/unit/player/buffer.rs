@@ -524,6 +524,17 @@ fn parked() -> (
     (buffer, writer, rx, cancel)
 }
 
+/// A seek never reaches a decoder's probe: cut short, that fails the track for good.
+#[test]
+fn a_seek_leaves_a_probing_decoder_parked() {
+    let (buffer, _writer, read, cancel) = parked();
+    buffer.interrupt_for_seek(1);
+    let cut = read.recv_timeout(std::time::Duration::from_millis(200));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    buffer.wake_readers();
+    assert!(cut.is_err(), "the probe was cut short");
+}
+
 /// A parked reader looks again every 5 s. Asking again for the restart under way would drop that
 /// request each time, and a silent host would never count as lost.
 #[test]
@@ -543,6 +554,28 @@ fn a_restart_under_way_is_not_asked_for_again() {
     }
     buffer.cancel();
     assert!(reads.join().unwrap());
+}
+
+/// A read of a hole cut by a seek leaves the end of the file known: cleared with no restart asked
+/// for, the track would hang at its end.
+#[test]
+fn a_read_cut_in_a_hole_leaves_the_end_known() {
+    let (buffer, writer) = RamBuffer::new_for_test(100);
+    writer.write_counted(&[1; 10]);
+    writer.reset_for_range(50);
+    writer.write_counted(&[5; 50]);
+    writer.finish();
+    let mut reader = buffer.with_reader_cancel(Default::default());
+    reader.start_demuxing();
+    reader.interrupt_for_seek(1);
+    reader.seek(std::io::SeekFrom::Start(20)).unwrap();
+    let cut = reader.read(&mut [0; 4]).unwrap_err();
+    assert_eq!(ReadStop::from_io(&cut), Some(ReadStop::SeekPending));
+
+    reader.seek_taken(1);
+    reader.seek(std::io::SeekFrom::Start(90)).unwrap();
+    assert_eq!(reader.read(&mut [0; 20]).unwrap(), 10);
+    assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0);
 }
 
 /// Who a download waits for: a listener who is playing and whose decoder is dry.
@@ -574,4 +607,16 @@ fn a_probe_is_no_listener() {
     assert_eq!(writer.waiter(), Waiter::Loader);
     buffer.cancel();
     let _ = parked.join();
+}
+
+/// A download that ended is asking no more, whatever it met on the way: a reader of a hole would
+/// wait for ever.
+#[test]
+fn a_download_that_ends_stops_retrying() {
+    let (buffer, writer) = RamBuffer::new_for_test(1_000);
+    let reader = buffer.with_reader_cancel(Default::default());
+    writer.set_retrying(true);
+    assert!(reader.lost_host());
+    writer.finish();
+    assert!(!reader.lost_host());
 }

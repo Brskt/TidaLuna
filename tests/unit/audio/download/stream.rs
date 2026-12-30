@@ -208,3 +208,95 @@ async fn a_network_back_before_the_held_audio_runs_out_loses_nothing() {
         [[1u8; HALF], [2u8; HALF]].concat()
     );
 }
+
+/// A range request that has no answer yet is still a lost host: a seek made now scans the held
+/// bytes instead of jumping past them. Cut in the end, or told to come back later, it is asked
+/// again and gets its bytes.
+#[tokio::test]
+async fn an_unanswered_restart_keeps_the_host_lost() {
+    for end in [
+        "",
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        restart_waited_out(end).await;
+    }
+}
+
+/// `end` is how the server ends the restart it left unanswered.
+async fn restart_waited_out(end: &'static str) {
+    use std::io::{Read as _, Seek as _};
+    warm_process_globals();
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/track.flac");
+    let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let (back_tx, back) = tokio::sync::oneshot::channel();
+    // A head then a cut; the reconnect and the restart are taken and not answered until `back`.
+    tokio::spawn(async move {
+        let mut silent = Vec::new();
+        let mut request = [0u8; 1024];
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut request).await;
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n";
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(&[0u8; 1024]).await.unwrap();
+        drop(sock);
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut request).await;
+            let _ = asked_tx.send(());
+            silent.push(sock);
+        }
+        let _ = back.await;
+        let mut restart = silent.pop().unwrap();
+        restart.write_all(end.as_bytes()).await.unwrap();
+        drop(restart);
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut request).await;
+        let head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 524288\r\n\r\n";
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(&[7u8; 8]).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let resp = crate::state::HTTP_CLIENT_PRELOAD
+        .get(
+            &url,
+            &ByteBudget::new(crate::audio::download::LOAD_BYTE_BUDGET),
+        )
+        .send()
+        .await
+        .expect("the fixture accepts the first request");
+    let (buffer, writer) = crate::player::buffer::RamBuffer::new(
+        1_048_576,
+        DownloadOwner::Preload,
+        CancellationToken::new(),
+        GovernorHandle::ungoverned(),
+    );
+    tokio::spawn(download_stream(resp, url.clone(), String::new(), writer));
+    let decoder = buffer.clone().with_reader_cancel(Default::default());
+    let mut next_ask = async || {
+        tokio::time::timeout(HANG_GUARD, asked.recv())
+            .await
+            .expect("the download stopped asking")
+    };
+
+    next_ask().await;
+    assert!(decoder.lost_host(), "the cut");
+    let mut far = buffer.clone();
+    let heard = tokio::task::spawn_blocking(move || {
+        let mut heard = [0; 8];
+        far.seek(std::io::SeekFrom::Start(512 * 1024)).unwrap();
+        far.read_exact(&mut heard).map(|()| heard)
+    });
+    next_ask().await;
+    let lost = decoder.lost_host();
+    let _ = back_tx.send(());
+    let heard = heard.await.unwrap();
+    buffer.cancel();
+    assert!(lost, "the restart forgot the loss");
+    assert_eq!(heard.expect("the restart was given up"), [7; 8], "{end}");
+}

@@ -13,7 +13,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
-use crate::player::buffer::RamBuffer;
+use crate::player::buffer::{RamBuffer, ReadStop};
 use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
 use crate::player::rewindable::rewindable;
 use crate::player::seek_request::{Attempt, Miss, PendingSeek, SeekRequest};
@@ -139,6 +139,7 @@ pub(super) fn run<S: FeedSink>(
             )
         })?;
     format_reader = rewindable(format_reader, whole);
+    whole.start_demuxing();
 
     // Everything past the probe reads what it already holds: the bytes arrived and say
     // something unusable, which is the source's fault however the connection behaved.
@@ -250,6 +251,7 @@ pub(super) fn run<S: FeedSink>(
                 symphonia::core::units::Time::try_from_secs_f64(attempt.request.secs)
         {
             let SeekRequest { secs: t, gen_id } = attempt.request;
+            whole.seek_taken(gen_id);
             match format_reader.seek(
                 symphonia::core::formats::SeekMode::Coarse,
                 symphonia::core::formats::SeekTo::Time {
@@ -281,6 +283,7 @@ pub(super) fn run<S: FeedSink>(
                     // tells it apart.
                     let download_failed =
                         whole.has_failed() || classify_packet_failure(&e) == PacketFailure::Network;
+                    let cut_for_a_seek = ReadStop::of(&e) == Some(ReadStop::SeekPending);
                     match attempt.miss(download_failed) {
                         Miss::Retry(request) => pending = PendingSeek::Initial(request),
                         Miss::Refuse(request) => {
@@ -293,6 +296,11 @@ pub(super) fn run<S: FeedSink>(
                                 return Ok(());
                             }
                         }
+                    }
+                    // The reader may stand at the start of the track: the seek that cut this one
+                    // goes first, ahead of any packet.
+                    if cut_for_a_seek {
+                        continue;
                     }
                 }
             }
@@ -329,6 +337,10 @@ pub(super) fn run<S: FeedSink>(
             Err(e) => {
                 if cancel.load(Relaxed) {
                     return Ok(());
+                }
+                // Cut short for a seek, which the top of the loop takes: no failure.
+                if ReadStop::of(&e) == Some(ReadStop::SeekPending) {
+                    continue;
                 }
                 // Classified here and nowhere later: this is the last point the error is
                 // still typed, and a stall is indistinguishable from a bad frame once both

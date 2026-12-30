@@ -1,6 +1,6 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -47,6 +47,10 @@ pub enum ReadStop {
     /// This reader alone was retired (a stale exclusive stream after a mode switch) while
     /// the buffer goes on serving whoever else holds it.
     ReaderRetired,
+    /// A seek is waiting on this decoder, which is parked for bytes: it reads on after it.
+    SeekPending,
+    /// The read asked for bytes nobody holds, and was told not to wait for them.
+    Unheld,
 }
 
 impl ReadStop {
@@ -55,6 +59,17 @@ impl ReadStop {
     pub fn from_io(err: &io::Error) -> Option<Self> {
         err.get_ref()?.downcast_ref::<Self>().copied()
     }
+
+    /// Which deliberate stop ended a read, if that is what ended it. Asked of the error's payload
+    /// rather than of its kind, because `ErrorKind::Other` is a shared vocabulary: the buffer keeps
+    /// every real failure out of it by naming discipline alone, and symphonia mints its own `Other`
+    /// inside the Vorbis bit reader. The payload is put there by the site that knew why.
+    pub fn of(e: &symphonia::core::errors::Error) -> Option<Self> {
+        match e {
+            symphonia::core::errors::Error::IoError(io) => Self::from_io(io),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for ReadStop {
@@ -62,6 +77,8 @@ impl std::fmt::Display for ReadStop {
         f.write_str(match self {
             Self::StreamCancelled => "streaming cancelled",
             Self::ReaderRetired => "reader retired",
+            Self::SeekPending => "a seek is waiting",
+            Self::Unheld => "bytes not held",
         })
     }
 }
@@ -260,8 +277,13 @@ struct SharedState {
     stalled: AtomicBool,
     /// The parked reader is a decoder's, not a probe's on the control thread.
     decoder_waits: AtomicBool,
+    /// The latest seek asked of the decoder, and the latest it took in hand.
+    seek_asked: AtomicU32,
+    seek_taken: AtomicU32,
     /// Whose music the player thread holds, for a buffer it was handed by a load.
     owner: OnceLock<Arc<OriginCell>>,
+    /// The decoder is past its probe, which a cut-short read would fail for good.
+    demuxing: AtomicBool,
     /// The download filling this buffer. A buffer that arrived complete carries one that
     /// is already cancelled rather than none at all: every accessor stays total, and a
     /// download whose handle went missing cannot be mistaken for one that needs no
@@ -295,7 +317,13 @@ pub struct RamBuffer {
     // `cancelled` (which retires every reader). Drops a stale exclusive reader on
     // a mode switch, stopping it from fighting the new shared reader.
     reader_cancel: Option<Arc<AtomicBool>>,
+    /// True while this reader scans: read front to back, a miss ending its read.
+    scan: Arc<AtomicBool>,
+    /// Where the next read of a scan starts, `NO_JUMP` to go on from the cursor.
+    jump: Arc<AtomicU64>,
 }
+
+const NO_JUMP: u64 = u64::MAX;
 
 /// Write-side handle for the async download task.
 pub struct RamBufferWriter {
@@ -337,6 +365,9 @@ impl RamBuffer {
             async_notify: tokio::sync::Notify::new(),
             stalled: AtomicBool::new(false),
             decoder_waits: AtomicBool::new(false),
+            seek_asked: AtomicU32::new(0),
+            seek_taken: AtomicU32::new(0),
+            demuxing: AtomicBool::new(false),
             owner: OnceLock::new(),
             download: DownloadHandle {
                 owner: AtomicU8::new(owner.as_bits()),
@@ -349,6 +380,8 @@ impl RamBuffer {
             shared: shared.clone(),
             cursor: 0,
             reader_cancel: None,
+            scan: Arc::default(),
+            jump: Arc::new(AtomicU64::new(NO_JUMP)),
         };
         let writer = RamBufferWriter { shared, governor };
         (buffer, writer)
@@ -387,6 +420,9 @@ impl RamBuffer {
             async_notify: tokio::sync::Notify::new(),
             stalled: AtomicBool::new(false),
             decoder_waits: AtomicBool::new(false),
+            seek_asked: AtomicU32::new(0),
+            seek_taken: AtomicU32::new(0),
+            demuxing: AtomicBool::new(false),
             owner: OnceLock::new(),
             // Complete on arrival: cancelled from the start, because there is no task to
             // stop and nothing further will be written.
@@ -405,6 +441,8 @@ impl RamBuffer {
             shared,
             cursor: 0,
             reader_cancel: None,
+            scan: Arc::default(),
+            jump: Arc::new(AtomicU64::new(NO_JUMP)),
         }
     }
 
@@ -425,8 +463,43 @@ impl RamBuffer {
     /// other readers untouched. This is what lets a buffer outlive the decoder that was
     /// reading it, for the next decoder to pick up.
     pub fn with_reader_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        // A new decoder owes no seek of the one before it.
+        let asked = self.shared.seek_asked.load(Relaxed);
+        self.shared.seek_taken.store(asked, Relaxed);
+        self.shared.demuxing.store(false, Relaxed);
         self.reader_cancel = Some(cancel);
         self
+    }
+
+    /// Whether this decoder's download lost its host and is still asking.
+    pub(crate) fn lost_host(&self) -> bool {
+        let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.reader_cancel.is_some() && inner.retrying
+    }
+
+    /// The same reader, read front to back, a miss ending the read until `wait_again`.
+    pub(crate) fn scanning(&self) -> Self {
+        Self {
+            scan: Arc::new(AtomicBool::new(true)),
+            jump: Arc::new(AtomicU64::new(NO_JUMP)),
+            ..self.clone()
+        }
+    }
+
+    /// Sends a scan past the head, to bytes one of the windows holds.
+    pub(crate) fn scan_from(&self, at: u64) {
+        self.jump.store(at, Relaxed);
+    }
+
+    /// Where each window holding bytes starts.
+    pub(crate) fn window_starts(&self) -> Vec<u64> {
+        let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let held = inner.windows().filter(|window| !window.data.is_empty());
+        held.map(|window| window.base).collect()
+    }
+
+    pub(crate) fn wait_again(&self) {
+        self.scan.store(false, Relaxed);
     }
 
     /// Wake any reader blocked in `read` to re-check its stop signal. Setting the signal
@@ -437,10 +510,26 @@ impl RamBuffer {
         self.shared.cvar.notify_all();
     }
 
+    /// Brings a decoder parked for bytes back to the seek `gen_id`, sent to it before this call.
+    pub fn interrupt_for_seek(&self, gen_id: u32) {
+        self.shared.seek_asked.store(gen_id, Relaxed);
+        self.wake_readers();
+    }
+
     /// While `owner` reads as a cast its download gives up as a load's does: the controller
     /// waits on nothing for this host. Read at each wait: the owner can change after the load.
     pub(crate) fn follow_owner(&self, owner: Arc<OriginCell>) {
         let _ = self.shared.owner.set(owner);
+    }
+
+    /// The probe is done: from here a seek may cut a parked read short.
+    pub fn start_demuxing(&self) {
+        self.shared.demuxing.store(true, Relaxed);
+    }
+
+    /// The decoder has the seek `gen_id` in hand: the reads it makes for it are not cut short.
+    pub fn seek_taken(&self, gen_id: u32) {
+        self.shared.seek_taken.store(gen_id, Relaxed);
     }
 
     pub fn cancel(&self) {
@@ -601,6 +690,12 @@ impl Read for RamBuffer {
         let mut starved_cycles: u32 = 0;
         let mut asked_again = false;
 
+        if self.scan.load(Relaxed) {
+            let jump = self.jump.swap(NO_JUMP, Relaxed);
+            if jump != NO_JUMP {
+                self.cursor = jump;
+            }
+        }
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         loop {
@@ -645,6 +740,21 @@ impl Read for RamBuffer {
             if past_aside || inner.finished && self.cursor >= grow_end {
                 self.shared.stalled.store(false, Relaxed);
                 return Ok(0);
+            }
+
+            if self.scan.load(Relaxed) {
+                return Err(io::Error::other(ReadStop::Unheld));
+            }
+
+            // Ahead of the reopening below: a read cut here asks for nothing, and an end cleared
+            // with no restart asked for would never come back.
+            let asked = self.shared.seek_asked.load(Relaxed);
+            if self.reader_cancel.is_some()
+                && self.shared.demuxing.load(Relaxed)
+                && asked.wrapping_sub(self.shared.seek_taken.load(Relaxed)) as i32 > 0
+            {
+                self.shared.stalled.store(false, Relaxed);
+                return Err(io::Error::other(ReadStop::SeekPending));
             }
 
             // A window reached EOF and the cursor sits in the hole between the head and that
@@ -821,7 +931,7 @@ impl Seek for RamBuffer {
 
 impl MediaSource for RamBuffer {
     fn is_seekable(&self) -> bool {
-        true
+        !self.scan.load(Relaxed)
     }
 
     fn byte_len(&self) -> Option<u64> {

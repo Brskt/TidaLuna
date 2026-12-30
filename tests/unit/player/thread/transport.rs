@@ -981,3 +981,29 @@ fn a_seek_posted_mid_batch_lands_after_the_commands_queued_before_it() {
         .collect();
     assert_eq!(order, ["Pause", "seek 10", "Pause", "seek 20"]);
 }
+
+/// A decoder parked for bytes reads no command: every output's seek has to bring it back.
+#[test]
+fn a_seek_brings_back_a_decoder_parked_for_bytes() {
+    use crate::player::buffer::{RamBuffer, ReadStop};
+    let mut h = harness();
+    let (buffer, _writer) = RamBuffer::new_for_test(1_000);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reader = buffer.clone().with_reader_cancel(cancel);
+    buffer.start_demuxing();
+    let (tx, parked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let read = std::io::Read::read(&mut reader, &mut [0; 8]);
+        let _ = tx.send(read.err().and_then(|e| ReadStop::from_io(&e)));
+    });
+    while !buffer.is_stalled() {
+        std::thread::yield_now();
+    }
+    h.player.current_buffer = Some(buffer.clone());
+
+    h.player.handle_command(PlayerCommand::Seek(3.0));
+
+    let stopped = parked.recv_timeout(std::time::Duration::from_secs(2));
+    buffer.cancel();
+    assert_eq!(stopped, Ok(Some(ReadStop::SeekPending)));
+}

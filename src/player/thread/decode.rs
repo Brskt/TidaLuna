@@ -142,7 +142,7 @@ pub(super) fn spawn_decode_thread(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct DecodeContext<'a> {
     track_id: u32,
     source_rate: u32,
@@ -151,6 +151,7 @@ struct DecodeContext<'a> {
     epoch: &'a SeekEpoch,
     decoded_samples: &'a AtomicU64,
     event_tx: &'a mpsc::Sender<DecodeEvent>,
+    buffer: &'a RamBuffer,
 }
 
 /// Where the decoder stands right now, from the counter it shares with the ring. Used for
@@ -201,6 +202,7 @@ fn do_decode_seek(
     // Folded generations answer first, in dispatch order, and the surviving one last: the order
     // the seeks were asked in, as without folding.
     let answered = || superseded.iter().copied().chain(std::iter::once(gen_id));
+    ctx.buffer.seek_taken(gen_id);
     let seek_start = std::time::Instant::now();
     let Some(time_pos) = symphonia::core::units::Time::try_from_secs_f64(time) else {
         crate::vprintln!("[SEEK]   invalid seek target: {time}");
@@ -313,17 +315,6 @@ fn seek_closure<'a, 'c>(
     move |time, gen_id| do_decode_seek(time, gen_id, &[], format, decoder, pipeline, ctx)
 }
 
-/// Which deliberate stop ended a read, if that is what ended it. Asked of the error's payload
-/// rather than of its kind, because `ErrorKind::Other` is a shared vocabulary: the buffer keeps
-/// every real failure out of it by naming discipline alone, and symphonia mints its own `Other`
-/// inside the Vorbis bit reader. The payload is put there by the site that knew why.
-fn requested_stop(e: &symphonia::core::errors::Error) -> Option<ReadStop> {
-    match e {
-        symphonia::core::errors::Error::IoError(io) => ReadStop::from_io(io),
-        _ => None,
-    }
-}
-
 fn decode_loop(cfg: DecodeThreadConfig) {
     let DecodeThreadConfig {
         buffer,
@@ -342,6 +333,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
         // was posted to.
         reader_cancel,
     } = cfg;
+    let held = buffer.clone();
     crate::vprintln!("[DECODE] Thread started, probing format...");
     // Cloned before the buffer is boxed into the stream, which consumes it. Cancelling the
     // whole buffer has no reader-side view otherwise, and the probe is where that view is the
@@ -364,7 +356,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                 // Both channels are asked because the probe has two exits: a reader it already
                 // chose re-raises the read's error, where the marker scan discards it and only
                 // the state still knows.
-                if requested_stop(&e).is_some()
+                if ReadStop::of(&e).is_some()
                     || stop_state.is_cancelled()
                     || reader_cancel.load(Relaxed)
                 {
@@ -448,6 +440,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
         output_channels
     );
 
+    held.start_demuxing();
     let decode_ctx = DecodeContext {
         track_id,
         source_rate,
@@ -456,6 +449,7 @@ fn decode_loop(cfg: DecodeThreadConfig) {
         epoch: &epoch,
         decoded_samples: &decoded_samples,
         event_tx: &event_tx,
+        buffer: &held,
     };
 
     let mut sample_vec: Vec<f32> = Vec::new();
@@ -694,7 +688,12 @@ fn decode_loop(cfg: DecodeThreadConfig) {
                 // handler for `Error` drops the track's cache entry, and the bytes behind a
                 // stop are good; guessing wrong here costs a re-download of a track that
                 // decoded perfectly, and a media error the listener never earned.
-                if let Some(stop) = requested_stop(&e) {
+                let stop = ReadStop::of(&e);
+                // The command loop above takes the seek, and the reader moves from there.
+                if stop == Some(ReadStop::SeekPending) {
+                    continue;
+                }
+                if let Some(stop) = stop {
                     crate::vprintln!("[DECODE] Stopped: {stop}");
                     let _ = event_tx.send(DecodeEvent::Stopped);
                     return;
