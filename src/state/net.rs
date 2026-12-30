@@ -286,6 +286,8 @@ pub enum AudioFetchError {
     Stalled,
     /// reqwest's own failure, its URL removed by [`crate::util::network_error_text`].
     Transport(String),
+    /// The host answered, with a status another try may not meet.
+    Status(reqwest::StatusCode),
     /// Never sent: the URL's host is one no media request may reach.
     Refused(EgressRefusal),
     /// The body would take the load past its byte budget.
@@ -315,7 +317,7 @@ impl AudioFetchError {
     pub fn is_final(&self) -> bool {
         match self {
             Self::Refused(_) | Self::OverBudget(_) => true,
-            Self::NoAnswer | Self::Stalled | Self::Transport(_) => false,
+            Self::NoAnswer | Self::Stalled | Self::Transport(_) | Self::Status(_) => false,
         }
     }
 }
@@ -326,6 +328,7 @@ impl std::fmt::Display for AudioFetchError {
             Self::NoAnswer => f.write_str("the server sent no answer"),
             Self::Stalled => f.write_str("the server stopped sending"),
             Self::Transport(text) => f.write_str(text),
+            Self::Status(status) => write!(f, "the server answered {status}"),
             Self::Refused(refusal) => refusal.fmt(f),
             Self::OverBudget(cap) => write!(
                 f,
@@ -597,6 +600,15 @@ fn declared_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 
 /// Requests Rust makes for itself (the updater). No cookie store: nothing it reaches keeps a session.
 pub static CORE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(build_core_client);
+
+/// Asks a host whether it answers at all: a new connection each time, no cookie, no redirect.
+pub(crate) static PROBE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    base_client_builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("failed to build probe HTTP client")
+});
 
 /// Rust's own refreshes, in the token class. No cookie store.
 pub(crate) static AUTH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {

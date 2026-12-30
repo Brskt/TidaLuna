@@ -1,7 +1,8 @@
 use super::{open_cipher_sink, park_ciphertext};
 use crate::audio::decrypt::FlacDecryptor;
-use crate::player::buffer::{DownloadFailure, RamBufferWriter};
-use crate::state::{MediaResponse, status_may_pass};
+use crate::audio::outage::{self, Patience, Retry};
+use crate::player::buffer::{DownloadFailure, DownloadOwner, RamBufferWriter, Waiter};
+use crate::state::{AudioFetchError, MediaResponse, status_may_pass};
 use crate::util::fmt::format_ms;
 
 /// Start a streaming download into a RamBufferWriter.
@@ -52,12 +53,8 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
     let mut current_resp = Some(resp);
     let mut range_restarts: u32 = 0;
     let mut http_requests: u32 = 1; // initial GET counts as 1
-    // Consecutive reconnect attempts after a mid-stream transport error,
-    // reset on the next successful chunk. Bounds a truly-dead network.
-    let mut reconnect_attempts: u32 = 0;
-    const MAX_RECONNECTS: u32 = 8;
-    // The attempts made while audio is still held: they pace the next one and end nothing.
-    let mut held_attempts: u32 = 0;
+    // What the reconnects have spent since the last chunk.
+    let mut patience = Patience::default();
     // The ciphertext staging copy follows the head, not the stream: frozen while a restart
     // fills a window, resumed when the stream comes back to the head's end.
     let mut cipher_sink = open_cipher_sink(task_canonical_id);
@@ -65,19 +62,19 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
     let mut streaming_head = true;
 
     'outer: loop {
-        let (stream_resp, stream_offset) = if let Some(r) = current_resp.take() {
-            (r, 0u64)
-        } else {
+        let (stream_resp, stream_offset) = 'request: {
+            if let Some(r) = current_resp.take() {
+                break 'request (Ok(r), 0u64);
+            }
             // Range restart requested
             let restart_t0 = std::time::Instant::now();
             let target = match writer.take_restart_target() {
                 Some(t) => t,
-                None => break,
+                None => break 'outer,
             };
             // A seek restart starts a fresh stream: clear the reconnect
             // budget - a `continue 'outer` from the reconnect loop lands here.
-            reconnect_attempts = 0;
-            held_attempts = 0;
+            patience = Patience::default();
 
             // Brief debounce to coalesce rapid seeks
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -119,7 +116,9 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                 }
                 result = send_fut => {
                     match result {
-                        Ok(r) => r,
+                        Ok(r) => Ok(r),
+                        // Waited out like a cut stream, with an empty window opened at the target.
+                        Err(e) if !e.is_final() => Err(e),
                         Err(e) => {
                             let text = e.to_string();
                             crate::vprintln3!(
@@ -135,6 +134,22 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                 }
             };
 
+            let range_resp = match range_resp {
+                Ok(resp) if !worth_asking_again(resp.status()) => resp,
+                unserved => {
+                    let e = match unserved {
+                        Ok(resp) => AudioFetchError::Status(resp.status()),
+                        Err(e) => e,
+                    };
+                    streaming_head = writer.await_range(target);
+                    if streaming_head {
+                        cipher_sink = cipher_sink.take().filter(|s| s.staged_len() == target);
+                    }
+                    break 'request (Err(Some(e)), target);
+                }
+            };
+
+            writer.set_retrying(false);
             let cdn = crate::player::cdn_cache_status(&range_resp);
             let ttfb = format_ms(restart_t0.elapsed().as_secs_f64() * 1000.0);
             crate::vprintln2!(
@@ -161,16 +176,16 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                 }
                 range_restarts += 1;
                 http_requests += 1;
-                (range_resp, target)
+                (Ok(range_resp), target)
             } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
                 writer.finish();
-                break;
+                break 'outer;
             } else if status.is_success() {
                 // Server ignored Range, restart from beginning
                 crate::vprintln2!("[STREAM] Server ignored Range header, restarting from byte 0");
                 streaming_head = writer.reset_for_range(0);
                 cipher_sink = open_cipher_sink(task_canonical_id);
-                (range_resp, 0u64)
+                (Ok(range_resp), 0u64)
             } else {
                 crate::vprintln3!(
                     "[STREAM] DOWNLOAD DIED: range status {status} at byte {target} | restarts={range_restarts}"
@@ -183,7 +198,8 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
             }
         };
 
-        let mut stream = stream_resp.body();
+        // `Err` holds the failure of a restart, which enters the reconnects below.
+        let mut stream = stream_resp.map(|resp| resp.body());
         let mut offset = stream_offset;
         let mut decrypt_buf = Vec::with_capacity(128 * 1024);
         let mut chunk_count: u32 = 0;
@@ -206,7 +222,12 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                     );
                     continue 'outer;
                 }
-                result = stream.next() => result,
+                result = async {
+                    match &mut stream {
+                        Ok(body) => body.next().await,
+                        Err(failed) => failed.take().map(Err),
+                    }
+                } => result,
             };
 
             match chunk_opt {
@@ -234,8 +255,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                         d.decrypt_in_place(&mut decrypt_buf, offset);
                     }
                     offset += chunk.len() as u64;
-                    reconnect_attempts = 0; // progress made; reset the reconnect budget
-                    held_attempts = 0;
+                    patience = Patience::default(); // progress made
                     let written = writer.write_counted(&decrypt_buf);
                     // `chunk` is still ciphertext: decryption ran on the copy
                     // in `decrypt_buf`. A discarded write is skipped by both;
@@ -289,27 +309,27 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                         );
                         return;
                     }
+                    writer.set_retrying(true);
                     // The status the last request met, if any: it names a spent budget's failure.
-                    let mut answered = None;
+                    let mut answered = match e {
+                        AudioFetchError::Status(status) => Some(status),
+                        _ => None,
+                    };
+                    if answered.is_none() {
+                        suspect_outage(&writer, task_canonical_id, &url);
+                    }
                     // The last url answered 403: nothing sends it again until somebody waits.
                     let mut refused: Option<String> = None;
-                    stream = 'reconnect: loop {
+                    stream = Ok('reconnect: loop {
                         if writer.has_restart_pending() {
                             continue 'outer; // a seek supersedes the reconnect
                         }
-                        // The network may be back before the held audio runs out: only an attempt
-                        // somebody waits on spends the budget.
-                        let backoff_step = if writer.is_awaited() {
-                            reconnect_attempts += 1;
-                            reconnect_attempts
-                        } else {
-                            held_attempts += 1;
-                            held_attempts.min(MAX_RECONNECTS)
-                        };
-                        let attempt = held_attempts + reconnect_attempts;
-                        if reconnect_attempts > MAX_RECONNECTS {
+                        let offline = answered.is_none() && !outage::internet_up();
+                        let waiter = writer.waiter();
+                        let next = patience.next(tokio::time::Instant::now(), waiter, offline);
+                        let Retry::After(backoff) = next else {
                             crate::vprintln3!(
-                                "[STREAM] DOWNLOAD DIED: {MAX_RECONNECTS} reconnects exhausted at byte {offset} | restarts={range_restarts}"
+                                "[STREAM] DOWNLOAD DIED: reconnects exhausted at byte {offset} | restarts={range_restarts}"
                             );
                             // A host that answered is no lost connection.
                             let (cause, why) = match answered {
@@ -319,13 +339,13 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                                 ),
                                 None => (
                                     DownloadFailure::Network,
-                                    format!("network error after {MAX_RECONNECTS} reconnects: {e}"),
+                                    format!("network error, gave up reconnecting: {e}"),
                                 ),
                             };
                             writer.finish_with_error(cause, why);
                             return;
-                        }
-                        let backoff = std::time::Duration::from_millis(250 * backoff_step as u64);
+                        };
+                        let attempt = patience.made;
                         tokio::select! {
                             biased;
                             _ = writer.wait_for_restart_or_cancel() => {
@@ -342,7 +362,8 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                             // The retained track is no longer ours. This task is stale.
                             return;
                         };
-                        if refused.as_ref() == Some(&fetch_url) && !writer.is_awaited() {
+                        if refused.as_ref() == Some(&fetch_url) && writer.waiter() == Waiter::Nobody
+                        {
                             continue 'reconnect;
                         }
                         let send_fut = owner
@@ -367,6 +388,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                                 crate::vprintln!(
                                     "[STREAM] Reconnected at byte {offset} (attempt {attempt})"
                                 );
+                                writer.set_retrying(false);
                                 break 'reconnect r.body();
                             }
                             Ok(r) if r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
@@ -379,12 +401,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                                 writer.finish();
                                 return;
                             }
-                            // A 403 may be a lapsed signature, which the page can renew for a
-                            // playback download.
-                            Ok(r)
-                                if status_may_pass(r.status())
-                                    || r.status() == reqwest::StatusCode::FORBIDDEN =>
-                            {
+                            Ok(r) if worth_asking_again(r.status()) => {
                                 crate::vprintln!(
                                     "[STREAM] reconnect attempt {attempt} answered {}",
                                     r.status()
@@ -425,10 +442,11 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
                                     );
                                     return;
                                 }
+                                suspect_outage(&writer, task_canonical_id, &url);
                                 continue 'reconnect;
                             }
                         }
-                    };
+                    });
                     continue; // inner loop: new stream, buffer + offset intact
                 }
                 None => {
@@ -476,6 +494,21 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
         http_requests,
         range_restarts
     );
+}
+
+/// A 403 may be a lapsed signature, which the page can renew for a playback download.
+fn worth_asking_again(status: reqwest::StatusCode) -> bool {
+    status_may_pass(status) || status == reqwest::StatusCode::FORBIDDEN
+}
+
+/// Tells the outage watch of a send that failed on the track the listener is playing.
+fn suspect_outage(writer: &RamBufferWriter, canonical_id: &str, url: &str) {
+    if writer.owner() == DownloadOwner::Playback
+        && writer.governor().buffer_progress().is_playback_active()
+        && let Some(fetch_url) = writer.owner().fetch_url(canonical_id, url)
+    {
+        outage::suspect(&fetch_url, writer.waiter() == Waiter::Listener);
+    }
 }
 
 #[cfg(test)]

@@ -48,6 +48,10 @@ impl BufferProgress {
         Self::default()
     }
 
+    pub fn is_playback_active(&self) -> bool {
+        self.playback_active.load(Relaxed)
+    }
+
     pub fn set_playback_active(&self, active: bool) {
         self.playback_active.store(active, Relaxed);
     }

@@ -171,6 +171,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return false;
         }
         self.own_events_of(load_gen);
+        buffer.follow_owner(self.event_owner.clone());
         self.orphaned = false;
         // A load supersedes whatever was fading. Manual skip keeps today's cut. Everything that
         // follows sits under the gate on purpose: a Load this thread discards commits to nothing,

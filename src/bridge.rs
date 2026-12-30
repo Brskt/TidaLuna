@@ -204,6 +204,17 @@ impl PlayerBridgeEvent {
         }
     }
 
+    /// Not a passthrough event: the renderer's grey notice for a lost or recovered connection.
+    pub fn network_link(online: bool, notice: bool) -> Self {
+        Self {
+            t: "medianetworklink",
+            seq: None,
+            cast: false,
+            product: None,
+            v: serde_json::json!({ "online": online, "notice": notice }),
+        }
+    }
+
     /// The OS mixer moved the level: the whole report, whose count the page's later levels
     /// must carry. `seq` stays the load generation's slot, which this event has none of.
     pub fn volume(report: &crate::player::LevelReport) -> Self {

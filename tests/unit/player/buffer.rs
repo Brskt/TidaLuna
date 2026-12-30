@@ -502,3 +502,76 @@ fn barred_bytes_never_reach_the_cache() {
     assert!(buffer.is_complete());
     assert!(buffer.take_ciphertext().is_none());
 }
+
+/// A decoder's buffer with nothing landed, a reader of it parked in a thread.
+fn parked() -> (
+    RamBuffer,
+    RamBufferWriter,
+    std::sync::mpsc::Receiver<Option<ReadStop>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (buffer, writer) = RamBuffer::new_for_test(1024);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reader = buffer.clone().with_reader_cancel(cancel.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let read = std::io::Read::read(&mut reader, &mut [0; 8]);
+        let _ = tx.send(read.err().and_then(|e| ReadStop::from_io(&e)));
+    });
+    while !buffer.is_stalled() {
+        std::thread::yield_now();
+    }
+    (buffer, writer, rx, cancel)
+}
+
+/// A parked reader looks again every 5 s. Asking again for the restart under way would drop that
+/// request each time, and a silent host would never count as lost.
+#[test]
+fn a_restart_under_way_is_not_asked_for_again() {
+    let (buffer, writer) = RamBuffer::new_for_test(10_000_000);
+    let mut reader = buffer.clone();
+    reader.seek(std::io::SeekFrom::Start(9_000_000)).unwrap();
+    let reads = std::thread::spawn(move || reader.read(&mut [0; 8]).is_err());
+    while !buffer.is_stalled() {
+        std::thread::yield_now();
+    }
+    assert_eq!(writer.take_restart_target(), Some(9_000_000));
+    buffer.wake_readers();
+    let again = std::time::Instant::now();
+    while again.elapsed().as_millis() < 100 {
+        assert_eq!(writer.take_restart_target(), None);
+    }
+    buffer.cancel();
+    assert!(reads.join().unwrap());
+}
+
+/// Who a download waits for: a listener who is playing and whose decoder is dry.
+#[test]
+fn only_a_playing_decoder_is_a_listener() {
+    let (buffer, writer, _read, cancel) = parked();
+    let progress = writer.governor().buffer_progress().clone();
+    assert_eq!(writer.waiter(), Waiter::Nobody, "paused");
+    progress.set_playback_active(true);
+    assert_eq!(writer.waiter(), Waiter::Listener);
+    let cast = crate::player::OriginCell::new(crate::player::LoadOrigin::Connect);
+    buffer.follow_owner(Arc::new(cast));
+    assert_eq!(writer.waiter(), Waiter::Loader, "a cast");
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    buffer.wake_readers();
+}
+
+/// A probe on the control thread is a load: it has to be able to fail.
+#[test]
+fn a_probe_is_no_listener() {
+    let (buffer, writer) = RamBuffer::new_for_test(1024);
+    let progress = writer.governor().buffer_progress().clone();
+    progress.set_playback_active(true);
+    let mut reader = buffer.clone();
+    let parked = std::thread::spawn(move || std::io::Read::read(&mut reader, &mut [0; 8]));
+    while !buffer.is_stalled() {
+        std::thread::yield_now();
+    }
+    assert_eq!(writer.waiter(), Waiter::Loader);
+    buffer.cancel();
+    let _ = parked.join();
+}

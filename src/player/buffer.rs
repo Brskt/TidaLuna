@@ -1,9 +1,13 @@
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::audio::bandwidth::GovernorHandle;
+use crate::player::{LoadOrigin, OriginCell};
 use symphonia::core::io::MediaSource;
 use tokio_util::sync::CancellationToken;
 
@@ -63,6 +67,16 @@ impl std::fmt::Display for ReadStop {
 }
 
 impl std::error::Error for ReadStop {}
+
+/// Who waits on a download's next byte, which decides how long it may stay away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waiter {
+    Nobody,
+    /// A load or a staging, which has to be able to fail.
+    Loader,
+    /// A decoder out of audio with the listener waiting on it.
+    Listener,
+}
 
 /// Who a download belongs to, which settles the bandwidth class its bytes are charged to
 /// and where a reconnect looks for a credential.
@@ -156,6 +170,10 @@ impl Window {
     fn end(&self) -> u64 {
         self.base + self.data.len() as u64
     }
+
+    fn holds(&self, cursor: u64) -> bool {
+        cursor >= self.base && cursor < self.end()
+    }
 }
 
 struct Inner {
@@ -165,6 +183,8 @@ struct Inner {
     /// Where the stream is filling when a restart took it past the head, `None` while it extends
     /// the head itself.
     window: Option<Window>,
+    /// The window a restart with no answer left, kept for a seek back into it until bytes arrive.
+    aside: Option<Window>,
     total_len: u64,
     finished: bool,
     cancelled: bool,
@@ -176,6 +196,11 @@ struct Inner {
     ciphertext: Option<(tempfile::NamedTempFile, u64)>,
     /// A decoder rejected these bytes: they never reach the disk cache.
     unfit: bool,
+    /// The download lost its host and is still asking: a decoder waits it out.
+    retrying: bool,
+    /// The restart the download took and has not answered. Asking again at each wake would drop the
+    /// request under way, and its failure would never be seen.
+    restart_taken: Option<u64>,
 }
 
 impl Inner {
@@ -211,9 +236,12 @@ impl Inner {
         if cursor < self.head_end() {
             return Some(&self.data[cursor as usize..]);
         }
-        let window = self.window.as_ref()?;
-        (cursor >= window.base && cursor < window.end())
-            .then(|| &window.data[(cursor - window.base) as usize..])
+        let window = self.windows().find(|window| window.holds(cursor))?;
+        Some(&window.data[(cursor - window.base) as usize..])
+    }
+
+    fn windows(&self) -> impl Iterator<Item = &Window> {
+        self.window.iter().chain(&self.aside)
     }
 }
 
@@ -230,11 +258,22 @@ struct SharedState {
     async_notify: tokio::sync::Notify,
     /// True while the read side is blocked waiting for data.
     stalled: AtomicBool,
+    /// The parked reader is a decoder's, not a probe's on the control thread.
+    decoder_waits: AtomicBool,
+    /// Whose music the player thread holds, for a buffer it was handed by a load.
+    owner: OnceLock<Arc<OriginCell>>,
     /// The download filling this buffer. A buffer that arrived complete carries one that
     /// is already cancelled rather than none at all: every accessor stays total, and a
     /// download whose handle went missing cannot be mistaken for one that needs no
     /// stopping, which is the shape the bug being fixed here had.
     download: DownloadHandle,
+}
+
+impl SharedState {
+    fn cast_owned(&self) -> bool {
+        let owner = self.owner.get();
+        owner.is_some_and(|owner| owner.get() == LoadOrigin::Connect)
+    }
 }
 
 /// A RAM buffer that supports streaming writes and blocking reads.
@@ -280,6 +319,7 @@ impl RamBuffer {
             inner: Mutex::new(Inner {
                 data: Vec::with_capacity((total_len.min(INITIAL_BUFFER_CAP as u64)) as usize),
                 window: None,
+                aside: None,
                 total_len,
                 finished: false,
                 cancelled: false,
@@ -287,6 +327,8 @@ impl RamBuffer {
                 restart_target: None,
                 ciphertext: None,
                 unfit: false,
+                retrying: false,
+                restart_taken: None,
             }),
             cvar: Condvar::new(),
             written: AtomicU64::new(0),
@@ -294,6 +336,8 @@ impl RamBuffer {
             read_cursor: AtomicU64::new(0),
             async_notify: tokio::sync::Notify::new(),
             stalled: AtomicBool::new(false),
+            decoder_waits: AtomicBool::new(false),
+            owner: OnceLock::new(),
             download: DownloadHandle {
                 owner: AtomicU8::new(owner.as_bits()),
                 cancel,
@@ -325,6 +369,7 @@ impl RamBuffer {
             inner: Mutex::new(Inner {
                 data,
                 window: None,
+                aside: None,
                 total_len,
                 finished: true,
                 cancelled: false,
@@ -332,6 +377,8 @@ impl RamBuffer {
                 restart_target: None,
                 ciphertext,
                 unfit: false,
+                retrying: false,
+                restart_taken: None,
             }),
             cvar: Condvar::new(),
             written: AtomicU64::new(total_len),
@@ -339,6 +386,8 @@ impl RamBuffer {
             read_cursor: AtomicU64::new(0),
             async_notify: tokio::sync::Notify::new(),
             stalled: AtomicBool::new(false),
+            decoder_waits: AtomicBool::new(false),
+            owner: OnceLock::new(),
             // Complete on arrival: cancelled from the start, because there is no task to
             // stop and nothing further will be written.
             download: DownloadHandle {
@@ -386,6 +435,12 @@ impl RamBuffer {
         // Under the lock, or the wake can fall between a reader's check and its wait.
         let _inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.cvar.notify_all();
+    }
+
+    /// While `owner` reads as a cast its download gives up as a load's does: the controller
+    /// waits on nothing for this host. Read at each wait: the owner can change after the load.
+    pub(crate) fn follow_owner(&self, owner: Arc<OriginCell>) {
+        let _ = self.shared.owner.set(owner);
     }
 
     pub fn cancel(&self) {
@@ -544,6 +599,7 @@ impl Read for RamBuffer {
         // reconnects backing off 250ms x attempt sums to 9s before the writer reports it itself.
         const STALL_CYCLES: u32 = 6;
         let mut starved_cycles: u32 = 0;
+        let mut asked_again = false;
 
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -583,8 +639,11 @@ impl Read for RamBuffer {
 
             let (grow_start, grow_end) = inner.growing();
 
-            // EOF: download finished and cursor is at or past end
-            if inner.finished && self.cursor >= grow_end {
+            // EOF: download finished and cursor is at or past end. The window kept aside can
+            // reach the end of the track while the stream still asks for another place.
+            let past_aside = inner.aside.is_some() && self.cursor >= inner.total_len;
+            if past_aside || inner.finished && self.cursor >= grow_end {
+                self.shared.stalled.store(false, Relaxed);
                 return Ok(0);
             }
 
@@ -621,6 +680,12 @@ impl Read for RamBuffer {
                         self.cursor
                     };
 
+                    // A request can hang on a line that works: it is asked for once more, and that
+                    // one runs to its own end, which is how a lost host is noticed.
+                    let hung = starved_cycles == 1 && !asked_again;
+                    let new =
+                        hung || inner.restart_target.or(inner.restart_taken) != Some(restart_pos);
+
                     // Fires on every read-miss -> reveals the Range-restart storm cadence.
                     crate::vprintln3!(
                         "[BUFFER] read-miss {} | cursor={} head={} grow={}..{} target={:?} new={}",
@@ -630,10 +695,11 @@ impl Read for RamBuffer {
                         grow_start,
                         grow_end,
                         inner.restart_target,
-                        inner.restart_target != Some(restart_pos),
+                        new,
                     );
 
-                    if inner.restart_target != Some(restart_pos) {
+                    if new {
+                        asked_again |= hung;
                         crate::vprintln!(
                             "[BUFFER] Restart: {} | cursor={} head={} grow={}..{} at={} gap={}KB",
                             if is_forward { "forward" } else { "backward" },
@@ -665,7 +731,11 @@ impl Read for RamBuffer {
             }
 
             // Wait for data or state change (5s timeout to avoid deadlock)
-            self.shared.stalled.store(true, Relaxed);
+            self.shared
+                .decoder_waits
+                .store(self.reader_cancel.is_some(), Relaxed);
+            // Last, and paired with the load in `waiter`: whoever sees it knows who is parked.
+            self.shared.stalled.store(true, Release);
             let cursor_at_park = self.cursor;
             let (guard, wait_res) = self
                 .shared
@@ -673,7 +743,10 @@ impl Read for RamBuffer {
                 .wait_timeout(inner, Duration::from_secs(5))
                 .unwrap_or_else(|e| e.into_inner());
             inner = guard;
-            if wait_res.timed_out() {
+            // A decoder waits out a download still asking: the download ends that wait.
+            if inner.retrying && self.reader_cancel.is_some() {
+                starved_cycles = 0;
+            } else if wait_res.timed_out() {
                 // Waited the full timeout with no progress: genuine starvation.
                 starved_cycles += 1;
                 let (grow_start, grow_end) = inner.growing();
@@ -769,6 +842,7 @@ impl RamBufferWriter {
         if inner.restart_target.is_some() {
             return false;
         }
+        inner.aside = None;
         let abs_written = match inner.window.as_mut() {
             Some(window) => {
                 window.data.extend_from_slice(data);
@@ -795,6 +869,8 @@ impl RamBufferWriter {
     pub fn finish(&self) {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.finished = true;
+        // Still set after the end, it would leave a reader of a hole waiting for ever.
+        inner.retrying = false;
         self.shared.cvar.notify_all();
         self.shared.async_notify.notify_one();
     }
@@ -821,10 +897,26 @@ impl RamBufferWriter {
         DownloadOwner::from_bits(self.shared.download.owner.load(Relaxed))
     }
 
-    /// Whether the next byte is waited for: by a reader out of audio, or by any staging. A staging
-    /// has to be able to fail: a load refuses a failed one, but would adopt a stuck one.
-    pub fn is_awaited(&self) -> bool {
-        self.owner() == DownloadOwner::Preload || self.shared.stalled.load(Relaxed)
+    /// Who waits on the next byte. A staging has to be able to fail: a load refuses a failed one,
+    /// but would adopt a stuck one. A paused or stopped listener waits on nothing, however long
+    /// their decoder has been parked.
+    pub fn waiter(&self) -> Waiter {
+        if self.owner() == DownloadOwner::Preload {
+            Waiter::Loader
+        } else if !self.shared.stalled.load(Acquire) {
+            Waiter::Nobody
+        } else if !self.shared.decoder_waits.load(Relaxed) || self.shared.cast_owned() {
+            Waiter::Loader
+        } else if self.governor.buffer_progress().is_playback_active() {
+            Waiter::Listener
+        } else {
+            Waiter::Nobody
+        }
+    }
+
+    pub fn set_retrying(&self, retrying: bool) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retrying = retrying;
     }
 
     /// The governor every chunk of this download waits on, whichever owner it has.
@@ -842,35 +934,53 @@ impl RamBufferWriter {
     /// where the download should resume.
     pub fn take_restart_target(&self) -> Option<u64> {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.restart_target.take()
+        let target = inner.restart_target.take();
+        inner.restart_taken = target.or(inner.restart_taken);
+        target
     }
 
     /// Point the buffer at a new Range request starting at `new_offset`. True when that stream
     /// continues the head (from its end, or from 0 over a server that ignored the Range), false
     /// when it fills a window past it, which drops the previous window and keeps the head.
     pub fn reset_for_range(&self, new_offset: u64) -> bool {
+        self.point_at(new_offset, true)
+    }
+
+    /// The same for a request that got no answer: the previous window is kept aside.
+    pub fn await_range(&self, new_offset: u64) -> bool {
+        self.point_at(new_offset, false)
+    }
+
+    fn point_at(&self, new_offset: u64, answered: bool) -> bool {
         let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
         let continues_head = new_offset <= inner.head_end();
         crate::vprintln3!(
-            "[BUFFER] reset_for_range: {} -> {new_offset} | head={}KB continues_head={continues_head}",
+            "[BUFFER] point_at: {} -> {new_offset} | head={}KB continues_head={continues_head}",
             inner.growing().1,
             inner.data.len() / 1024,
         );
+        let mut data = Vec::new();
+        match inner.window.take() {
+            Some(last) if answered => data = last.data,
+            Some(last) if !last.data.is_empty() => inner.aside = Some(last),
+            _ => {}
+        }
+        if answered {
+            inner.aside = None;
+        }
         if continues_head {
             inner.data.truncate(new_offset as usize);
-            inner.window = None;
         } else {
-            let mut window = inner.window.take().unwrap_or(Window {
+            data.clear();
+            inner.window = Some(Window {
                 base: new_offset,
-                data: Vec::new(),
+                data,
             });
-            window.base = new_offset;
-            window.data.clear();
-            inner.window = Some(window);
         }
         inner.finished = false;
         inner.error = None;
+        inner.restart_taken = None;
         self.shared.written.store(new_offset, Relaxed);
         self.shared.cvar.notify_all();
         continues_head
