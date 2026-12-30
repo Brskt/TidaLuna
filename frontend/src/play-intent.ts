@@ -17,6 +17,10 @@ export interface PlayFacts {
 	castShown: boolean;
 }
 
+/** A stall keeps the listener's Play: a transport key then pauses, as the on-screen button does. */
+export const waitsForAudio = (controls: { playbackState?: unknown; desiredPlaybackState?: unknown } | undefined): boolean =>
+	controls?.playbackState === "STALLED" && controls.desiredPlaybackState === "PLAYING";
+
 /**
  * TIDAL has picked a track that is still loading, and Rust holds the one before (`held`: the last it
  * named, none under a cast). A Play sent now is heard as that one, under the new one's name, while

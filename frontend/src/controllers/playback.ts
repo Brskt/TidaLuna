@@ -5,6 +5,7 @@ import { onSdkStream, productOfStream, replayGainsOf } from "../sdk-playbackinfo
 import { factorsOf } from "../loudness";
 import { setupActionHandlers, updateMetadata, updatePlaybackState } from "./mediasession";
 import { storePublished } from "../store-published";
+import { waitsForAudio } from "../play-intent";
 import type { ReceiverStream } from "../connect/types";
 
 // `player.parse_dash` failure code for "no decoder here handles this codec", mirroring HTTP
@@ -182,8 +183,22 @@ export const createPlaybackController = () => {
             delegate = d;
             // Expose delegate and play/pause toggle for native menu controls.
             (window as any).__TIDAL_PLAYBACK_DELEGATE__ = d;
-            (window as any).__TL_PLAY_PAUSE__ = () => {
-                (window as any).__TL_PLAYING__ ? d?.pause?.() : d?.resume?.();
+            // `play`: the OS showed a Play button, which asks for no pause.
+            (window as any).__TL_PLAY_PAUSE__ = (play = false) => {
+                const { store } = require("../../plugins/lib/src/redux/store");
+                const playing = !!(window as any).__TL_PLAYING__;
+                let controls: Parameters<typeof waitsForAudio>[0];
+                try {
+                    controls = store.getState().playbackControls;
+                } catch (_) {
+                    // A page whose store never came keeps its transport keys.
+                    playing ? d?.pause?.() : d?.resume?.();
+                    return;
+                }
+                // Not through the delegate: TIDAL gave it the store's `dispatch` before this page
+                // wrapped it, and its Play or Pause would run none of the page's hooks.
+                const pauses = playing || (waitsForAudio(controls) && !play);
+                store.dispatch({ type: pauses ? "playbackControls/PAUSE" : "playbackControls/PLAY" });
             };
             setupActionHandlers();
             sendDbgIpc("registerDelegate", Object.keys(d || {}).join(","));

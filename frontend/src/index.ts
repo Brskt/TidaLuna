@@ -23,7 +23,7 @@ import { askRefusedAgain, playOnRefusal, refusalDelivered, refusalStands, refuse
 import { installSdkFetchObserver } from "./sdk-playbackinfo";
 import { isStoreNotPublished } from "../plugins/lib/src/redux/storeNotPublished";
 import { exclusiveRefusal, showErrorBanner } from "./banner";
-import { playsTheTrackBefore } from "./play-intent";
+import { playsTheTrackBefore, waitsForAudio } from "./play-intent";
 import { bannerScreen, deliverStoreRepair, observeMutations } from "./store-repair";
 import { followCommittedVolume, isOutputLevelReport, mirrorRustLevel, resyncOutputLevel } from "./volume";
 import { followNormalization } from "./loudness";
@@ -461,6 +461,16 @@ const init = async () => {
                 if (!native?.deferToSdk?.({ castShown: castShowsModes() })) native?.setDesiredPlayback?.(true);
             }
         });
+        // The space bar. TIDAL's saga puts the Play or Pause, where no hook above hears it, and reads a
+        // stall as paused: outside PLAYING this sends what the on-screen button would.
+        const toggle = () => {
+            const controls = store.getState()?.playbackControls;
+            if (clipActive() || controls?.playbackState === "PLAYING") return;
+            store.dispatch({ type: waitsForAudio(controls) ? "playbackControls/PAUSE" : "playbackControls/PLAY" });
+            return true;
+        };
+        add("playbackControls/TOGGLE_PLAYBACK", toggle);
+        add("playbackControls/TOGGLE_PLAYBACK", toggle, bridgeHooks.put);
         // During a cast the player bar shows the controller's modes: a click there asks the receiver,
         // which changes them for the phone too, and the bar follows what the cast then reports.
         add("playQueue/TOGGLE_SHUFFLE", () => {

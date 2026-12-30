@@ -143,6 +143,10 @@ impl OsMediaControls {
         Some(Self { controls, pacing })
     }
 
+    fn shows_playing(&self) -> bool {
+        matches!(self.pacing.shown(), Some(MediaPlayback::Playing { .. }))
+    }
+
     pub fn set_playback(&mut self, state: PlaybackState) {
         let (playback, label) = os_playback(state);
         if !self.pacing.offer_playback(playback) {
@@ -260,7 +264,9 @@ wrap_task! {
 /// UI thread where the work is actually performed.
 #[derive(Clone, Copy)]
 enum MediaAction {
-    PlayPause,
+    Play,
+    Pause,
+    Toggle,
     Next,
     Prev,
     Stop,
@@ -270,9 +276,9 @@ fn handle_media_event(event: MediaControlEvent) {
     // souvlaki invokes this on its own SMTC (Windows) / MPRIS (Linux) thread. Only the action
     // is resolved here; the CEF UI thread runs it.
     let action = match event {
-        MediaControlEvent::Play | MediaControlEvent::Pause | MediaControlEvent::Toggle => {
-            MediaAction::PlayPause
-        }
+        MediaControlEvent::Play => MediaAction::Play,
+        MediaControlEvent::Pause => MediaAction::Pause,
+        MediaControlEvent::Toggle => MediaAction::Toggle,
         MediaControlEvent::Next => MediaAction::Next,
         MediaControlEvent::Previous => MediaAction::Prev,
         MediaControlEvent::Stop => MediaAction::Stop,
@@ -295,9 +301,20 @@ wrap_task! {
 
 fn dispatch_media_event(action: MediaAction) {
     match action {
-        MediaAction::PlayPause => {
-            crate::vprintln!("[MEDIA]  Play/Pause");
+        MediaAction::Play => {
+            crate::vprintln!("[MEDIA]  Play");
+            crate::app_state::eval_js(super::js_actions::PLAY);
+        }
+        MediaAction::Pause => {
+            crate::vprintln!("[MEDIA]  Pause");
             crate::app_state::eval_js(super::js_actions::PLAY_PAUSE);
+        }
+        MediaAction::Toggle => {
+            // MPRIS `PlayPause` starts a stopped player: what the desktop was shown decides.
+            let mut playing = true;
+            crate::app_state::with_media_controls(|controls| playing = controls.shows_playing());
+            crate::vprintln!("[MEDIA]  Play/Pause (shown playing: {playing})");
+            crate::app_state::eval_js(super::js_actions::play_pause_from(playing));
         }
         MediaAction::Next => {
             crate::vprintln!("[MEDIA]  Next");

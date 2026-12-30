@@ -74,7 +74,9 @@ unsafe extern "system" fn frameless_subclass_proc(
                         crate::app_state::eval_js(crate::platform::js_actions::PLAY_PREV);
                     }
                     1 => {
-                        crate::app_state::eval_js(crate::platform::js_actions::PLAY_PAUSE);
+                        crate::app_state::eval_js(crate::platform::js_actions::play_pause_from(
+                            crate::platform::thumbbar::shows_playing(),
+                        ));
                     }
                     2 => {
                         crate::app_state::eval_js(crate::platform::js_actions::PLAY_NEXT);

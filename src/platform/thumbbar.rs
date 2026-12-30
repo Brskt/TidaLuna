@@ -367,6 +367,11 @@ pub(crate) fn add_buttons() {
     });
 }
 
+/// Whether the middle button shows Pause.
+pub(crate) fn shows_playing() -> bool {
+    INSTALLED.with(|cell| cell.get().is_some_and(|bar| bar.playing.get()))
+}
+
 pub(crate) fn set_playing(playing: bool) {
     INSTALLED.with(|cell| {
         if let Some(bar) = cell.get() {

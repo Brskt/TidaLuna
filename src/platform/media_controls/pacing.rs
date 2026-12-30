@@ -94,6 +94,11 @@ impl Pacing {
         self.playback.sent = playback;
     }
 
+    /// The playback state the OS holds.
+    pub(super) fn shown(&self) -> Option<&MediaPlayback> {
+        self.playback.sent.as_ref()
+    }
+
     pub(super) fn offer_metadata(&mut self, announced: Announced) -> bool {
         self.metadata.offer(announced)
     }

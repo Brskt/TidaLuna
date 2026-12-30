@@ -134,7 +134,7 @@ export function setupActionHandlers() {
         const ms = navigator.mediaSession;
         ms.setActionHandler("play", () => {
             sendDbgIpc("[MediaSession] action: play");
-            (window as any).__TL_PLAY_PAUSE__?.();
+            (window as any).__TL_PLAY_PAUSE__?.(true);
         });
         ms.setActionHandler("pause", () => {
             sendDbgIpc("[MediaSession] action: pause");
