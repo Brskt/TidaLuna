@@ -29,6 +29,7 @@ enum Seen {
         start_secs: f64,
     },
     Pcm,
+    HoldForSeek,
     ResetForSeek {
         gen_id: u32,
         start_secs: f64,
@@ -80,6 +81,7 @@ impl FeedSink for FakeSink {
                 duration_secs,
                 start_secs,
             },
+            Feed::HoldForSeek => Seen::HoldForSeek,
             Feed::ResetForSeek { gen_id, start_secs } => Seen::ResetForSeek { gen_id, start_secs },
             Feed::SeekFailed { gen_id } => Seen::SeekFailed { gen_id },
             Feed::EndStream => Seen::EndStream,
@@ -137,12 +139,13 @@ impl Feeding {
         }
     }
 
-    /// The next event other than PCM, with the count of PCM pushes before it.
+    /// The next event other than PCM and a seek's hold, with the count of PCM pushes before it.
     fn next(&self) -> (Seen, usize) {
         let mut pcm = 0;
         loop {
             match self.seen.recv_timeout(Duration::from_secs(10)) {
                 Ok(Seen::Pcm) => pcm += 1,
+                Ok(Seen::HoldForSeek) => {}
                 Ok(Seen::Failed { error, cause }) => panic!("the loop failed ({cause:?}): {error}"),
                 Ok(seen) => return (seen, pcm),
                 Err(e) => panic!("the loop went silent after {pcm} PCM pushes: {e}"),

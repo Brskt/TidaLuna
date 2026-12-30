@@ -62,6 +62,7 @@ impl FeedSink for AsioFeed {
                 cancel: self.cancel.clone(),
                 gains: self.gains,
             },
+            Feed::HoldForSeek => AsioCommand::HoldForSeek { stream_id },
             Feed::ResetForSeek { gen_id, start_secs } => AsioCommand::ResetForSeek {
                 stream_id,
                 gen_id,

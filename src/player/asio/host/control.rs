@@ -119,6 +119,8 @@ struct ControlCtx {
     /// relative to this stream rather than the lifetime of the `played_frames` cell.
     played_offset: u64,
     stream_ended: bool,
+    /// A live seek of the adopted stream has no answer yet: the RT is kept silent.
+    seek_held: bool,
     pending_start: bool,
     /// When the deferred (cold) start began waiting for a cushion; bounds the wait
     /// keeping a slow/stalled decode from leaving ASIO silent forever.
@@ -174,6 +176,7 @@ impl ControlCtx {
             baseline_frames: 0,
             played_offset: 0,
             stream_ended: false,
+            seek_held: false,
             pending_start: false,
             pending_since: None,
             client_started: false,
@@ -558,6 +561,7 @@ impl ControlCtx {
         self.duration = duration_secs;
         self.baseline_frames = position_frames(start_secs, sample_rate);
         self.stream_ended = false;
+        self.seek_held = false;
         self.drain_since = None;
         let _ = event_tx.send(AsioEvent::Duration {
             stream_id,
@@ -580,7 +584,8 @@ impl ControlCtx {
             }
             _ => start_paused,
         };
-        self.paused.store(start_paused, Ordering::Relaxed);
+        self.paused
+            .store(start_paused || self.seek_held, Ordering::Relaxed);
         if start_paused {
             self.state = AsioState::Paused;
             let _ = event_tx.send(AsioEvent::StateChange {
@@ -609,6 +614,7 @@ impl ControlCtx {
         self.flush_gen = opened.flush_gen;
         self.played_frames = opened.played_frames;
         self.paused = opened.paused;
+        self.paused.store(self.seek_held, Ordering::Relaxed);
         self.has_buffers = true;
         // Fresh buffers: the clock is stopped (dispose_stream stopped it). Arm
         // the deferred cold start. On a REUSE track-change the clock keeps running
@@ -645,6 +651,15 @@ impl ControlCtx {
         }
     }
 
+    /// Silences the RT for a seek, or lets it play again unless the stream is paused.
+    fn hold_for_seek(&mut self, held: bool) {
+        self.seek_held = held;
+        self.paused.store(
+            held || matches!(self.state, AsioState::Paused),
+            Ordering::Relaxed,
+        );
+    }
+
     fn handle_reset_for_seek(
         &mut self,
         event_tx: &mpsc::Sender<AsioEvent>,
@@ -673,6 +688,8 @@ impl ControlCtx {
         self.played_offset = self.played_frames.load(Ordering::Relaxed);
         self.stream_ended = false;
         self.drain_since = None;
+        // After the flush bump above: released before it, the RT would play the old ring.
+        self.hold_for_seek(false);
 
         // Clock stopped: the RT can't drain. Rebuild the ring to evict any pre-seek PCM
         // already pumped into it, then adopt the flush generation on the RT side (else the
@@ -704,10 +721,16 @@ impl ControlCtx {
     /// pinned on a target nothing will ever converge to, for the rest of the track. The
     /// position is computed here rather than left to the player, whose own copy still
     /// holds the optimistic target the dispatch wrote before this refusal was known.
-    fn handle_seek_failed(&self, event_tx: &mpsc::Sender<AsioEvent>, stream_id: u32, gen_id: u32) {
+    fn handle_seek_failed(
+        &mut self,
+        event_tx: &mpsc::Sender<AsioEvent>,
+        stream_id: u32,
+        gen_id: u32,
+    ) {
         if self.stream_id != Some(stream_id) {
             return;
         }
+        self.hold_for_seek(false);
         let _ = event_tx.send(AsioEvent::SeekSettled {
             stream_id,
             gen_id,
@@ -775,7 +798,7 @@ impl ControlCtx {
         self.state = AsioState::Playing;
         // Resume-from-pause finds the clock already running (continuous hold) and just clears
         // `paused` here; only a cold start (first play) reaches driver.start() below.
-        self.paused.store(false, Ordering::Relaxed);
+        self.paused.store(self.seek_held, Ordering::Relaxed);
         // Restart the clock directly (NOT via maybe_start's cushion wait): the ring
         // still holds pre-pause data, and even if a seek/slow decode left it low, a
         // brief underrun beats resuming into permanent silence waiting on a cushion
@@ -929,7 +952,9 @@ impl ControlCtx {
     /// Complete the track once EOF is reached, staging is drained, and the ring has
     /// emptied, after a short grace that lets the last ASIO double-buffer play out.
     fn maybe_complete(&mut self, event_tx: &mpsc::Sender<AsioEvent>) {
-        if !self.stream_ended || !self.staging.is_empty() || !self.client_started {
+        // A held seek can still land and un-end the stream.
+        if !self.stream_ended || self.seek_held || !self.staging.is_empty() || !self.client_started
+        {
             return;
         }
         let drained = self
@@ -1113,6 +1138,11 @@ impl ControlCtx {
             }
             AsioCommand::PushPcm { stream_id, samples } => self.handle_push_pcm(stream_id, samples),
             AsioCommand::EndStream { stream_id } => self.handle_end_stream(stream_id),
+            AsioCommand::HoldForSeek { stream_id } => {
+                if self.stream_id == Some(stream_id) {
+                    self.hold_for_seek(true);
+                }
+            }
             AsioCommand::ResetForSeek {
                 stream_id,
                 gen_id,

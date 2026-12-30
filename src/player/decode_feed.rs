@@ -31,6 +31,9 @@ pub(super) enum Feed {
         duration_secs: f64,
         start_secs: f64,
     },
+    /// A live seek starts, and can wait minutes for its bytes: the backend goes silent and keeps
+    /// what it holds, until the `ResetForSeek` or `SeekFailed` that answers it.
+    HoldForSeek,
     ResetForSeek {
         gen_id: u32,
         start_secs: f64,
@@ -234,6 +237,9 @@ pub(super) fn run<S: FeedSink>(
         while let Ok(request) = seek_rx.try_recv() {
             attempt = Some(Attempt::live(request));
         }
+        if attempt.as_ref().is_some_and(Attempt::is_live) && sink.send(Feed::HoldForSeek).is_err() {
+            return Ok(());
+        }
         // Answered here rather than in the chain below: a failed conversion makes that
         // chain fall through as a whole, dropping the seek with no reply at all.
         if let Some(a) = &attempt
@@ -279,28 +285,32 @@ pub(super) fn run<S: FeedSink>(
                 }
                 Err(e) => {
                     crate::vprintln!("{tag} seek to {t:.1}s failed: {e}");
-                    // A download the server refuses is classified `Source`: only `has_failed`
-                    // tells it apart.
-                    let download_failed =
-                        whole.has_failed() || classify_packet_failure(&e) == PacketFailure::Network;
-                    let cut_for_a_seek = ReadStop::of(&e) == Some(ReadStop::SeekPending);
-                    match attempt.miss(download_failed) {
-                        Miss::Retry(request) => pending = PendingSeek::Initial(request),
-                        Miss::Refuse(request) => {
-                            if sink
-                                .send(Feed::SeekFailed {
-                                    gen_id: request.gen_id,
-                                })
-                                .is_err()
-                            {
-                                return Ok(());
+                    match ReadStop::of(&e) {
+                        // The seek that cut this one goes first, ahead of any packet: the reader
+                        // may stand at the start of the track. The player waits for its answer.
+                        Some(ReadStop::SeekPending) => continue,
+                        // The track is being dropped, with no verdict on the target: a refusal
+                        // would play the held sound. The read below ends the loop.
+                        Some(ReadStop::StreamCancelled | ReadStop::ReaderRetired) => {}
+                        Some(ReadStop::Unheld) | None => {
+                            // A download the server refuses is classified `Source`: only
+                            // `has_failed` tells it apart.
+                            let download_failed = whole.has_failed()
+                                || classify_packet_failure(&e) == PacketFailure::Network;
+                            match attempt.miss(download_failed) {
+                                Miss::Retry(request) => pending = PendingSeek::Initial(request),
+                                Miss::Refuse(request) => {
+                                    if sink
+                                        .send(Feed::SeekFailed {
+                                            gen_id: request.gen_id,
+                                        })
+                                        .is_err()
+                                    {
+                                        return Ok(());
+                                    }
+                                }
                             }
                         }
-                    }
-                    // The reader may stand at the start of the track: the seek that cut this one
-                    // goes first, ahead of any packet.
-                    if cut_for_a_seek {
-                        continue;
                     }
                 }
             }

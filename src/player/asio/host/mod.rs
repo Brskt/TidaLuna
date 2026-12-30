@@ -114,8 +114,8 @@ struct StreamCtx {
     /// Real frames the RT callback has consumed from the ring (excludes underrun
     /// zero-fill); the control thread reads it for position reporting.
     played_frames: Arc<AtomicU64>,
-    /// Set on pause: the RT callback emits silence without consuming the ring or
-    /// advancing position, leaving the driver clock running (device held).
+    /// Set on pause and while a seek waits for its answer: the RT callback emits silence without
+    /// consuming the ring or advancing position, leaving the driver clock running (device held).
     paused: Arc<AtomicBool>,
     /// De-click envelope length in frames (DECLICK_FADE_MS at this stream's rate); shared by the
     /// teardown fade-out and the post-resync fade-in.
@@ -353,6 +353,11 @@ pub(crate) enum AsioCommand {
         samples: Vec<i32>,
     },
     EndStream {
+        stream_id: u32,
+    },
+    /// A live seek starts: silence until its `ResetForSeek` or `SeekFailed`. The ring and the
+    /// staging are kept for a refused seek to play on from.
+    HoldForSeek {
         stream_id: u32,
     },
     /// In-place seek: flush the ring + staging and re-base the reported position,

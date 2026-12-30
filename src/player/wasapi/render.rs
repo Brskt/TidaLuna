@@ -154,6 +154,8 @@ struct RenderContext {
     // otherwise (ids never repeat).
     pending_transport: Option<(u32, bool)>,
     stream_ended: bool,
+    // A live seek of the adopted stream has no answer yet: silence, with the PCM kept.
+    seek_held: bool,
     last_time_report: Instant,
     state: RenderState,
     // Playing but the audio client is not started yet: held until a PCM cushion
@@ -197,6 +199,7 @@ impl RenderContext {
             track_gains: TrackGains::UNITY,
             pending_transport: None,
             stream_ended: true,
+            seek_held: false,
             last_time_report: Instant::now(),
             state: RenderState::Idle,
             pending_start: false,
@@ -363,6 +366,7 @@ impl RenderContext {
         self.current_stream_id = Some(stream_id);
         self.opened_under = opened_under;
         self.stream_ended = false;
+        self.seek_held = false;
         self.last_time_report = Instant::now();
         // Apply a transport command that raced ahead of this adoption (the player
         // can send Play/Pause for this stream before its probe-delayed StartStream
@@ -482,6 +486,12 @@ impl RenderContext {
         }
     }
 
+    fn handle_hold_for_seek(&mut self, stream_id: u32) {
+        if self.current_stream_id == Some(stream_id) {
+            self.seek_held = true;
+        }
+    }
+
     fn handle_reset_for_seek(
         &mut self,
         event_tx: &mpsc::Sender<ExclusiveEvent>,
@@ -518,6 +528,7 @@ impl RenderContext {
         self.write_cursor = 0;
         self.frames_played = position_frames(start_secs, self.pcm_sample_rate);
         self.stream_ended = false;
+        self.seek_held = false;
         // Re-arm the cushion: the loop feeds the endpoint silence until it fills. On the
         // stopped-clock path it also holds Start() back, an unfilled exclusive buffer
         // there being what made seeks saturate.
@@ -539,7 +550,7 @@ impl RenderContext {
     /// position is computed here rather than left to the player, whose own copy still
     /// holds the optimistic target the dispatch wrote before this refusal was known.
     fn handle_seek_failed(
-        &self,
+        &mut self,
         event_tx: &mpsc::Sender<ExclusiveEvent>,
         stream_id: u32,
         gen_id: u32,
@@ -547,6 +558,7 @@ impl RenderContext {
         if self.current_stream_id != Some(stream_id) {
             return;
         }
+        self.seek_held = false;
         let _ = event_tx.send(ExclusiveEvent::SeekSettled {
             stream_id,
             gen_id,
@@ -760,6 +772,7 @@ fn render_thread_inner(
                     // wildcarded, so a new variant is triaged here instead of vanishing.
                     Ok(ExclusiveCommand::PushPcm { .. })
                     | Ok(ExclusiveCommand::EndStream { .. })
+                    | Ok(ExclusiveCommand::HoldForSeek { .. })
                     | Ok(ExclusiveCommand::ResetForSeek { .. })
                     | Ok(ExclusiveCommand::SeekFailed { .. })
                     | Ok(ExclusiveCommand::DecodeFailed { .. }) => {}
@@ -786,6 +799,9 @@ fn render_thread_inner(
                         } => ctx.handle_push_pcm(stream_id, data),
                         ExclusiveCommand::EndStream { stream_id } => {
                             ctx.handle_end_stream(stream_id)
+                        }
+                        ExclusiveCommand::HoldForSeek { stream_id } => {
+                            ctx.handle_hold_for_seek(stream_id)
                         }
                         ExclusiveCommand::ResetForSeek {
                             stream_id,
@@ -891,6 +907,15 @@ fn render_thread_inner(
                             // needs a buffer written before Start()).
                             let _ = timed_endpoint("start (resync silence)", || ac.start_stream());
                             ctx.client_started = true;
+                        }
+                        continue;
+                    }
+
+                    // Nothing plays or completes before the answer. A stopped clock is silent.
+                    if ctx.seek_held {
+                        if ctx.client_started {
+                            write_packet(rc, &ctx.silence_buf[..available * dst_bytes_per_frame])?;
+                            ctx.endpoint_dirty = true;
                         }
                         continue;
                     }
@@ -1176,6 +1201,9 @@ fn render_thread_inner(
                     }) => ctx.handle_push_pcm(stream_id, data),
                     Ok(ExclusiveCommand::EndStream { stream_id }) => {
                         ctx.handle_end_stream(stream_id)
+                    }
+                    Ok(ExclusiveCommand::HoldForSeek { stream_id }) => {
+                        ctx.handle_hold_for_seek(stream_id)
                     }
                     Ok(ExclusiveCommand::ResetForSeek {
                         stream_id,

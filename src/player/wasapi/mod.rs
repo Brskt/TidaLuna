@@ -42,6 +42,11 @@ pub(super) enum ExclusiveCommand {
     EndStream {
         stream_id: u32,
     },
+    /// A live seek starts: silence until its `ResetForSeek` or `SeekFailed`. The buffered PCM is
+    /// kept for a refused seek to play on from.
+    HoldForSeek {
+        stream_id: u32,
+    },
     /// In-place seek applied by the live decoder: flush buffered PCM and
     /// re-base the reported position, without reopening the client.
     ResetForSeek {
@@ -95,6 +100,7 @@ impl ExclusiveCommand {
             Self::StartStream(_) => "StartStream",
             Self::PushPcm { .. } => "PushPcm",
             Self::EndStream { .. } => "EndStream",
+            Self::HoldForSeek { .. } => "HoldForSeek",
             Self::ResetForSeek { .. } => "ResetForSeek",
             Self::SeekFailed { .. } => "SeekFailed",
             Self::DecodeFailed { .. } => "DecodeFailed",

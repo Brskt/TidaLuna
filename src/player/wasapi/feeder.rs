@@ -109,6 +109,7 @@ impl FeedSink for WasapiFeed {
                     gains: self.gains,
                 })
             }
+            Feed::HoldForSeek => ExclusiveCommand::HoldForSeek { stream_id },
             Feed::ResetForSeek { gen_id, start_secs } => ExclusiveCommand::ResetForSeek {
                 stream_id,
                 gen_id,

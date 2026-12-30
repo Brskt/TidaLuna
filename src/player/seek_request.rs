@@ -62,6 +62,11 @@ impl Attempt {
         }
     }
 
+    /// Asked for while the track plays, unlike the seek a stream opens with.
+    pub(crate) fn is_live(&self) -> bool {
+        !self.initial
+    }
+
     /// An initial seek the download failed stays armed. Any other miss is a verdict on the target,
     /// refused to its caller: bytes not downloaded yet block a read, they do not fail it.
     pub(crate) fn miss(self, download_failed: bool) -> Miss {
