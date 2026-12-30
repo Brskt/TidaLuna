@@ -29,6 +29,7 @@ import { followCommittedVolume, isOutputLevelReport, mirrorRustLevel, resyncOutp
 import { followNormalization } from "./loudness";
 import { beginStateWrite, settleStateWrite, type StateWrite } from "./state-write";
 import { followCommittedOutput } from "./output-device";
+import { letClicksThroughTheRing } from "./ui/play-button";
 import { initWindowControls } from "./ui/window-controls";
 import { watchCodecState } from "./video/codec-state";
 import { clipActive, reassertClipState } from "./video/clip-driver";
@@ -389,6 +390,7 @@ console.log("Native Interface exposed (sync)");
 const init = async () => {
     const now = performance.now();
     initWindowControls();
+    letClicksThroughTheRing();
     console.log("Native Interface initialized in", performance.now() - now, "ms");
 
     if (isLoginCallback()) {
