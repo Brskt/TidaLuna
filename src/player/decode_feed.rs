@@ -333,9 +333,8 @@ pub(super) fn run<S: FeedSink>(
                     "{tag} decode: EOF (stream {stream_id}, {skipped} packets skipped), parked for seeks"
                 );
                 let _ = sink.send(Feed::EndStream);
-                // Disconnect is the ONLY exit while parked: every supersede path
-                // stores `cancel` then drops the sender, and natural completion
-                // just drops it. Either way nobody can seek this stream again.
+                // Disconnect is the ONLY exit while parked: every supersede path and natural
+                // completion drop the sender. Either way nobody can seek this stream again.
                 match seek_rx.recv() {
                     Ok(request) => {
                         pending.live(request);

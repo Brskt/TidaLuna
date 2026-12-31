@@ -93,8 +93,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.clear_seek_pin();
         #[cfg(target_os = "windows")]
         {
-            self.exclusive_seek_tx = None;
-            self.asio_seek_tx = None;
+            self.exclusive.seek_tx = None;
+            self.asio.seek_tx = None;
         }
         self.current_track_id = None;
         self.played_samples.store(0, Relaxed);
@@ -237,36 +237,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Cancel previous playback
         #[cfg(target_os = "windows")]
         {
-            if let Some(cancel) = self.exclusive_stream_cancel.take() {
-                cancel.store(true, Relaxed);
-            }
-            self.exclusive_seek_tx = None;
-            if let Some(cancel) = self.asio_stream_cancel.take() {
-                cancel.store(true, Relaxed);
-            }
-            self.asio_seek_tx = None;
-            // A new track invalidates any retained exclusive/asio position.
-            self.last_exclusive_pos = None;
-            self.last_asio_pos = None;
+            self.exclusive.reset_for_load(&track_id);
+            self.asio.reset_for_load(&track_id);
             // Re-anchor the ASIO progress watchdog: a stale timer from a prior stream (e.g. after
             // a shared fallback) must not trip 2s into the fresh track before its clock re-arms it.
             self.asio_watchdog_at = None;
-            // The per-track ASIO/exclusive skips clear when a DIFFERENT track loads (a same-track
-            // re-arm keeps them: the unsupported track stays shared instead of re-engaging).
-            if self
-                .asio_skip_track
-                .as_deref()
-                .is_some_and(|s| s != track_id.as_str())
-            {
-                self.asio_skip_track = None;
-            }
-            if self
-                .exclusive_skip_track
-                .as_deref()
-                .is_some_and(|s| s != track_id.as_str())
-            {
-                self.exclusive_skip_track = None;
-            }
             // A queued user seek carries the track it was issued against, which is what lets
             // it survive the re-arm of that same track: outliving the load it waits for is
             // its whole purpose.
@@ -279,10 +254,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             {
                 self.user_seek_override = None;
             }
-            // A new load means the prior stop was a track change, not a real stop:
-            // cancel any pending device release; the device is never freed mid-change.
-            self.exclusive_release_at = None;
-            self.asio_release_at = None;
         }
         if let Some(ref old_buf) = self.current_buffer {
             old_buf.cancel();
@@ -312,57 +283,29 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let page_owns_position =
             resume_policy == ResumePolicy::SdkSeeks && self.start_position().is_none();
 
-        // ASIO path (mutually exclusive with WASAPI-exclusive). Same start_paused
-        // contract; start_asio_playback consumes the resume position. Skipped for a track the
-        // device can't clock in ASIO (RateUnsupported), leaving it shared without re-engaging.
+        // A paused restore enters paused, a deferred play folds into the start. Skipped for a
+        // track this output cannot play (rate or format), leaving it shared without re-engaging.
         #[cfg(target_os = "windows")]
-        if self.asio_skip_track.as_deref() != Some(track_id.as_str()) {
-            match self.start_asio_playback(buffer.clone(), !(auto_play || deferred_play)) {
+        if let Some(via) = self.engaged()
+            && self.slot(via).skip_track.as_deref() != Some(track_id.as_str())
+        {
+            match self.start_bypass(buffer.clone(), !(auto_play || deferred_play)) {
                 super::bypass::BypassStart::Started => {
                     if deferred_play {
                         self.pending_play = None;
                         self.governor.buffer_progress().set_playback_active(true);
                         crate::vprintln!(
-                            "[PLAY]   deferred play folded into ASIO start (load #{load_gen})"
+                            "[PLAY]   deferred play folded into {} start (load #{load_gen})",
+                            via.name()
                         );
                     }
                     crate::vprintln!(
-                        "[ASIO] Progressive decode started ({:.0}ms setup)",
+                        "{} Progressive decode started ({:.0}ms setup)",
+                        via.tag(),
                         decode_start.elapsed().as_secs_f64() * 1000.0
                     );
                     if page_owns_position {
-                        self.last_asio_pos = None;
-                    }
-                    self.announce_loaded();
-                    return true;
-                }
-                // Already ended, like every failed load below.
-                super::bypass::BypassStart::Refused => return false,
-                super::bypass::BypassStart::NotEngaged => {}
-            }
-        }
-
-        // Exclusive path. start_paused mirrors ASIO (a paused restore enters paused,
-        // a deferred play folds into the start); start_exclusive_playback consumes the
-        // resume position. Skipped for a track whose format the device can't do in
-        // exclusive (FormatUnsupported), leaving it shared without re-engaging exclusive.
-        #[cfg(target_os = "windows")]
-        if self.exclusive_skip_track.as_deref() != Some(track_id.as_str()) {
-            match self.start_exclusive_playback(buffer.clone(), !(auto_play || deferred_play)) {
-                super::bypass::BypassStart::Started => {
-                    if deferred_play {
-                        self.pending_play = None;
-                        self.governor.buffer_progress().set_playback_active(true);
-                        crate::vprintln!(
-                            "[PLAY]   deferred play folded into exclusive start (load #{load_gen})"
-                        );
-                    }
-                    crate::vprintln!(
-                        "[WASAPI] Progressive decode started ({:.0}ms setup)",
-                        decode_start.elapsed().as_secs_f64() * 1000.0
-                    );
-                    if page_owns_position {
-                        self.last_exclusive_pos = None;
+                        self.slot_mut(via).last_pos = None;
                     }
                     self.announce_loaded();
                     return true;

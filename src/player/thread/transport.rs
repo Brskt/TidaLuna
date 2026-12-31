@@ -4,13 +4,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 
-#[cfg(target_os = "windows")]
-use crate::player::asio::host::AsioCommand;
-#[cfg(target_os = "windows")]
-use crate::player::seek_request::SeekRequest;
-#[cfg(target_os = "windows")]
-use crate::player::wasapi::ExclusiveCommand;
-
 /// The defined outcomes of a `player.play`, given the player's current state.
 /// Pure, to be unit-tested without the audio pipeline.
 #[derive(Debug, PartialEq)]
@@ -146,14 +139,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         #[cfg(not(target_os = "windows"))]
         let position = self.resume_store.get(replayed);
         #[cfg(target_os = "windows")]
-        let position = {
-            let live = if self.is_asio_mode {
-                self.last_asio_pos
-            } else {
-                self.last_exclusive_pos
-            };
-            self.resume_position(live, Some(&track))
-        };
+        let position = self.resume_position(self.last_bypass_position(), Some(&track));
         // A seek taken while the device was released outranks both the live
         // mirror and the store: it names where the user asked to be. Read rather
         // than taken, since the load this replay triggers is what consumes it.
@@ -188,8 +174,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Resuming cancels a pending real-stop device release (the user came back).
         #[cfg(target_os = "windows")]
         {
-            self.exclusive_release_at = None;
-            self.asio_release_at = None;
+            self.exclusive.release_at = None;
+            self.asio.release_at = None;
         }
 
         let current = self.holds_the_source();
@@ -244,117 +230,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.pending_play = None;
 
         #[cfg(target_os = "windows")]
-        {
-            if self.is_asio_mode {
-                if let Some(seek_time) = self.take_start_position() {
-                    // Announce the position something actually took, as handle_seek does:
-                    // a queued seek can outlive its decoder, and a park leaves none at all.
-                    let target = seek_time.max(0.0);
-                    let gen_id = self.next_seek_gen();
-                    let dispatched = self.asio_seek_tx.as_ref().is_some_and(|tx| {
-                        tx.send(SeekRequest {
-                            secs: seek_time,
-                            gen_id,
-                        })
-                        .is_ok()
-                    });
-                    if dispatched {
-                        self.last_asio_pos = Some(target);
-                        (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
-                    } else if self.asio_handle.is_some()
-                        && let Some(buffer) = self.current_buffer.clone()
-                    {
-                        // A respawn carries the position, making the announced target reachable.
-                        if !self.spawn_asio_decoder(buffer, Some(seek_time), false) {
-                            // Refused: the track is ended, and this Play with it.
-                            return;
-                        }
-                        (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
-                    } else {
-                        // Nothing took it: no handle to respawn a decoder on, or no buffer.
-                        let live = self.last_asio_pos.unwrap_or(0.0);
-                        (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
-                        crate::vprintln!(
-                            "[PLAY]   asio: no decoder took the queued seek; position restored"
-                        );
-                    }
-                } else if let Some(ref handle) = self.asio_handle {
-                    // Only resume the live retained stream. A missing id means there
-                    // is no retained stream to resume; sending id 0 would be silently
-                    // dropped by the stream-scoped guard; log it instead.
-                    match self.current_asio_stream_id {
-                        Some(stream_id) => {
-                            handle.send(AsioCommand::Play { stream_id });
-                        }
-                        None => {
-                            crate::vprintln!("[ASIO]   play: no live stream id; nothing to resume");
-                        }
-                    }
-                } else {
-                    // Still in ASIO mode with the handle gone: a device switch parked behind the
-                    // driver teardown owns the next one. `is_playing` below is the only record of
-                    // this Play, read back by the parked switch to decide whether to resume. Loud:
-                    // until that reap lands the transport reports Active with nothing feeding it.
-                    crate::verr!("[ASIO]   play: handle released, waiting on the parked switch");
-                }
-                self.is_playing = true;
-                self.governor.buffer_progress().set_playback_active(true);
-                return;
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            if self.is_exclusive_mode {
-                if let Some(seek_time) = self.take_start_position() {
-                    // Announce the position something actually took, as handle_seek does:
-                    // a decoder that died without reporting leaves a sender that accepts
-                    // nothing, and presence alone reads as success.
-                    let target = seek_time.max(0.0);
-                    let gen_id = self.next_seek_gen();
-                    let dispatched = self.exclusive_seek_tx.as_ref().is_some_and(|tx| {
-                        tx.send(SeekRequest {
-                            secs: seek_time,
-                            gen_id,
-                        })
-                        .is_ok()
-                    });
-                    if dispatched {
-                        self.last_exclusive_pos = Some(target);
-                        (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
-                    } else if self.exclusive_handle.is_some()
-                        && let Some(buffer) = self.current_buffer.clone()
-                    {
-                        // A respawn carries the position, making the announced target reachable.
-                        if !self.spawn_exclusive_decoder(buffer, Some(seek_time), false) {
-                            // Refused: the track is ended, and this Play with it.
-                            return;
-                        }
-                        (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
-                    } else {
-                        // Nothing took it: no handle to respawn a decoder on, or no buffer.
-                        let live = self.last_exclusive_pos.unwrap_or(0.0);
-                        (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
-                        crate::vprintln!(
-                            "[PLAY]   exclusive: no decoder took the queued seek; position restored"
-                        );
-                    }
-                } else if let Some(ref handle) = self.exclusive_handle {
-                    // Only resume the live adopted stream (mirrors the ASIO branch):
-                    // a missing id means there is no stream to resume yet.
-                    match self.current_exclusive_stream_id {
-                        Some(stream_id) => {
-                            handle.send(ExclusiveCommand::Play { stream_id });
-                        }
-                        None => {
-                            crate::vprintln!("[WASAPI] play: no live stream id; nothing to resume");
-                        }
-                    }
-                }
-                self.is_playing = true;
-                self.governor.buffer_progress().set_playback_active(true);
-                return;
-            }
+        if let Some(via) = self.engaged() {
+            return self.play_bypass(via);
         }
 
         self.is_playing = true;
@@ -420,49 +297,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // the windows early-returns like resume_on_reassert, letting every mode record it.
         self.idle_state = PlaybackState::Paused;
         #[cfg(target_os = "windows")]
-        {
-            if self.is_asio_mode {
-                if let Some(ref handle) = self.asio_handle {
-                    match self.current_asio_stream_id {
-                        Some(stream_id) => {
-                            handle.send(AsioCommand::Pause { stream_id });
-                        }
-                        None => {
-                            crate::vprintln!("[ASIO]   pause: no live stream id; nothing to pause");
-                        }
-                    }
-                } else if announce && self.is_playing {
-                    // The driver still drains: no backend is left to say it.
-                    (self.callback)(PlayerEvent::StateChange(
-                        PlaybackState::Paused,
-                        self.current_seq,
-                    ));
-                }
-                self.is_playing = false;
-                self.governor.buffer_progress().set_playback_active(false);
-                self.resume_store.flush_if_due(true);
-                return;
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            if self.is_exclusive_mode {
-                if let Some(ref handle) = self.exclusive_handle {
-                    match self.current_exclusive_stream_id {
-                        Some(stream_id) => {
-                            handle.send(ExclusiveCommand::Pause { stream_id });
-                        }
-                        None => {
-                            crate::vprintln!("[WASAPI] pause: no live stream id; nothing to pause");
-                        }
-                    }
-                }
-                self.is_playing = false;
-                self.governor.buffer_progress().set_playback_active(false);
-                self.resume_store.flush_if_due(true);
-                return;
-            }
+        if let Some(via) = self.engaged() {
+            return self.pause_bypass(via, announce);
         }
 
         // Logged ungated like `play()`'s: nothing else reports a stream left running.
@@ -529,30 +365,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// which a stop only pauses, drops its stream and decoder.
     pub(super) fn free_backend_now(&mut self) {
         #[cfg(target_os = "windows")]
-        {
-            if self.is_asio_mode {
-                // Cancel the detached decoder first: its wait sites never see the control
-                // thread die, and it would leak with its thread and full-track buffer.
-                super::retire_reader(&mut self.asio_stream_cancel, self.current_buffer.as_ref());
-                self.asio_seek_tx = None;
-                if let Some(handle) = self.asio_handle.take() {
-                    self.asio_teardown = handle.shutdown();
-                }
-                return;
-            }
-            if self.is_exclusive_mode {
-                // The render outlives the release: retired before it is sent, the decoder's
-                // StartStream is refused at dequeue, and with no id its late reports name no one.
-                super::retire_reader(
-                    &mut self.exclusive_stream_cancel,
-                    self.current_buffer.as_ref(),
-                );
-                if let Some(ref handle) = self.exclusive_handle {
-                    handle.send(ExclusiveCommand::ReleaseDevice);
-                }
-                self.current_exclusive_stream_id = None;
-                return;
-            }
+        if let Some(via) = self.engaged() {
+            return self.free_bypass(via);
         }
         self.stop_decode();
     }
@@ -571,8 +385,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.free_backend_now();
         #[cfg(target_os = "windows")]
         {
-            self.exclusive_release_at = None;
-            self.asio_release_at = None;
+            self.exclusive.release_at = None;
+            self.asio.release_at = None;
         }
         self.abandon_failed_load();
         (self.callback)(PlayerEvent::StateChange(
@@ -615,104 +429,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
 
         #[cfg(target_os = "windows")]
-        {
-            if self.is_asio_mode {
-                if self.has_track {
-                    // Dispatch first: announcing before a successful send would pin the UI on
-                    // a target the decoder never received. Seeks in place and signals the
-                    // control thread to flush the ring (ResetForSeek).
-                    let gen_id = self.next_seek_gen();
-                    let dispatched = self.asio_seek_tx.as_ref().is_some_and(|tx| {
-                        tx.send(SeekRequest {
-                            secs: latest_time,
-                            gen_id,
-                        })
-                        .is_ok()
-                    });
-                    if dispatched {
-                        let target = latest_time.max(0.0);
-                        self.last_asio_pos = Some(target);
-                        // Pin the UI to the seek target until the decoder's ResetForSeek
-                        // rebases the position (the control thread reports stale until then).
-                        // Cleared by the matching SeekSettled.
-                        self.seeking = true;
-                        self.seek_target = Some(target);
-                        (self.callback)(PlayerEvent::StateChange(
-                            PlaybackState::Seeking,
-                            self.current_seq,
-                        ));
-                        (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
-                    } else {
-                        // No live decoder to seek: report where playback actually is instead
-                        // of the position the user asked for and will not be given.
-                        let live = self.last_asio_pos.unwrap_or(0.0);
-                        (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
-                        crate::vprintln!("[SEEK]   asio: no live decoder; position restored");
-                    }
-                } else {
-                    // No live decoder yet: queue as a user seek override, which
-                    // supersedes any auto-resume the upcoming load resolves. Untagged, the
-                    // queue keeps nothing: the target the UI already took would stand.
-                    if !self.queue_user_seek(latest_time) {
-                        let live = self.last_asio_pos.unwrap_or(0.0);
-                        (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
-                    }
-                }
-                return;
-            }
+        if let Some(via) = self.engaged() {
+            return self.seek_bypass(via, latest_time);
         }
 
-        #[cfg(target_os = "windows")]
-        {
-            if self.is_exclusive_mode {
-                if self.has_track {
-                    // Dispatch first: announcing before a successful send pins the UI on a
-                    // target that never converges and nothing clears. Seeks in place (no
-                    // respawn or re-probe) and signals the render to flush.
-                    let gen_id = self.next_seek_gen();
-                    let dispatched = self.exclusive_seek_tx.as_ref().is_some_and(|tx| {
-                        tx.send(SeekRequest {
-                            secs: latest_time,
-                            gen_id,
-                        })
-                        .is_ok()
-                    });
-                    if dispatched {
-                        let target = latest_time.max(0.0);
-                        // Cover the window before the decoder's first post-seek
-                        // TimeUpdate (a back-to-shared re-arm may read this).
-                        self.last_exclusive_pos = Some(target);
-                        // Pin the UI to the target until the render's position converges, as
-                        // the ASIO branch does: until the flush lands the backend still
-                        // reports the pre-seek position, which would walk the bar back.
-                        self.seeking = true;
-                        self.seek_target = Some(target);
-                        (self.callback)(PlayerEvent::StateChange(
-                            PlaybackState::Seeking,
-                            self.current_seq,
-                        ));
-                        (self.callback)(PlayerEvent::TimeUpdate(target, self.current_seq));
-                    } else {
-                        // No live decoder to seek: report where playback actually is instead
-                        // of the position the user asked for and will not be given.
-                        let live = self.last_exclusive_pos.unwrap_or(0.0);
-                        (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
-                        crate::vprintln!("[SEEK]   exclusive: no live decoder; position restored");
-                    }
-                } else {
-                    // No live decoder yet: queue as a user seek override, which
-                    // supersedes any auto-resume the upcoming load resolves. Untagged, the
-                    // queue keeps nothing: the target the UI already took would stand.
-                    if !self.queue_user_seek(latest_time) {
-                        let live = self.last_exclusive_pos.unwrap_or(0.0);
-                        (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
-                    }
-                }
-                return;
-            }
-        }
-
-        // Minted before the borrow below, as the two bypass branches above already do.
+        // Minted before the borrow below.
         let gen_id = self.next_seek_gen();
         if let Some(ref tx) = self.decode_cmd_tx {
             self.seeking = true;

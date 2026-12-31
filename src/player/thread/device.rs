@@ -11,6 +11,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 
 #[cfg(target_os = "windows")]
+use super::bypass::{Bypass, BypassStart};
+#[cfg(target_os = "windows")]
 use crate::player::asio::host::AsioHandle;
 #[cfg(target_os = "windows")]
 use crate::player::wasapi::ExclusiveHandle;
@@ -76,6 +78,14 @@ struct Refused {
     /// The position heard before the teardown cleared a seek in flight, when no reported error
     /// answers that seek: TIDAL meets a requested open's error with a STOP, which settles it.
     unanswered_seek: Option<f64>,
+}
+
+/// What a switch to a bypass output cuts, for the track to come back as it was.
+#[cfg(target_os = "windows")]
+struct Interrupted {
+    position: Option<f64>,
+    was_playing: bool,
+    was_seeking: bool,
 }
 
 /// How a mode switch brings back the track it tears down.
@@ -243,14 +253,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return true;
         }
         // Where the release left it: a queued seek outranks this slot.
-        self.pending_resume_seek = if self.is_asio_mode {
-            self.last_asio_pos
-        } else {
-            self.last_exclusive_pos
-        };
-        let idle = super::bypass::BypassStart::NotEngaged;
-        let started = self.start_asio_playback(buffer.clone(), false) != idle
-            || self.start_exclusive_playback(buffer, false) != idle;
+        self.pending_resume_seek = self.last_bypass_position();
+        let started = self.start_bypass(buffer, false) != BypassStart::NotEngaged;
         if started {
             self.recommit_released_track();
             self.governor.buffer_progress().set_playback_active(true);
@@ -279,8 +283,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     fn reuse_in_shared(&mut self, position: Option<f64>, was_seeking: bool) {
         // Neither moves in shared output, and no load follows to clear them: a later Play would
         // start where the switch happened.
-        self.last_exclusive_pos = None;
-        self.last_asio_pos = None;
+        self.exclusive.last_pos = None;
+        self.asio.last_pos = None;
         let released = !self.has_track;
         let seek_to = self
             .take_user_seek_override()
@@ -326,15 +330,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// A switch whose backend thread the OS refused: the track comes back in shared output with
     /// both bypass flags down (one left up with no handle would route Play and the poll nowhere).
-    /// Not via `rearm_shared_after_asio_failure`, whose `last_asio_pos` is stale once ASIO was left.
+    /// Not via `rearm_shared`: it reads the position in the slot of `via`, which never opened here.
     #[cfg(target_os = "windows")]
-    fn rearm_shared_after_refused_backend(
-        &mut self,
-        backend: &str,
-        position: Option<f64>,
-        was_playing: bool,
-        was_seeking: bool,
-    ) {
+    fn rearm_shared_after_refused_backend(&mut self, via: Bypass, cut: Interrupted) {
+        let backend = via.tag();
         self.is_asio_mode = false;
         self.is_exclusive_mode = false;
         match self.switch_rearm(super::retained_track()) {
@@ -342,12 +341,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 crate::vprintln!(
                     "{backend} spawn failed; rebuilding shared on the retained buffer"
                 );
-                self.reuse_in_shared(position, was_seeking);
+                self.reuse_in_shared(cut.position, cut.was_seeking);
             }
             // The held bytes cannot serve: the track is loaded again, as the siblings do.
             SwitchRearm::Replay(retained) => {
                 crate::vprintln!("{backend} spawn failed; re-arming shared");
-                self.replay_switched_track(retained, position, was_playing);
+                self.replay_switched_track(retained, cut.position, cut.was_playing);
             }
             SwitchRearm::AwaitLoad => self.await_load_after_switch(),
         }
@@ -356,12 +355,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// Whether the current track is marked as one `mode` cannot play.
     #[cfg(target_os = "windows")]
     pub(super) fn skips_current_track(&self, mode: OutputMode) -> bool {
-        let marked = match mode {
-            OutputMode::Asio => &self.asio_skip_track,
-            OutputMode::Exclusive => &self.exclusive_skip_track,
-            OutputMode::Shared => return false,
-        };
-        self.current_track_id.is_some() && *marked == self.current_track_id
+        Bypass::of(mode).is_some_and(|via| {
+            self.current_track_id.is_some() && self.slot(via).skip_track == self.current_track_id
+        })
     }
 
     pub(super) fn handle_set_audio_device(&mut self, id: String, mode: OutputMode) {
@@ -457,44 +453,28 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // asio_skip_track) must not kill the live decoder with nothing re-armed: that
             // leaves silence with stale is_playing/mode flags. Keep the current backend
             // playing; the skip clears on the next different-track load.
-            match mode {
-                OutputMode::Asio if self.skips_current_track(mode) => {
-                    self.current_device_id = Some(id);
-                    // A rate rejection and the progress watchdog both set this flag, and each
-                    // logs its own reason where it decides: name the effect here, never a cause.
-                    crate::vprintln!(
-                        "[ASIO] skip: this track is marked to play shared; keeping the current output"
-                    );
-                    return;
-                }
-                OutputMode::Exclusive if self.skips_current_track(mode) => {
-                    self.current_device_id = Some(id);
-                    crate::vprintln!(
-                        "[WASAPI] skip: device can't do this track's format in exclusive; keeping the current output"
-                    );
-                    return;
-                }
-                OutputMode::Asio | OutputMode::Exclusive | OutputMode::Shared => {}
+            if let Some(via) = Bypass::of(mode)
+                && self.skips_current_track(mode)
+            {
+                self.current_device_id = Some(id);
+                // Several refusals set this mark, and each logs its own reason where it decides:
+                // name the effect here, never a cause.
+                crate::vprintln!(
+                    "{} skip: this track is marked to play shared; keeping the current output",
+                    via.tag()
+                );
+                return;
             }
             // Retire any live exclusive/asio reader before the new stream contends
             // for the same buffer.
-            super::retire_reader(
-                &mut self.exclusive_stream_cancel,
-                self.current_buffer.as_ref(),
-            );
-            super::retire_reader(&mut self.asio_stream_cancel, self.current_buffer.as_ref());
+            self.retire_bypass_reader(Bypass::Exclusive);
+            self.retire_bypass_reader(Bypass::Asio);
 
-            match mode {
-                OutputMode::Asio => return self.switch_to_asio(id, mode),
-                OutputMode::Exclusive => return self.switch_to_exclusive(id, mode),
-                OutputMode::Shared => {
-                    if self.is_exclusive_mode {
-                        return self.exclusive_to_shared(id);
-                    }
-                    if self.is_asio_mode {
-                        return self.asio_to_shared(id, mode);
-                    }
-                }
+            match (Bypass::of(mode), self.engaged()) {
+                (Some(Bypass::Asio), _) => return self.switch_to_asio(id),
+                (Some(Bypass::Exclusive), _) => return self.switch_to_exclusive(id),
+                (None, Some(left)) => return self.bypass_to_shared(left, id),
+                (None, None) => {}
             }
         }
 
@@ -503,48 +483,51 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         crate::vprintln!("[AUDIO] Switched to device: {}", id);
     }
 
-    /// Switch TO ASIO (radio: mutually exclusive with shared / WASAPI-exclusive).
+    /// Takes the current output down for a bypass one, and returns what that cuts.
     #[cfg(target_os = "windows")]
-    fn switch_to_asio(&mut self, id: String, mode: OutputMode) {
-        // Reaching here is a real shared/exclusive -> ASIO switch (the idempotent
-        // re-assert and the per-track skip both return before the readers are retired).
-        let was_playing = self.is_playing;
-        // Before stop_decode() clears it: a spawn refused below falls back to shared, which
-        // re-arms the seek this teardown cut.
-        let was_seeking = self.seeking;
-        // The owning backend's live position first: mid-switch the old mode flag is
-        // still true, and the cpal counter there reads a frozen shared offset.
-        // resume_store is the cold fallback, 200ms-sampled, unwritten past decoder EOF.
-        let position = self.live_position_secs().or_else(|| {
-            self.current_track_id
-                .as_deref()
-                .and_then(|tid| self.resume_store.get(tid))
-        });
+    fn leave_for_bypass(&mut self, via: Bypass) -> Interrupted {
+        // All read before stop_decode(), which clears the seek. The owning backend's live position
+        // first: mid-switch the old mode flag is still true, and the cpal counter there reads a
+        // frozen shared offset. resume_store is the cold fallback, unwritten past decoder EOF.
+        let cut = Interrupted {
+            position: self.live_position_secs().or_else(|| {
+                self.current_track_id
+                    .as_deref()
+                    .and_then(|tid| self.resume_store.get(tid))
+            }),
+            was_playing: self.is_playing,
+            was_seeking: self.seeking,
+        };
 
         // A mixer move still queued is the level the gain below starts from; taken while the
         // stream still says which endpoint the session is on.
         self.drain_session_events();
         self.stop_decode();
+        // A stale device-loss signal must not trigger a shared-cpal rebuild in a bypass mode.
         self.cpal_stream_error = None;
 
-        // ASIO bypasses the OS mixer: seed the shared digital gain from the
-        // app's own volume state (last_volume), NOT a live GetMasterVolume()
-        // query: a fresh session reports 1.0 regardless of the real level (MS
-        // docs), which would blast full scale. Matches JUCE/foobar/JRiver --
-        // exclusive/ASIO gain comes from app state, never a session read.
+        // Seed the digital gain from last_volume, never a live GetMasterVolume(): a fresh session
+        // reports 1.0 whatever the real level, which would blast full scale. Below 100% the gain
+        // breaks bit-perfect, the accepted price of a live slider.
         let gain = f32::from_bits(self.last_volume.load(Relaxed));
         self.exclusive_gain.store(f32::to_bits(gain), Relaxed);
-        crate::vprintln!("[VOLUME] asio gain seeded: {gain:.3}");
+        crate::vprintln!("[VOLUME] {} gain seeded: {gain:.3}", via.name());
         self.volume_sync = None;
         self.volume_rx = None;
+        cut
+    }
 
+    /// Switch TO ASIO (radio: mutually exclusive with shared / WASAPI-exclusive).
+    #[cfg(target_os = "windows")]
+    fn switch_to_asio(&mut self, id: String) {
+        let cut = self.leave_for_bypass(Bypass::Asio);
         // Radio: tear down a live exclusive handle, then (re)spawn the ASIO one.
         if let Some(old) = self.exclusive_handle.take() {
             old.shutdown();
         }
         self.is_exclusive_mode = false;
         if let Some(old) = self.asio_handle.take() {
-            return self.park_behind_asio_teardown(old, id, mode);
+            return self.park_behind_asio_teardown(old, id, OutputMode::Asio);
         }
         let Some(handle) = AsioHandle::spawn(
             self.exclusive_gain.clone(),
@@ -553,92 +536,21 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         ) else {
             // The user asked for this device by name: the refusal is theirs to see.
             (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::AsioInitFailed));
-            // The decoder and the cpal stream are already gone here: returning bare would
-            // leave `has_track`/`is_playing` naming a track with no backend, and nothing
-            // polls for that. Fall back like exclusive_to_shared and asio_to_shared.
-            return self.rearm_shared_after_refused_backend(
-                "[ASIO]",
-                position,
-                was_playing,
-                was_seeking,
-            );
+            return self.rearm_shared_after_refused_backend(Bypass::Asio, cut);
         };
         self.is_asio_mode = true;
-        // Drop any stale release timer from a prior ASIO session; a fresh
-        // engagement can't fire it and shut down the handle we just spawned.
-        self.asio_release_at = None;
         self.asio_handle = Some(handle);
-        self.current_device_id = Some(id.clone());
-
-        // A reusable buffer feeds the ASIO decoder directly: no re-download, network or not.
-        // No new load: clear the load bookkeeping.
-        match self.switch_rearm(super::retained_track()) {
-            SwitchRearm::Reuse(buffer) => {
-                self.loading_gen = None;
-                self.pending_play = None;
-                crate::vprintln!("[AUDIO] Switched to ASIO output (retained buffer)");
-                // The seek queued while the old device was released is still pending,
-                // and this spawn is its last reader: nothing downstream looks at it.
-                let seek_to = self.take_user_seek_override().or(position);
-                // A refused decoder ends the track itself: nothing is left to rebuild here.
-                self.spawn_asio_decoder(buffer, seek_to, !was_playing);
-                self.recommit_released_track();
-            }
-            // A fresh load, which handle_load routes to ASIO: is_asio_mode is set.
-            SwitchRearm::Replay(retained) => {
-                crate::vprintln!("[AUDIO] Switched to ASIO output");
-                self.replay_switched_track(retained, position, was_playing);
-            }
-            SwitchRearm::AwaitLoad => {
-                crate::vprintln!("[AUDIO] Switched to ASIO output");
-                self.await_load_after_switch();
-            }
-        }
+        self.resume_in_bypass(Bypass::Asio, id, cut);
     }
 
     #[cfg(target_os = "windows")]
-    fn switch_to_exclusive(&mut self, id: String, mode: OutputMode) {
-        // (The per-track format skip returns in apply_device_switch, before the readers
-        // are retired.)
-        // The owning backend's live position first: an ASIO-to-exclusive switch runs
-        // with is_asio_mode still true; the cpal counter would be a frozen shared
-        // offset. resume_store is the cold fallback. Carried on the ReplayRequest
-        // below (or the retained-buffer reuse), applied at the exclusive spawn.
-        let was_playing = self.is_playing;
-        // Before stop_decode() clears it: a spawn refused below falls back to shared, which
-        // re-arms the seek this teardown cut.
-        let was_seeking = self.seeking;
-        let position = self.live_position_secs().or_else(|| {
-            self.current_track_id
-                .as_deref()
-                .and_then(|tid| self.resume_store.get(tid))
-        });
-
-        // A mixer move still queued is the level the gain below starts from; taken while the
-        // stream still says which endpoint the session is on.
-        self.drain_session_events();
-        self.stop_decode();
-        // Drop the shared-stream error flag: a stale device-loss signal must not
-        // trigger a shared-cpal rebuild while we are in exclusive mode.
-        self.cpal_stream_error = None;
-
-        // Exclusive bypasses the OS mixer: seed the render's digital gain
-        // from the app's own volume state (last_volume), NOT a live
-        // GetMasterVolume() query: a fresh session reports 1.0 regardless of
-        // the real level (MS docs), which would blast full scale. Breaks
-        // bit-perfect <100%, an accepted tradeoff for a live slider.
-        let gain = f32::from_bits(self.last_volume.load(Relaxed));
-        self.exclusive_gain.store(f32::to_bits(gain), Relaxed);
-        crate::vprintln!("[VOLUME] exclusive gain seeded: {gain:.3}");
-
-        self.volume_sync = None;
-        self.volume_rx = None;
-
+    fn switch_to_exclusive(&mut self, id: String) {
+        let cut = self.leave_for_bypass(Bypass::Exclusive);
         // Radio: tear down a live ASIO handle first. Its teardown is
         // driver-timed and holds the KS claim the exclusive open needs:
         // park the switch, the poll re-dispatches it once drained.
         if let Some(old) = self.asio_handle.take() {
-            return self.park_behind_asio_teardown(old, id, mode);
+            return self.park_behind_asio_teardown(old, id, OutputMode::Exclusive);
         }
         self.is_asio_mode = false;
         if let Some(old) = self.exclusive_handle.take() {
@@ -652,111 +564,75 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // Not `ExclusiveModeNotAllowed`: the device was never asked, and that kind rewrites
             // the page's mode. With the pipeline gone, the track comes back shared.
             (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::Unknown));
-            return self.rearm_shared_after_refused_backend(
-                "[WASAPI]",
-                position,
-                was_playing,
-                was_seeking,
-            );
+            return self.rearm_shared_after_refused_backend(Bypass::Exclusive, cut);
         };
         self.is_exclusive_mode = true;
-        // Drop any stale release timer from a prior exclusive session; a fresh
-        // engagement can't fire it and release the device we just acquired.
-        self.exclusive_release_at = None;
         self.exclusive_handle = Some(handle);
-        self.current_device_id = Some(id.clone());
+        self.resume_in_bypass(Bypass::Exclusive, id, cut);
+    }
 
-        // A reusable buffer feeds the exclusive decoder directly: no re-download, network or not.
+    /// Brings the track back on the backend just spawned.
+    #[cfg(target_os = "windows")]
+    fn resume_in_bypass(&mut self, via: Bypass, id: String, cut: Interrupted) {
+        // A stale release timer from a prior session must not hand back the device just taken.
+        self.slot_mut(via).release_at = None;
+        crate::vprintln!("[AUDIO] Switched to {} output: {id}", via.name());
+        self.current_device_id = Some(id);
+
         match self.switch_rearm(super::retained_track()) {
+            // A reusable buffer feeds the decoder directly: no re-download, network or not. No new
+            // load: clear the load bookkeeping.
             SwitchRearm::Reuse(buffer) => {
                 self.loading_gen = None;
                 self.pending_play = None;
                 self.seeking = false;
                 self.seek_target = None;
-                crate::vprintln!(
-                    "[AUDIO] Switched to exclusive WASAPI (retained buffer): {}",
-                    id
-                );
-                // Same as in switch_to_asio: this spawn is the last reader of a seek
-                // queued while the old device was released.
-                let seek_to = self.take_user_seek_override().or(position);
+                // The seek queued while the old device was released is still pending,
+                // and this spawn is its last reader: nothing downstream looks at it.
+                let seek_to = self.take_user_seek_override().or(cut.position);
                 // A refused decoder ends the track itself: nothing is left to rebuild here.
-                self.spawn_exclusive_decoder(buffer, seek_to, !was_playing);
+                self.spawn_bypass_decoder(via, buffer, seek_to, !cut.was_playing);
                 self.recommit_released_track();
             }
-            // A fresh load, which handle_load routes to exclusive: is_exclusive_mode is set.
+            // A fresh load, which handle_load routes to the output engaged.
             SwitchRearm::Replay(retained) => {
-                crate::vprintln!("[AUDIO] Switched to exclusive WASAPI: {}", id);
-                self.replay_switched_track(retained, position, was_playing);
+                self.replay_switched_track(retained, cut.position, cut.was_playing);
             }
-            SwitchRearm::AwaitLoad => {
-                crate::vprintln!("[AUDIO] Switched to exclusive WASAPI: {}", id);
-                self.await_load_after_switch();
-            }
+            SwitchRearm::AwaitLoad => self.await_load_after_switch(),
         }
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn exclusive_to_shared(&mut self, id: String) {
-        if let Some(old) = self.exclusive_handle.take() {
-            old.shutdown();
+    pub(super) fn bypass_to_shared(&mut self, via: Bypass, id: String) {
+        match via {
+            Bypass::Exclusive => {
+                if let Some(old) = self.exclusive_handle.take() {
+                    old.shutdown();
+                }
+                self.is_exclusive_mode = false;
+            }
+            Bypass::Asio => {
+                if let Some(old) = self.asio_handle.take() {
+                    return self.park_behind_asio_teardown(old, id, OutputMode::Shared);
+                }
+                self.is_asio_mode = false;
+            }
         }
-        self.is_exclusive_mode = false;
         self.current_device_id = Some(id);
+        crate::vprintln!("[AUDIO] Switched back to shared mode (from {})", via.name());
 
         // This position is the held buffer's: a reuse takes it as it is, and a replay checks it
         // first. The source is CURRENT_TRACK's: a polled Stopped may have nulled current_track_id.
-        let position = self.last_exclusive_pos;
-        let retained = super::retained_track();
-
-        // Reuse the retained buffer where it can serve: rebuild the shared pipeline on it
-        // in place (the device-switch path), no network re-download. A seek the exclusive
-        // handle never acked is re-armed there, and the rebuilt decoder's ack settles it.
+        let position = self.slot(via).last_pos;
         let was_playing = self.is_playing;
-        match self.switch_rearm(retained) {
-            SwitchRearm::Reuse(_) => {
-                crate::vprintln!("[AUDIO] Switched back to shared mode (retained buffer)");
-                self.reuse_in_shared(position, self.seeking);
-            }
+        match self.switch_rearm(super::retained_track()) {
+            // Rebuilt in place on the held bytes. A seek the backend never acked is re-armed
+            // there, and the rebuilt decoder's ack settles it.
+            SwitchRearm::Reuse(_) => self.reuse_in_shared(position, self.seeking),
             SwitchRearm::Replay(retained) => {
-                crate::vprintln!("[AUDIO] Switched back to shared mode");
                 self.replay_switched_track(retained, position, was_playing);
             }
-            SwitchRearm::AwaitLoad => {
-                crate::vprintln!("[AUDIO] Switched back to shared mode");
-                self.await_load_after_switch();
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(super) fn asio_to_shared(&mut self, id: String, mode: OutputMode) {
-        if let Some(old) = self.asio_handle.take() {
-            return self.park_behind_asio_teardown(old, id, mode);
-        }
-        self.is_asio_mode = false;
-        self.current_device_id = Some(id);
-
-        // As in `exclusive_to_shared`.
-        let position = self.last_asio_pos;
-        let retained = super::retained_track();
-
-        let was_playing = self.is_playing;
-        match self.switch_rearm(retained) {
-            SwitchRearm::Reuse(_) => {
-                crate::vprintln!(
-                    "[AUDIO] Switched back to shared mode (from ASIO, retained buffer)"
-                );
-                self.reuse_in_shared(position, self.seeking);
-            }
-            SwitchRearm::Replay(retained) => {
-                crate::vprintln!("[AUDIO] Switched back to shared mode (from ASIO)");
-                self.replay_switched_track(retained, position, was_playing);
-            }
-            SwitchRearm::AwaitLoad => {
-                crate::vprintln!("[AUDIO] Switched back to shared mode (from ASIO)");
-                self.await_load_after_switch();
-            }
+            SwitchRearm::AwaitLoad => self.await_load_after_switch(),
         }
     }
 
@@ -764,9 +640,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     #[cfg(target_os = "windows")]
     fn park_behind_asio_teardown(&mut self, old: AsioHandle, id: String, mode: OutputMode) {
         // The switch supersedes any pending idle release.
-        self.asio_release_at = None;
-        // apply_device_switch retired this reader; a send would queue for nobody.
-        self.asio_seek_tx = None;
+        self.asio.release_at = None;
         // Left armed through an unbounded drain, the watchdog ejects the track.
         self.asio_watchdog_at = None;
         // No device is left to play on until the parked switch opens one.

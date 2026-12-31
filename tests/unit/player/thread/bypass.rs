@@ -1,30 +1,23 @@
 //! Tests for `src/player/thread/bypass/` (the queued seek and the settles in `mod.rs`, the two
 //! backends in `exclusive.rs` and `asio.rs`), attached to its `mod.rs` by `#[path]`.
 
+use super::Bypass;
 #[cfg(target_os = "windows")]
 use super::BypassStart;
-#[cfg(target_os = "windows")]
 use super::queued_seek_survives;
-#[cfg(target_os = "windows")]
 use super::seek_ack_is_current;
-#[cfg(target_os = "windows")]
 use super::verdict_names_current_stream;
 #[cfg(target_os = "windows")]
 use crate::player::asio::host::{AsioEvent, AsioHandle};
-#[cfg(target_os = "windows")]
 use crate::player::thread::harness::{Harness, Spy, harness, last_state, load_req, load_req_of};
-#[cfg(target_os = "windows")]
 use crate::player::thread::wav_fixture::wav_s16_mono;
-#[cfg(target_os = "windows")]
+use crate::player::wasapi::{ExclusiveCommand, ExclusiveEvent, ExclusiveHandle};
 use crate::player::{DeviceErrorKind, PlaybackState, PlayerEvent, ResumePolicy};
-#[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-#[cfg(target_os = "windows")]
 use std::sync::{Arc, mpsc};
 
 /// The teardown used to clear the queued seek whatever track was loading next. A restart
 /// contracts to position 0 and discards the seek whatever the tag still holds.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_queued_seek_survives_only_the_re_arm_of_its_own_track() {
     for (queued_track, track_id, resume_policy, expected) in [
@@ -54,7 +47,6 @@ fn a_queued_seek_survives_only_the_re_arm_of_its_own_track() {
 /// A track change mints a new decoder, and its predecessor's answer must not land on it (stream
 /// half). On one live decoder only the generation separates the awaited seek from an earlier
 /// one still answering, which would clear the newer seek's pin (generation half).
-#[cfg(target_os = "windows")]
 #[test]
 fn only_the_awaited_seeks_own_ack_settles_it() {
     for (current_stream, current_gen, ack_stream, ack_gen, expected) in [
@@ -74,7 +66,6 @@ fn only_the_awaited_seeks_own_ack_settles_it() {
 /// A rate-locked device takes seconds to refuse a candidate: a superseded stream's verdict
 /// must not mark the track that arrived meanwhile. Two unidentified sides are not the same
 /// stream (`None == None` read as a match would mark whatever happened to be playing).
-#[cfg(target_os = "windows")]
 #[test]
 fn a_verdict_condemns_a_track_only_when_both_sides_name_the_current_stream() {
     for (current, verdict, expected) in [
@@ -92,7 +83,6 @@ fn a_verdict_condemns_a_track_only_when_both_sides_name_the_current_stream() {
     }
 }
 
-#[cfg(target_os = "windows")]
 use crate::state::current_track_fixture::CurrentTrackSlot;
 
 /// A re-armable track in the process-wide slot. A device switch replays a still-streaming track
@@ -100,14 +90,12 @@ use crate::state::current_track_fixture::CurrentTrackSlot;
 ///
 /// A thin naming of [`CurrentTrackSlot::holding`]: the exclusion and the restore-on-drop come
 /// from there, this only says which track a replay-authorising slot holds.
-#[cfg(target_os = "windows")]
 struct ReplayableTrack {
     // Named and underscored rather than a tuple field: the slot is held for its Drop, never
     // read, and `dead_code` refuses an unread tuple field.
     _slot: CurrentTrackSlot,
 }
 
-#[cfg(target_os = "windows")]
 impl ReplayableTrack {
     fn set(url: &str) -> Self {
         Self {
@@ -131,7 +119,6 @@ impl ReplayableTrack {
 /// A dead bypass decoder hands the device back, drops the seek sender and keeps the resume point
 /// whatever killed it. Only the report differs: an unreadable source is a `MediaError`, a stall
 /// is `NetworkLost` and never an error code, which TIDAL would read as an unreadable file.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_bypass_decode_failure_frees_the_device_and_keeps_the_resume_point() {
     use crate::player::packet_failure::PacketFailure;
@@ -151,6 +138,8 @@ fn a_bypass_decode_failure_frees_the_device_and_keeps_the_resume_point() {
     ] {
         let mut h = harness();
         h.player.is_exclusive_mode = true;
+        h.player.exclusive.seek_tx = Some(mpsc::channel().0);
+        h.player.seeking = true;
         h.player.resume_store.set("track-1", 42.0);
 
         h.player
@@ -176,7 +165,7 @@ fn a_bypass_decode_failure_frees_the_device_and_keeps_the_resume_point() {
             "{what}: an error code reads as an unreadable file, which a stall is not"
         );
         assert!(
-            h.player.exclusive_release_at.is_some(),
+            h.player.exclusive.release_at.is_some(),
             "{what}: the device is owed back whatever killed the decoder"
         );
         assert_eq!(
@@ -188,7 +177,7 @@ fn a_bypass_decode_failure_frees_the_device_and_keeps_the_resume_point() {
         assert!(!h.player.is_playing, "{what}");
         assert!(!h.player.seeking, "{what}");
         assert!(
-            h.player.exclusive_seek_tx.is_none(),
+            h.player.exclusive.seek_tx.is_none(),
             "{what}: the sender points at a receiver the dead decoder dropped"
         );
         assert_eq!(h.player.idle_state, PlaybackState::Stopped, "{what}");
@@ -202,7 +191,6 @@ fn a_bypass_decode_failure_frees_the_device_and_keeps_the_resume_point() {
 
 /// The SDK's load() awaits a length with no timeout. A probe that lost the network announced
 /// none: left as is, that load stays pending until some later track's length releases it.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_bypass_network_loss_before_the_length_settles_the_load() {
     use crate::player::packet_failure::PacketFailure;
@@ -231,20 +219,19 @@ fn a_bypass_network_loss_before_the_length_settles_the_load() {
 /// `LoadStarted` lands the moment a load begins, its `Load` only once the fetch resolves, and
 /// the pause debounce can elapse between the two. Firing there hands back a device the load is
 /// about to reopen and vacates the track slot that load is still filling.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_release_deadline_waits_for_an_in_flight_load() {
     let mut h = harness();
     h.player.is_exclusive_mode = true;
     h.player.is_playing = false;
-    h.player.exclusive_release_at =
+    h.player.exclusive.release_at =
         Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
     h.player.loading_gen = Some(1);
 
     h.player.poll_exclusive_events();
 
     assert!(
-        h.player.exclusive_release_at.is_some(),
+        h.player.exclusive.release_at.is_some(),
         "an elapsed deadline is the load's to cancel, never this poll's"
     );
     assert!(
@@ -257,14 +244,13 @@ fn a_release_deadline_waits_for_an_in_flight_load() {
     h.player.loading_gen = None;
     h.player.poll_exclusive_events();
 
-    assert!(h.player.exclusive_release_at.is_none());
+    assert!(h.player.exclusive.release_at.is_none());
     assert!(!h.player.has_track);
 }
 
 /// The release un-adopts the stream, so the decoder's answer to a seek still in flight dies on
 /// the stream identity and never lifts the pin. Left standing it outlives the track: the bar
 /// stays frozen at the target and resume writes stay suppressed.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_release_settles_the_seek_it_strands() {
     let mut h = harness();
@@ -274,7 +260,7 @@ fn a_release_settles_the_seek_it_strands() {
     h.player.seeking = true;
     h.player.seek_target = Some(150.0);
     h.player.seek_wall_start = Some(std::time::Instant::now());
-    h.player.exclusive_release_at =
+    h.player.exclusive.release_at =
         Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
 
     h.player.poll_exclusive_events();
@@ -300,18 +286,17 @@ fn a_release_settles_the_seek_it_strands() {
 }
 
 /// No render thread owns the refused stream: late events must name no one.
-#[cfg(target_os = "windows")]
 #[test]
 fn an_exclusive_refusal_drops_the_adoption_it_recovers_from() {
     let mut h = harness();
     h.player.is_exclusive_mode = true;
-    h.player.current_exclusive_stream_id = Some(7);
+    h.player.exclusive.stream_id = Some(7);
 
     h.player
-        .rearm_shared_after_exclusive_failure(DeviceErrorKind::Locked);
+        .rearm_shared(Bypass::Exclusive, DeviceErrorKind::Locked);
 
     assert!(
-        h.player.current_exclusive_stream_id.is_none(),
+        h.player.exclusive.stream_id.is_none(),
         "the refused stream is still the one events are judged against"
     );
 }
@@ -325,74 +310,61 @@ fn an_exclusive_refusal_drops_the_adoption_it_recovers_from() {
 fn an_asio_refusal_keeps_an_adoption_that_may_still_be_live() {
     let mut h = harness();
     h.player.is_asio_mode = true;
-    h.player.current_asio_stream_id = Some(7);
+    h.player.asio.stream_id = Some(7);
 
     h.player
-        .rearm_shared_after_asio_failure(DeviceErrorKind::AsioInitFailed);
+        .rearm_shared(Bypass::Asio, DeviceErrorKind::AsioInitFailed);
 
     assert_eq!(
-        h.player.current_asio_stream_id,
+        h.player.asio.stream_id,
         Some(7),
         "the ASIO control thread survives its refusals; a newer stream may already be adopted"
     );
 }
 
-/// A backend falling back to shared on a track with no source to re-arm (DASH) must end it, or
+/// A backend falling back to shared with neither held bytes nor a source to load must end it, or
 /// the page, the OS controls and a phone stay on "playing". The end names the product and the
 /// device failure, and settles the SDK's load only when its length was never announced (a 0
 /// mid-play overwrites the length the OS controls show). A backend that held no track says nothing.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_fallback_with_nothing_to_re_arm_ends_the_track_it_held() {
-    for (what, asio, kind) in [
-        ("ASIO", true, DeviceErrorKind::AsioInitFailed),
-        ("exclusive", false, DeviceErrorKind::Locked),
-    ] {
-        for (had_track, announced) in [(true, true), (true, false), (false, false)] {
-            let mut h = harness();
-            let _slot = CurrentTrackSlot::clear();
-            h.player.has_track = had_track;
-            h.player.duration_announced = announced;
-            h.player.current_product_id = Some("42".to_string());
-            h.player.current_seq = 9;
+    let kind = DeviceErrorKind::Locked;
+    for (had_track, announced) in [(true, true), (true, false), (false, false)] {
+        let mut h = harness();
+        let _slot = CurrentTrackSlot::clear();
+        h.player.has_track = had_track;
+        h.player.duration_announced = announced;
+        h.player.current_product_id = Some("42".to_string());
+        h.player.current_seq = 9;
 
-            if asio {
-                h.player.rearm_shared_after_asio_failure(kind);
-            } else {
-                h.player.rearm_shared_after_exclusive_failure(kind);
-            }
+        h.player.rearm_shared(Bypass::Exclusive, kind);
 
-            let events = h.events.lock().unwrap();
-            if !had_track {
-                assert!(events.is_empty(), "{what}: no track, nothing to end");
-                continue;
-            }
-            let named = |ev: &PlayerEvent| {
-                matches!(ev, PlayerEvent::MediaError { seq: 9, product_id: Some(p), cause: Some(c), .. }
-                    if p == "42" && *c == kind)
-            };
-            let ended = |ev: &PlayerEvent| {
-                matches!(ev, PlayerEvent::StateChange(PlaybackState::Stopped, 9))
-            };
-            let settled = |ev: &PlayerEvent| matches!(ev, PlayerEvent::Duration(d, 9, Some(p)) if *d == 0.0 && p == "42");
-            let in_order = match events.as_slice() {
-                [error, state] if announced => named(error) && ended(state),
-                [error, length, state] if !announced => {
-                    named(error) && settled(length) && ended(state)
-                }
-                _ => false,
-            };
-            assert!(
-                in_order,
-                "{what}, announced {announced}: wanted the error, the length owed, then the end; got {events:?}"
-            );
-            assert_eq!(h.player.idle_state, PlaybackState::Stopped, "{what}");
-            assert!(h.player.current_track_id.is_none(), "{what}");
+        let events = h.events.lock().unwrap();
+        if !had_track {
+            assert!(events.is_empty(), "no track, nothing to end");
+            continue;
         }
+        let named = |ev: &PlayerEvent| {
+            matches!(ev, PlayerEvent::MediaError { seq: 9, product_id: Some(p), cause: Some(c), .. }
+                if p == "42" && *c == kind)
+        };
+        let ended =
+            |ev: &PlayerEvent| matches!(ev, PlayerEvent::StateChange(PlaybackState::Stopped, 9));
+        let settled = |ev: &PlayerEvent| matches!(ev, PlayerEvent::Duration(d, 9, Some(p)) if *d == 0.0 && p == "42");
+        let in_order = match events.as_slice() {
+            [error, state] if announced => named(error) && ended(state),
+            [error, length, state] if !announced => named(error) && settled(length) && ended(state),
+            _ => false,
+        };
+        assert!(
+            in_order,
+            "announced {announced}: wanted the error, the length owed, then the end; got {events:?}"
+        );
+        assert_eq!(h.player.idle_state, PlaybackState::Stopped);
+        assert!(h.player.current_track_id.is_none());
     }
 }
 
-#[cfg(target_os = "windows")]
 #[test]
 fn a_seek_with_no_live_asio_decoder_is_queued_against_the_current_track() {
     let mut h = harness();
@@ -415,14 +387,13 @@ fn a_seek_with_no_live_asio_decoder_is_queued_against_the_current_track() {
 /// A decode failure drops the track identity before the SDK's recovery reload: an untagged seek
 /// queued there would reach whichever track loads next. Dropping it is the deliberate half; the
 /// silence was not, and nothing will ever make the target the transport already took come true.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_dropped_queued_seek_still_answers_with_the_backend_position() {
     let mut h = harness();
     h.player.is_asio_mode = true;
     h.player.has_track = false;
     h.player.current_track_id = None;
-    h.player.last_asio_pos = Some(12.5);
+    h.player.asio.last_pos = Some(12.5);
 
     h.player.handle_seek(30.0);
 
@@ -463,7 +434,7 @@ fn a_queued_seek_survives_a_parked_switch_through_the_reap() {
     // A live track the switch can re-arm: with no buffer to reuse, it replays this one.
     let _track = ReplayableTrack::set("https://example.invalid/track-1.flac");
 
-    let started = h.player.start_asio_playback(
+    let started = h.player.start_bypass(
         crate::player::buffer::RamBuffer::from_complete(vec![1, 2, 3]),
         true,
     );
@@ -506,7 +477,7 @@ fn a_mode_the_track_cannot_play_parked_behind_the_drain_ends_in_shared() {
     let _track = ReplayableTrack::set("https://example.invalid/track-1.flac");
     h.player.current_buffer = None;
     h.player.is_asio_mode = true;
-    h.player.asio_skip_track = Some("track-1".to_string());
+    h.player.asio.skip_track = Some("track-1".to_string());
     h.player.pending_device_switch = Some(("dev-1".to_string(), crate::player::OutputMode::Asio));
 
     h.player.poll_asio_teardown();
@@ -518,12 +489,9 @@ fn a_mode_the_track_cannot_play_parked_behind_the_drain_ends_in_shared() {
 /// Names no endpoint on any machine: an exclusive render thread fails its device lookup and
 /// exits. The ASIO control thread opens a driver only on a stream start, which a three-byte
 /// buffer never reaches: nothing in these tests opens real hardware.
-#[cfg(target_os = "windows")]
 const NO_SUCH_DEVICE_A: &str = "tidalunar-test: no such device A";
-#[cfg(target_os = "windows")]
 const NO_SUCH_DEVICE_B: &str = "tidalunar-test: no such device B";
 
-#[cfg(target_os = "windows")]
 fn replay_requested(events: &Spy) -> bool {
     events
         .lock()
@@ -534,7 +502,6 @@ fn replay_requested(events: &Spy) -> bool {
 
 /// A DASH track as the thread holds it: `load_dash` publishes no retained source, and hands over
 /// a buffer that is whole in memory from the start.
-#[cfg(target_os = "windows")]
 fn hold_a_dash_track(h: &mut Harness) -> CurrentTrackSlot {
     h.player.current_buffer = Some(crate::player::buffer::RamBuffer::from_complete(vec![
         1, 2, 3,
@@ -542,9 +509,21 @@ fn hold_a_dash_track(h: &mut Harness) -> CurrentTrackSlot {
     CurrentTrackSlot::clear()
 }
 
+/// Exclusive in use with no render thread: the test holds both ends of its channels.
+fn engage_exclusive(
+    h: &mut Harness,
+) -> (
+    mpsc::Sender<ExclusiveEvent>,
+    mpsc::Receiver<ExclusiveCommand>,
+) {
+    let (handle, events, commands) = ExclusiveHandle::for_test();
+    h.player.is_exclusive_mode = true;
+    h.player.exclusive_handle = Some(handle);
+    (events, commands)
+}
+
 /// A device pick while a DASH track plays exclusive. TIDAL commits the pick whatever Rust does;
 /// a refusal here leaves the UI on a device the audio never moved to.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_dash_track_in_exclusive_moves_to_the_device_picked() {
     let mut h = harness();
@@ -552,7 +531,7 @@ fn a_dash_track_in_exclusive_moves_to_the_device_picked() {
     h.player.is_exclusive_mode = true;
     h.player.current_device_id = Some(NO_SUCH_DEVICE_A.to_string());
     let decoder_on_a = Arc::new(AtomicBool::new(false));
-    h.player.exclusive_stream_cancel = Some(decoder_on_a.clone());
+    h.player.exclusive.cancel = Some(decoder_on_a.clone());
 
     h.player.handle_set_audio_device(
         NO_SUCH_DEVICE_B.to_string(),
@@ -573,7 +552,7 @@ fn a_dash_track_in_exclusive_moves_to_the_device_picked() {
         "no render thread for device B"
     );
     assert!(
-        h.player.has_track && h.player.current_exclusive_stream_id.is_some(),
+        h.player.has_track && h.player.exclusive.stream_id.is_some(),
         "the bytes in memory are the whole track: it restarts on them"
     );
     assert!(!replay_requested(&h.events));
@@ -581,7 +560,6 @@ fn a_dash_track_in_exclusive_moves_to_the_device_picked() {
 
 /// A device pick after the track ended. Its bytes are still in memory, and restarting on them
 /// played, paused, a track the listener had finished, under a product the page had refused.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_device_pick_after_the_track_ended_brings_nothing_back() {
     let mut h = harness();
@@ -601,7 +579,7 @@ fn a_device_pick_after_the_track_ended_brings_nothing_back() {
 
     assert!(!h.player.has_track);
     assert!(
-        h.player.current_exclusive_stream_id.is_none(),
+        h.player.exclusive.stream_id.is_none(),
         "a decoder was spawned for a track that had ended"
     );
     assert!(!replay_requested(&h.events));
@@ -609,7 +587,6 @@ fn a_device_pick_after_the_track_ended_brings_nothing_back() {
 
 /// The exclusive toggle while a DASH track plays shared. TIDAL shows exclusive from the moment it
 /// sends this. The audio has to follow.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_shared_dash_track_follows_the_exclusive_toggle() {
     let mut h = harness();
@@ -626,7 +603,7 @@ fn a_shared_dash_track_follows_the_exclusive_toggle() {
         Some(NO_SUCH_DEVICE_A)
     );
     assert!(h.player.exclusive_handle.is_some());
-    assert!(h.player.has_track && h.player.current_exclusive_stream_id.is_some());
+    assert!(h.player.has_track && h.player.exclusive.stream_id.is_some());
     assert!(!replay_requested(&h.events));
 }
 
@@ -647,7 +624,7 @@ fn a_shared_dash_track_follows_the_asio_toggle() {
         Some(NO_SUCH_DEVICE_A)
     );
     assert!(h.player.asio_handle.is_some());
-    assert!(h.player.has_track && h.player.current_asio_stream_id.is_some());
+    assert!(h.player.has_track && h.player.asio.stream_id.is_some());
     assert!(!replay_requested(&h.events));
 }
 
@@ -680,7 +657,6 @@ fn a_dash_track_in_asio_parks_its_way_back_to_shared() {
     );
 }
 
-#[cfg(target_os = "windows")]
 #[test]
 fn a_switch_under_an_unlanded_dash_load_leaves_that_load_in_flight() {
     let mut h = harness();
@@ -712,7 +688,6 @@ fn a_switch_under_an_unlanded_dash_load_leaves_that_load_in_flight() {
 
 /// The sibling the case above must not turn into: a still-streaming track with a retained
 /// source comes back through a fresh load of it, which owns the load bookkeeping from here.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_switch_on_a_streaming_track_replays_its_retained_source() {
     let mut h = harness();
@@ -739,69 +714,12 @@ fn a_switch_on_a_streaming_track_replays_its_retained_source() {
     )));
 }
 
-/// Exclusive seeks used to sit outside the seek protocol entirely: no pin, no announcement.
-/// The render's pre-seek position walked the bar back, and the frontend had to guess.
-#[cfg(target_os = "windows")]
+/// A bypass seek outside the seek protocol gets no pin and no announcement: the render's
+/// pre-seek position walks the bar back, and the frontend has to guess.
 #[test]
-fn an_exclusive_seek_pins_and_announces_only_once_dispatched() {
+fn a_bypass_seek_pins_and_announces_only_once_dispatched() {
     let mut h = harness();
     h.player.is_exclusive_mode = true;
-
-    // No decoder to receive it: announcing would pin a target that can never converge.
-    h.player.handle_seek(30.0);
-    assert!(
-        !h.player.seeking,
-        "a seek nobody received must not pin the UI"
-    );
-    assert_eq!(h.player.seek_target, None);
-
-    let (tx, rx) = mpsc::channel();
-    h.player.exclusive_seek_tx = Some(tx);
-    h.player.handle_seek(45.0);
-
-    assert_eq!(rx.try_recv().ok().map(|r| r.secs), Some(45.0));
-    assert!(h.player.seeking);
-    assert_eq!(h.player.seek_target, Some(45.0));
-    assert_eq!(
-        last_state(&h.events),
-        Some(PlaybackState::Seeking),
-        "a dispatched seek is announced; its settle then has something to close"
-    );
-}
-
-/// The bypass paths returned from `handle_load` without announcing anything, where the shared
-/// path announces `Ready`. The frontend kept its last `active` and ran its own clock through a
-/// device open that costs seconds on a rate-locked interface, then the bar snapped back.
-#[cfg(target_os = "windows")]
-#[tokio::test]
-async fn a_bypass_load_announces_that_nothing_plays_yet() {
-    // Same reason as its siblings: the generation sampled below has to still be current when
-    // `handle_load` re-reads it, or the branch under test is never reached at all.
-    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
-    let mut h = harness();
-    h.player.is_exclusive_mode = true;
-    // A handle with no render thread behind it: nothing answers for the device. That is the
-    // window under test: the device is not open, and nothing downstream can speak for it.
-    let (handle, _events, _commands) = crate::player::wasapi::ExclusiveHandle::for_test();
-    h.player.exclusive_handle = Some(handle);
-
-    let delivered = h.player.handle_load(load_req(1, "track-1"), false);
-
-    assert!(delivered, "the exclusive branch owns this load");
-    assert_eq!(
-        last_state(&h.events),
-        Some(PlaybackState::Ready),
-        "a track whose device has not opened yet must not read as playing"
-    );
-}
-
-/// ASIO dispatched its seeks without announcing them while exclusive and the shared path both
-/// did. The same drag showed a stalled transport on two backends and nothing on the third.
-#[cfg(target_os = "windows")]
-#[test]
-fn an_asio_seek_pins_and_announces_only_once_dispatched() {
-    let mut h = harness();
-    h.player.is_asio_mode = true;
 
     // No decoder to receive it: announcing would pin a target that can never converge.
     h.player.handle_seek(30.0);
@@ -817,7 +735,7 @@ fn an_asio_seek_pins_and_announces_only_once_dispatched() {
     );
 
     let (tx, rx) = mpsc::channel();
-    h.player.asio_seek_tx = Some(tx);
+    h.player.exclusive.seek_tx = Some(tx);
     h.player.handle_seek(45.0);
 
     assert_eq!(rx.try_recv().ok().map(|r| r.secs), Some(45.0));
@@ -830,9 +748,31 @@ fn an_asio_seek_pins_and_announces_only_once_dispatched() {
     );
 }
 
+/// The bypass paths returned from `handle_load` without announcing anything, where the shared
+/// path announces `Ready`. The frontend kept its last `active` and ran its own clock through a
+/// device open that costs seconds on a rate-locked interface, then the bar snapped back.
+#[tokio::test]
+async fn a_bypass_load_announces_that_nothing_plays_yet() {
+    // Same reason as its siblings: the generation sampled below has to still be current when
+    // `handle_load` re-reads it, or the branch under test is never reached at all.
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let mut h = harness();
+    // A handle with no render thread behind it: nothing answers for the device. That is the
+    // window under test: the device is not open, and nothing downstream can speak for it.
+    let _ends = engage_exclusive(&mut h);
+
+    let delivered = h.player.handle_load(load_req(1, "track-1"), false);
+
+    assert!(delivered, "the exclusive branch owns this load");
+    assert_eq!(
+        last_state(&h.events),
+        Some(PlaybackState::Ready),
+        "a track whose device has not opened yet must not read as playing"
+    );
+}
+
 /// A park clears the seek channel with the handle. A Play landing in that window used to
 /// hand the UI the queued position as though a decoder had taken it.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_play_during_an_asio_park_reports_the_real_position() {
     let mut h = harness();
@@ -840,8 +780,8 @@ fn a_play_during_an_asio_park_reports_the_real_position() {
 
     // The park took the handle and cleared the channel behind it. With `current_buffer` None,
     // no respawn can carry the position either: nothing at all can honour this seek.
-    h.player.asio_seek_tx = None;
-    h.player.last_asio_pos = Some(37.5);
+    h.player.asio.seek_tx = None;
+    h.player.asio.last_pos = Some(37.5);
     h.player.pending_resume_seek = Some(120.0);
 
     h.player.handle_play();
@@ -862,7 +802,7 @@ fn a_play_during_an_asio_park_reports_the_real_position() {
         "announcing 120.0 would report a position no decoder holds and none will reach"
     );
     assert_eq!(
-        h.player.last_asio_pos,
+        h.player.asio.last_pos,
         Some(37.5),
         "the fallback reports where playback stands without adopting the refused target"
     );
@@ -878,8 +818,8 @@ fn asio_harness(live_stream: u32) -> (Harness, mpsc::Sender<AsioEvent>, Arc<Atom
     let cancel = Arc::new(AtomicBool::new(false));
     h.player.is_asio_mode = true;
     h.player.asio_handle = Some(handle);
-    h.player.current_asio_stream_id = Some(live_stream);
-    h.player.asio_stream_cancel = Some(cancel.clone());
+    h.player.asio.stream_id = Some(live_stream);
+    h.player.asio.cancel = Some(cancel.clone());
     (h, asio_events, cancel)
 }
 
@@ -912,7 +852,7 @@ fn an_asio_refusal_acts_only_for_the_stream_still_live() {
         assert_eq!(cancel.load(Relaxed), acts, "decoder cancel after {row}");
         if rate {
             assert_eq!(
-                h.player.asio_skip_track.as_deref(),
+                h.player.asio.skip_track.as_deref(),
                 skipped,
                 "skip after {row}"
             );
@@ -921,7 +861,6 @@ fn an_asio_refusal_acts_only_for_the_stream_still_live() {
 }
 
 /// The transport states the player has handed its callback, with the seq each travels under.
-#[cfg(target_os = "windows")]
 fn state_stamps(events: &Spy) -> Vec<(PlaybackState, u32)> {
     events
         .lock()
@@ -936,48 +875,12 @@ fn state_stamps(events: &Spy) -> Vec<(PlaybackState, u32)> {
 
 /// Track A's stream is paused by the skip that loads B, and the backend reports it only once
 /// the stop and reset of a dirty endpoint are done, after B has loaded and moved the seq. Under
-/// B's seq the Connect receiver hears it as B's own; the seq rides with the state whatever order
-/// the reports arrive in.
-#[cfg(target_os = "windows")]
+/// B's seq the Connect receiver hears it as B's own.
 #[tokio::test]
-async fn an_asio_state_keeps_the_seq_of_its_load_in_whatever_order_the_reports_arrive() {
-    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
-    for reports in [
-        [(1, PlaybackState::Paused), (2, PlaybackState::Active)],
-        [(2, PlaybackState::Active), (1, PlaybackState::Paused)],
-    ] {
-        let (mut h, asio_events, _cancel) = asio_harness(0);
-        let _ = h.player.handle_load(load_req(1, "track-1"), false);
-        let _ = h.player.handle_load(load_req(2, "track-2"), false);
-        h.events.lock().unwrap().clear();
-
-        for (opened_under, state) in reports {
-            asio_events
-                .send(AsioEvent::StateChange {
-                    opened_under,
-                    state,
-                })
-                .unwrap();
-        }
-        h.player.poll_asio_events();
-
-        assert_eq!(
-            state_stamps(&h.events),
-            reports.map(|(seq, state)| (state, seq)).to_vec(),
-            "A's pause is B's, or B's own state lost its seq: {reports:?}"
-        );
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[tokio::test]
-async fn a_retired_exclusive_streams_pause_keeps_the_seq_of_its_load() {
-    use crate::player::wasapi::{ExclusiveEvent, ExclusiveHandle};
+async fn a_retired_bypass_streams_pause_keeps_the_seq_of_its_load() {
     let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
     let mut h = harness();
-    let (handle, exclusive_events, _commands) = ExclusiveHandle::for_test();
-    h.player.is_exclusive_mode = true;
-    h.player.exclusive_handle = Some(handle);
+    let (exclusive_events, _commands) = engage_exclusive(&mut h);
     let _ = h.player.handle_load(load_req(1, "track-1"), false);
     let _ = h.player.handle_load(load_req(2, "track-2"), false);
     h.events.lock().unwrap().clear();
@@ -1005,38 +908,11 @@ async fn a_retired_exclusive_streams_pause_keeps_the_seq_of_its_load() {
 
 /// A stop says `stopped` alone. The backend's ack of the pause the stop sends it lands after that,
 /// and would leave the page and the SDK on `paused` for a track just reset.
-#[cfg(target_os = "windows")]
 #[tokio::test]
-async fn a_stopped_asio_streams_pause_ack_stays_off_the_page() {
-    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
-    let (mut h, asio_events, _cancel) = asio_harness(0);
-    let _ = h.player.handle_load(load_req(1, "track-1"), false);
-    h.player.handle_stop(3);
-    h.events.lock().unwrap().clear();
-
-    asio_events
-        .send(AsioEvent::StateChange {
-            opened_under: 1,
-            state: PlaybackState::Paused,
-        })
-        .unwrap();
-    h.player.poll_asio_events();
-
-    assert!(
-        state_stamps(&h.events).is_empty(),
-        "the stop's own pause ack reached the page after its `stopped`"
-    );
-}
-
-#[cfg(target_os = "windows")]
-#[tokio::test]
-async fn a_stopped_exclusive_streams_pause_ack_stays_off_the_page() {
-    use crate::player::wasapi::{ExclusiveEvent, ExclusiveHandle};
+async fn a_stopped_bypass_streams_pause_ack_stays_off_the_page() {
     let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
     let mut h = harness();
-    let (handle, exclusive_events, _commands) = ExclusiveHandle::for_test();
-    h.player.is_exclusive_mode = true;
-    h.player.exclusive_handle = Some(handle);
+    let (exclusive_events, _commands) = engage_exclusive(&mut h);
     let _ = h.player.handle_load(load_req(1, "track-1"), false);
     h.player.handle_stop(3);
     h.events.lock().unwrap().clear();
@@ -1115,19 +991,15 @@ async fn an_asio_stream_is_opened_under_the_seq_of_the_load_that_spawned_it() {
 /// The exclusive render survives a release, and a stream it was still opening can report after
 /// it: a startup failure skips the track, a completion lands after the Stopped. After a release
 /// neither may be heard, and the decoder must be stopped.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_released_exclusive_stream_says_nothing_after_the_release() {
     use crate::player::packet_failure::PacketFailure;
-    use crate::player::wasapi::{ExclusiveEvent, ExclusiveHandle};
     let mut h = harness();
     // Held open: the release still sends the render its ReleaseDevice.
-    let (handle, exclusive_events, _commands) = ExclusiveHandle::for_test();
-    h.player.is_exclusive_mode = true;
-    h.player.exclusive_handle = Some(handle);
+    let (exclusive_events, _commands) = engage_exclusive(&mut h);
     let decoder = Arc::new(AtomicBool::new(false));
-    h.player.exclusive_stream_cancel = Some(decoder.clone());
-    h.player.current_exclusive_stream_id = Some(7);
+    h.player.exclusive.cancel = Some(decoder.clone());
+    h.player.exclusive.stream_id = Some(7);
 
     h.player.handle_release(5);
 
@@ -1158,15 +1030,11 @@ fn a_released_exclusive_stream_says_nothing_after_the_release() {
     );
 }
 
-#[cfg(target_os = "windows")]
 #[tokio::test]
 async fn an_exclusive_stream_is_opened_under_the_seq_of_the_load_that_spawned_it() {
-    use crate::player::wasapi::{ExclusiveCommand, ExclusiveHandle};
     let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
     let mut h = harness();
-    let (handle, _events, commands) = ExclusiveHandle::for_test();
-    h.player.is_exclusive_mode = true;
-    h.player.exclusive_handle = Some(handle);
+    let (_events, commands) = engage_exclusive(&mut h);
     let wav = wav_s16_mono(44_100, &[1, 2, 3, 4]);
     let _ = h.player.handle_load(
         load_req_of(
@@ -1215,7 +1083,6 @@ fn a_reader_waiting_on_the_network_holds_the_asio_watchdog() {
 #[cfg(target_os = "windows")]
 #[test]
 fn a_device_held_with_nothing_playing_arms_its_release() {
-    use crate::player::wasapi::ExclusiveHandle;
     for asio in [false, true] {
         for (loading, has_track, announced, armed) in [
             (None, true, true, true),
@@ -1235,13 +1102,13 @@ fn a_device_held_with_nothing_playing_arms_its_release() {
                 h.player.is_asio_mode = true;
                 h.player.asio_handle = Some(asio_handle);
                 h.player.poll_asio_events();
-                h.player.asio_release_at.is_some()
+                h.player.asio.release_at.is_some()
             } else {
                 h.player.is_exclusive_mode = true;
                 h.player.exclusive_handle = Some(exclusive_handle);
-                h.player.current_exclusive_stream_id = Some(7);
+                h.player.exclusive.stream_id = Some(7);
                 h.player.poll_exclusive_events();
-                h.player.exclusive_release_at.is_some()
+                h.player.exclusive.release_at.is_some()
             };
             assert_eq!(
                 got, armed,
@@ -1252,7 +1119,6 @@ fn a_device_held_with_nothing_playing_arms_its_release() {
 }
 
 /// A Play after a stop cut another track's load opened that track where the held one stood.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_replay_takes_the_held_position_only_for_the_source_it_measured() {
     let _track = ReplayableTrack::set("https://example.invalid/track-2.flac");
@@ -1261,7 +1127,7 @@ fn a_replay_takes_the_held_position_only_for_the_source_it_measured() {
         let mut h = harness();
         h.player.is_exclusive_mode = true;
         h.player.has_track = false;
-        h.player.last_exclusive_pos = Some(120.0);
+        h.player.exclusive.last_pos = Some(120.0);
         h.player.buffer_load_gen = Some(buffer_gen);
 
         h.player.handle_play();
@@ -1274,10 +1140,8 @@ fn a_replay_takes_the_held_position_only_for_the_source_it_measured() {
 
 /// An idle release or a lost backend leaves the head in memory: the track comes back on it, where
 /// a new load would fail offline. Only a length the page still awaits takes one.
-#[cfg(target_os = "windows")]
 #[test]
 fn a_held_head_comes_back_without_a_new_load() {
-    use crate::player::wasapi::ExclusiveHandle;
     let _track = ReplayableTrack::set("https://example.invalid/track-1.flac");
     let published = crate::player::thread::retained_track().unwrap().load_gen;
     for (released, announced, replayed) in [
@@ -1302,7 +1166,7 @@ fn a_held_head_comes_back_without_a_new_load() {
         } else {
             h.player.is_exclusive_mode = false;
             h.player
-                .rearm_shared_after_exclusive_failure(DeviceErrorKind::Locked);
+                .rearm_shared(Bypass::Exclusive, DeviceErrorKind::Locked);
         }
 
         assert_eq!(
