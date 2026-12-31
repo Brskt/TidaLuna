@@ -154,7 +154,8 @@ pub(super) enum ExclusiveEvent {
         stream_id: u32,
         secs: f64,
     },
-    /// Exclusive control is switched off for this device in Windows' sound settings.
+    /// This device takes no exclusive control: switched off in Windows' sound settings, or a
+    /// Linux output that cannot be borrowed.
     ModeDisabled(String),
     InitFailed(String),
     /// The requested endpoint is not among the active ones. The official engine answers

@@ -218,7 +218,7 @@ impl<S: ExclusiveStream> RenderContext<S> {
     /// Release the exclusive device on a real stop: drop the stream, let other apps have the
     /// device again, then park in Idle. The next StartStream reopens it
     /// (handle_start_stream sees `stream == None` and opens a fresh one).
-    fn release_device(&mut self) {
+    fn release_device<D: ExclusiveDevice>(&mut self, device: &mut D) {
         self.stop_stream();
         self.stream = None;
         // Discarded unplayed audio counts as consumed for the decoder's throttle.
@@ -238,6 +238,7 @@ impl<S: ExclusiveStream> RenderContext<S> {
         self.pending_start = false;
         self.post_start_silence_remaining = 0;
         self.state = RenderState::Idle;
+        device.release();
     }
 
     /// Open a new stream, reset all PCM/playback state, start playback.
@@ -246,7 +247,7 @@ impl<S: ExclusiveStream> RenderContext<S> {
     /// On Err: the event the render thread exits with.
     fn handle_start_stream<D: ExclusiveDevice<Stream = S>>(
         &mut self,
-        device: &D,
+        device: &mut D,
         event_tx: &mpsc::Sender<ExclusiveEvent>,
         start: StreamStart,
     ) -> Result<(), ExclusiveEvent> {
@@ -627,7 +628,7 @@ fn render_thread_inner<D: ExclusiveDevice>(
     gain: Arc<AtomicU32>,
     normalization: Normalization,
 ) -> Result<(), ExclusiveEvent> {
-    let device = D::connect(&device_id)?;
+    let mut device = D::connect(&device_id)?;
     crate::vprintln!("{TAG} render: device '{device_id}' resolved, awaiting StartStream");
 
     let mut ctx = RenderContext::new();
@@ -674,9 +675,11 @@ fn render_thread_inner<D: ExclusiveDevice>(
                         crate::vprintln!(
                             "{TAG} render: StartStream received, opening exclusive stream"
                         );
-                        ctx.handle_start_stream(&device, event_tx, start)?;
+                        ctx.handle_start_stream(&mut device, event_tx, start)?;
                     }
-                    Ok(ExclusiveCommand::ReleaseDevice) => ctx.release_device(),
+                    Ok(ExclusiveCommand::ReleaseDevice) => {
+                        ctx.release_device(&mut device);
+                    }
                     Ok(ExclusiveCommand::Shutdown) | Err(_) => break,
                     // Play/Pause come from the command thread, not the decoder, and can arrive
                     // before the probe-delayed StartStream they belong to. Idle is where that
@@ -718,7 +721,7 @@ fn render_thread_inner<D: ExclusiveDevice>(
                             ctx.apply_pause(event_tx, stream_id)
                         }
                         ExclusiveCommand::StartStream(start) => {
-                            ctx.handle_start_stream(&device, event_tx, start)?;
+                            ctx.handle_start_stream(&mut device, event_tx, start)?;
                         }
                         ExclusiveCommand::PushPcm {
                             stream_id,
@@ -748,7 +751,9 @@ fn render_thread_inner<D: ExclusiveDevice>(
                             error,
                             cause,
                         } => ctx.handle_startup_failed(event_tx, stream_id, error, cause),
-                        ExclusiveCommand::ReleaseDevice => ctx.release_device(),
+                        ExclusiveCommand::ReleaseDevice => {
+                            ctx.release_device(&mut device);
+                        }
                         ExclusiveCommand::Shutdown => {
                             ctx.stop_stream();
                             return Ok(());
@@ -1084,7 +1089,7 @@ fn render_thread_inner<D: ExclusiveDevice>(
                         ctx.apply_pause(event_tx, stream_id)
                     }
                     Ok(ExclusiveCommand::StartStream(start)) => {
-                        ctx.handle_start_stream(&device, event_tx, start)?;
+                        ctx.handle_start_stream(&mut device, event_tx, start)?;
                     }
                     Ok(ExclusiveCommand::PushPcm {
                         stream_id,
@@ -1114,7 +1119,9 @@ fn render_thread_inner<D: ExclusiveDevice>(
                         error,
                         cause,
                     }) => ctx.handle_startup_failed(event_tx, stream_id, error, cause),
-                    Ok(ExclusiveCommand::ReleaseDevice) => ctx.release_device(),
+                    Ok(ExclusiveCommand::ReleaseDevice) => {
+                        ctx.release_device(&mut device);
+                    }
                     Ok(ExclusiveCommand::Shutdown) | Err(_) => {
                         ctx.stop_stream();
                         return Ok(());

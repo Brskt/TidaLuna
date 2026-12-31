@@ -12,7 +12,11 @@ pub(in crate::player) trait ExclusiveDevice: Sized {
 
     /// Take the device at the stream's own rate. The caller has dropped the stream it held: an
     /// exclusive one owns the device. On failure, the one event that says why.
-    fn open(&self, start: &StreamStart) -> Result<Self::Stream, ExclusiveEvent>;
+    fn open(&mut self, start: &StreamStart) -> Result<Self::Stream, ExclusiveEvent>;
+
+    /// The stream is dropped and none is expected soon: whatever else keeps the device from other
+    /// programs goes too. The next `open` takes it again.
+    fn release(&mut self) {}
 }
 
 /// An open exclusive stream. Its clock is stopped until `start`; dropping it closes the device.

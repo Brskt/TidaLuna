@@ -33,7 +33,7 @@ impl ExclusiveDevice for WasapiDevice {
         })
     }
 
-    fn open(&self, start: &StreamStart) -> Result<WasapiStream, ExclusiveEvent> {
+    fn open(&mut self, start: &StreamStart) -> Result<WasapiStream, ExclusiveEvent> {
         try_open_stream(&self.device, start)
     }
 }

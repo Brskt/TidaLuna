@@ -261,7 +261,7 @@ impl ExclusiveDevice for FakeDevice {
         Ok(Self)
     }
 
-    fn open(&self, _start: &StreamStart) -> Result<FakeStream, ExclusiveEvent> {
+    fn open(&mut self, _start: &StreamStart) -> Result<FakeStream, ExclusiveEvent> {
         Ok(FakeStream { queued: Vec::new() })
     }
 }
@@ -300,4 +300,30 @@ impl ExclusiveStream for FakeStream {
             self.wait(0);
         }
     }
+}
+
+#[test]
+fn a_track_is_heard_whole_and_untouched() {
+    // Past the first buffer, not a whole number of periods: the tail is a short write.
+    let track: Vec<u8> = (1..=3_750u32).flat_map(u32::to_le_bytes).collect();
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    for command in [
+        ExclusiveCommand::StartStream(stream_seven(false)),
+        ExclusiveCommand::PushPcm {
+            stream_id: 7,
+            pcm_data: track.clone(),
+        },
+        ExclusiveCommand::EndStream { stream_id: 7 },
+    ] {
+        cmd_tx.send(command).unwrap();
+    }
+    // Hung up: the loop returns once the track is over.
+    drop(cmd_tx);
+
+    let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+    let normalization = Normalization::default();
+    let events = mpsc::channel().0;
+    render_thread::<FakeDevice>(String::new(), cmd_rx, events, gain, normalization);
+
+    assert!(HEARD.lock().unwrap().starts_with(&track));
 }

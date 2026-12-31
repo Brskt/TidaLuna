@@ -258,6 +258,9 @@ objc2-core-audio = { version = "0.3.2", default-features = false, features = [
 security-framework = "3.7.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Already in the graph through cpal, whose stream has no 3-byte format, drain or flush: what an
+# exclusive output needs of the card.
+alsa = "0.11.0"
 # Already linked through the tray (`ksni`), at this exact version; named here for the
 # notification a launch that stops posts and for the folder portal.
 dbus = "0.9.12"

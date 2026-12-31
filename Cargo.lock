@@ -4700,6 +4700,7 @@ version = "0.0.24-alpha"
 dependencies = [
  "aes",
  "aes-kw",
+ "alsa",
  "anyhow",
  "arboard",
  "audioadapter-buffers",
