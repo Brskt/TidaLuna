@@ -39,18 +39,6 @@ use wasapi::ExclusiveHandle;
 /// On the sound server, `OutputStream::held` can make that wait longer.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 
-/// How long an exclusive device is held with nothing playing before other apps get it back. A
-/// resume or a next track within it keeps the device (instant, no DAC pop).
-#[cfg(target_os = "windows")]
-const EXCLUSIVE_PAUSE_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How long ASIO stays idle (paused or terminally stopped) before the driver is
-/// shut down, letting other apps regain it. A short pause/resume within the
-/// window keeps the driver (instant resume, no pop); a resume after the release
-/// respawns it.
-#[cfg(target_os = "windows")]
-const ASIO_IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// The incoming track during a fade. Held in ONE `Option` rather than doubling
 /// every per-track field, and with its OWN event channel: the shared
 /// `decode_event_rx` carries no stream tag; a second producer on it would make
@@ -289,33 +277,10 @@ pub(super) struct PlayerThread<F> {
     #[cfg(target_os = "windows")]
     is_exclusive_mode: bool,
     #[cfg(target_os = "windows")]
-    exclusive_stream_cancel: Option<Arc<AtomicBool>>,
-    // Sender to the live exclusive decoder for in-place seeks (no respawn).
-    #[cfg(target_os = "windows")]
-    exclusive_seek_tx: Option<mpsc::Sender<crate::player::seek_request::SeekRequest>>,
-    // Live exclusive stream id: scopes Play/Pause to the adopted stream (mirrors
-    // current_asio_stream_id): a premature or stale command cannot act on the
-    // old render context.
-    #[cfg(target_os = "windows")]
-    current_exclusive_stream_id: Option<u32>,
-    // Live exclusive position (floor-free, this session): restores the position
-    // on an exclusive->shared switch, where resume_store's 1s floor and
-    // cross-session persistence would lose it or return a stale offset.
-    #[cfg(target_os = "windows")]
-    last_exclusive_pos: Option<f64>,
-    // Debounced device release: armed by the poll while the device is held with nothing playing
-    // and no load under way. Cleared on resume/load/re-engage, and a short pause or a
-    // track-change stop->load within the window never releases.
-    #[cfg(target_os = "windows")]
-    exclusive_release_at: Option<std::time::Instant>,
+    exclusive: bypass::BypassSlot,
     // ASIO output (parallel to the exclusive fields; mutually exclusive with it).
     #[cfg(target_os = "windows")]
     asio_handle: Option<AsioHandle>,
-    // Debounced driver release: armed by the poll while the driver is held with nothing playing,
-    // consumed in poll_asio_events once it elapses with no load/play in between.
-    // The next ASIO load respawns the handle (start_asio_playback self-heal).
-    #[cfg(target_os = "windows")]
-    asio_release_at: Option<std::time::Instant>,
     // Parked ASIO teardown: the control thread drains ASIOStop/Release
     // driver-side; joining froze the command thread. Polled by
     // poll_asio_teardown; gates any ASIO respawn (one driver instance at a time).
@@ -328,22 +293,7 @@ pub(super) struct PlayerThread<F> {
     #[cfg(target_os = "windows")]
     is_asio_mode: bool,
     #[cfg(target_os = "windows")]
-    asio_stream_cancel: Option<Arc<AtomicBool>>,
-    // Sender to the live ASIO decoder for in-place seeks (no respawn).
-    #[cfg(target_os = "windows")]
-    asio_seek_tx: Option<mpsc::Sender<crate::player::seek_request::SeekRequest>>,
-    // The live ASIO decoder's stream_id; gates stale Stopped/Completed events (from a
-    // superseded stream): they cannot null a newer track's has_track.
-    #[cfg(target_os = "windows")]
-    current_asio_stream_id: Option<u32>,
-    // Live ASIO position (floor-free, this session): restores the position on an
-    // asio->shared switch (same rationale as last_exclusive_pos).
-    #[cfg(target_os = "windows")]
-    last_asio_pos: Option<f64>,
-    /// Where the ASIO stream was asked to open, until its decoder lands there: the driver reports
-    /// 0:00 meanwhile.
-    #[cfg(target_os = "windows")]
-    asio_opening_at: Option<f64>,
+    asio: bypass::BypassSlot,
     // ASIO progress watchdog: anchor reset on Active and on each forward TimeUpdate. If the
     // clock is started+playing but the position never advances within the timeout, a genuine
     // driver failure not recovered by the asio_message reset path -> fall back to shared, and the
@@ -352,16 +302,6 @@ pub(super) struct PlayerThread<F> {
     asio_watchdog_at: Option<std::time::Instant>,
     #[cfg(target_os = "windows")]
     asio_watchdog_pos: f64,
-    // Per-track ASIO skip: the canonical id of a track whose sample rate the device can't clock
-    // (RateUnsupported). Its shared re-arm must NOT re-engage ASIO (loop); cleared when a
-    // different track loads; other rates keep using ASIO. Does NOT disable ASIO globally.
-    #[cfg(target_os = "windows")]
-    asio_skip_track: Option<String>,
-    // Per-track exclusive skip: same idea for a track whose format the device can't do in
-    // exclusive (FormatUnsupported); its re-arm plays shared without re-engaging exclusive,
-    // while exclusive stays enabled for other rates. Does NOT disable exclusive globally.
-    #[cfg(target_os = "windows")]
-    exclusive_skip_track: Option<String>,
     // Volume sync (Windows session volume)
     #[cfg(target_os = "windows")]
     volume_sync: Option<crate::platform::volume_sync::VolumeSync>,
@@ -517,19 +457,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             #[cfg(target_os = "windows")]
             is_exclusive_mode: false,
             #[cfg(target_os = "windows")]
-            exclusive_stream_cancel: None,
-            #[cfg(target_os = "windows")]
-            exclusive_seek_tx: None,
-            #[cfg(target_os = "windows")]
-            current_exclusive_stream_id: None,
-            #[cfg(target_os = "windows")]
-            last_exclusive_pos: None,
-            #[cfg(target_os = "windows")]
-            exclusive_release_at: None,
+            exclusive: Default::default(),
             #[cfg(target_os = "windows")]
             asio_handle: None,
-            #[cfg(target_os = "windows")]
-            asio_release_at: None,
             #[cfg(target_os = "windows")]
             asio_teardown: None,
             #[cfg(target_os = "windows")]
@@ -537,23 +467,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             #[cfg(target_os = "windows")]
             is_asio_mode: false,
             #[cfg(target_os = "windows")]
-            asio_stream_cancel: None,
-            #[cfg(target_os = "windows")]
-            asio_seek_tx: None,
-            #[cfg(target_os = "windows")]
-            current_asio_stream_id: None,
-            #[cfg(target_os = "windows")]
-            last_asio_pos: None,
-            #[cfg(target_os = "windows")]
-            asio_opening_at: None,
+            asio: Default::default(),
             #[cfg(target_os = "windows")]
             asio_watchdog_at: None,
             #[cfg(target_os = "windows")]
             asio_watchdog_pos: 0.0,
-            #[cfg(target_os = "windows")]
-            asio_skip_track: None,
-            #[cfg(target_os = "windows")]
-            exclusive_skip_track: None,
             #[cfg(target_os = "windows")]
             com_guard,
             #[cfg(target_os = "windows")]
@@ -706,11 +624,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.handle_command(cmd);
             }
 
-            // Poll exclusive WASAPI events
             #[cfg(target_os = "windows")]
             self.poll_exclusive_events();
 
-            // Poll ASIO events
             #[cfg(target_os = "windows")]
             self.poll_asio_events();
 
