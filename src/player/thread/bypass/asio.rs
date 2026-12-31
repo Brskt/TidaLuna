@@ -1,5 +1,6 @@
+use super::transport::Transport;
 use super::{Bypass, verdict_names_current_stream};
-use crate::player::asio::host::{AsioEvent, AsioHandle};
+use crate::player::asio::host::{AsioCommand, AsioEvent, AsioHandle};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::thread::PlayerThread;
 use crate::player::{ASIO_STREAM_SEQ, DeviceErrorKind, OutputMode, PlaybackState, PlayerEvent};
@@ -8,6 +9,15 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
+    pub(super) fn tell_asio(&self, what: Transport, stream_id: u32) {
+        if let Some(ref handle) = self.asio_handle {
+            handle.send(match what {
+                Transport::Play => AsioCommand::Play { stream_id },
+                Transport::Pause => AsioCommand::Pause { stream_id },
+            });
+        }
+    }
+
     /// Mirrors `spawn_exclusive_decoder`: a fresh `stream_id` makes the control thread drop
     /// the prior decoder's stale `PushPcm`; the new `StartStream` is the reset. `false`: the
     /// track is already ended (no handle, or the OS refused the thread).

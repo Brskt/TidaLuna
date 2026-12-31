@@ -26,7 +26,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         // Exclusive and ASIO bypass the OS session mixer; drive the shared digital
         // gain (the ASIO control thread reads the same cell as the exclusive render).
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if self.is_exclusive_mode || self.is_asio_mode {
             self.exclusive_gain.store(f32::to_bits(vol_f32), Relaxed);
         }

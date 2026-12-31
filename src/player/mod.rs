@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod alsa;
 pub(crate) mod asio;
 pub(crate) mod buffer;
 pub(crate) mod cache;
@@ -5,13 +7,13 @@ pub(crate) mod crossfade;
 pub(crate) mod dash;
 mod declick;
 mod device_watch;
-// The decode loop the two Windows engines share: compiled under test on every host, its
+// The decode loop the exclusive and ASIO engines share: compiled under test on every host, its
 // fake-sink tests needing no device.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 mod decode_feed;
 // The exclusive engine, compiled under test on every host: its tests play through a fake device.
-#[cfg(any(target_os = "windows", test))]
-#[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+#[cfg(any(not(target_os = "macos"), test))]
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 mod exclusive;
 pub(crate) mod ipc;
 mod length;
@@ -28,12 +30,12 @@ mod pulse;
 mod resume;
 mod rewindable;
 // The seek state the shared bypass decode loop keeps, compiled wherever that loop is.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 mod seek_request;
 mod source_format;
 mod thread;
 // Compiled under test too: the shared decode loop's tests run it on every host.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 mod throttle;
 mod track_identity;
 mod volume;
@@ -42,7 +44,7 @@ mod wasapi;
 
 use crate::audio::bandwidth::GovernorHandle;
 use load_state::mint_if;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -67,7 +69,7 @@ pub(crate) use track_identity::{
 };
 pub(crate) use volume::{LevelReport, OutputLevel, Volume};
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 static EXCLUSIVE_STREAM_SEQ: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "windows")]
 static ASIO_STREAM_SEQ: AtomicU32 = AtomicU32::new(0);

@@ -10,14 +10,15 @@ const DEVICE_FAILURE_KEYS: Record<string, string> = {
 
 /**
  * The banner text for a refused exclusive mode, by the event name Rust emits and the platform;
- * undefined for any other event. Only Windows has an exclusive mode to switch off.
+ * undefined for any other event. Only Windows has a setting that turns the mode off.
  */
 export function exclusiveRefusal(event: string | undefined): string | undefined {
     let reason: string;
     if (event === "deviceexclusiveinitfailed") reason = "The sound device could not be opened in this mode.";
     else if (event !== "deviceexclusivemodenotallowed") return undefined;
     else if (window.__TIDALUNAR_PLATFORM__ === "win32") reason = "It is turned off for this device in Windows.";
-    else reason = "It is only available on Windows.";
+    else if (window.__TIDALUNAR_PLATFORM__ === "linux") reason = "It is not available for this output on this system.";
+    else reason = "It is only available on Windows and Linux.";
     return `TidaLunar could not use exclusive mode.\n${reason}`;
 }
 

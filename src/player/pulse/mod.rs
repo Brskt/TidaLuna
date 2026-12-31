@@ -132,7 +132,7 @@ pub(super) struct Directory(Option<Vec<Sink>>);
 impl Directory {
     /// `None` until a server has listed: the sound cards are the outputs of such a host.
     pub(super) fn sinks(&mut self) -> Option<&[Sink]> {
-        self.hear(sinks());
+        self.hear(sinks().map(crate::player::alsa::complete));
         self.0.as_deref()
     }
 

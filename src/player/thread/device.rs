@@ -1,7 +1,7 @@
 use super::PlayerThread;
 use super::decode::{DecodeThreadConfig, spawn_decode_thread};
 use super::output::open_output_stream;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use crate::player::MediaErrorCode;
 use crate::player::buffer::RamBuffer;
 use crate::player::{DeviceErrorKind, OutputMode, PlayerEvent};
@@ -10,15 +10,17 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use super::bypass::{Bypass, BypassStart};
-#[cfg(target_os = "windows")]
+#[cfg(target_os = "linux")]
+use crate::player::alsa::AlsaDevice as SystemDevice;
+#[cfg(not(target_os = "macos"))]
 use crate::player::asio::host::AsioHandle;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use crate::player::exclusive::ExclusiveHandle;
 #[cfg(target_os = "windows")]
 use crate::player::wasapi::WasapiDevice as SystemDevice;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 use crate::state::RetainedTrack;
 
 /// What decides whether a default that appeared reopens a System Default output lost with no
@@ -83,7 +85,7 @@ struct Refused {
 }
 
 /// What a switch to a bypass output cuts, for the track to come back as it was.
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 struct Interrupted {
     position: Option<f64>,
     was_playing: bool,
@@ -95,7 +97,7 @@ struct Interrupted {
 /// The bytes in memory are asked first. A held head restarts on them at the live position,
 /// whether or not a source is retained: a DASH track retains none (`load_dash` publishes
 /// `None`) and still switches like a cached one.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) enum SwitchRearm {
     /// The head is held and its download stands: the new backend starts on it directly.
     Reuse(RamBuffer),
@@ -106,7 +108,7 @@ pub(super) enum SwitchRearm {
     AwaitLoad,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 impl SwitchRearm {
     pub(super) fn choose(current: Option<&RamBuffer>, retained: Option<RetainedTrack>) -> Self {
         match (current.filter(|buffer| buffer.is_reusable()), retained) {
@@ -129,7 +131,7 @@ impl SwitchRearm {
 /// What the thread holds for a mode switch to bring back. A buffer outliving its track is not a
 /// track: once ended (no identity), or released and then superseded by a newer load, restarting
 /// it would play what the listener left.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) enum Held<'a> {
     /// Live, or released and still the session's source.
     Track(&'a RamBuffer),
@@ -139,7 +141,7 @@ pub(super) enum Held<'a> {
 }
 
 /// The facts `Held::of` reads, named so that two of them cannot trade places unseen.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) struct HeldFacts<'a> {
     pub(super) buffer: Option<&'a RamBuffer>,
     pub(super) has_track: bool,
@@ -149,7 +151,7 @@ pub(super) struct HeldFacts<'a> {
     pub(super) published_by_buffer: bool,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 impl<'a> Held<'a> {
     pub(super) fn of(facts: HeldFacts<'a>) -> Self {
         let Some(buffer) = facts.buffer else {
@@ -169,7 +171,7 @@ impl<'a> Held<'a> {
 impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// The switch took the pipeline down and nothing on this thread starts it again: the track
     /// is no longer loaded here, and whatever seek it carried died with its decoder.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn vacate_switched_track(&mut self) {
         self.has_track = false;
         self.is_playing = false;
@@ -178,7 +180,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     /// `SwitchRearm::Replay`: the replay is a new load and owns the load bookkeeping from here.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn replay_switched_track(
         &mut self,
         retained: RetainedTrack,
@@ -200,7 +202,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// `SwitchRearm::AwaitLoad`: nothing superseded the load in flight, so its bookkeeping stays
     /// standing and a play arriving before it lands still defers to it.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn await_load_after_switch(&mut self) {
         self.vacate_switched_track();
         crate::vprintln!(
@@ -210,7 +212,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// `retained` is read first by the caller: read after the stamp, it could be a newer
     /// load's beside a stamp that still matches this buffer.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn switch_rearm(&self, retained: Option<RetainedTrack>) -> SwitchRearm {
         match SwitchRearm::for_held(self.held(), retained.clone()) {
             // Only a load announces a length the page still awaits.
@@ -221,7 +223,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn held(&self) -> Held<'_> {
         Held::of(HeldFacts {
             buffer: self.current_buffer.as_ref(),
@@ -234,7 +236,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// A release left the bytes in memory: a Play starts a bypass decoder on them, with no new
     /// load. `false`: no reusable buffer is held.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn play_released_buffer(&mut self) -> bool {
         let SwitchRearm::Reuse(buffer) = self.switch_rearm(None) else {
             return false;
@@ -266,7 +268,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// Commits the track again: the release dropped that, and a same-track re-assert reads it. A
     /// refused start has already ended the track, and nothing is committed then.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn recommit_released_track(&self) {
         if self.has_track
             && let Some(id) = self.current_track_id.clone()
@@ -281,7 +283,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// `SwitchRearm::Reuse` into shared output, a released track included: its pipeline is gone
     /// and the rebuild installs it again, paused at its position. A released track whose rebuild is
     /// refused ends, else the listener's Play would meet nothing to resume.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn reuse_in_shared(&mut self, position: Option<f64>, was_seeking: bool) {
         // Neither moves in shared output, and no load follows to clear them: a later Play would
         // start where the switch happened.
@@ -333,7 +335,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// A switch whose backend thread the OS refused: the track comes back in shared output with
     /// both bypass flags down (one left up with no handle would route Play and the poll nowhere).
     /// Not via `rearm_shared`: it reads the position in the slot of `via`, which never opened here.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn rearm_shared_after_refused_backend(&mut self, via: Bypass, cut: Interrupted) {
         let backend = via.tag();
         self.is_asio_mode = false;
@@ -355,7 +357,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     /// Whether the current track is marked as one `mode` cannot play.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn skips_current_track(&self, mode: OutputMode) -> bool {
         Bypass::of(mode).is_some_and(|via| {
             self.current_track_id.is_some() && self.slot(via).skip_track == self.current_track_id
@@ -366,14 +368,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // An ASIO teardown is still draining driver-side: two driver instances
         // must never coexist and the old one still holds its KS claim: park
         // the switch (latest wins); poll_asio_teardown re-dispatches it.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if self.asio_teardown.is_some() {
             self.pending_device_switch = Some((id, mode));
             return;
         }
-        // Only Windows has an exclusive engine. Unreported, the refusal would leave TIDAL's switch
+        // No exclusive engine on macOS. Unreported, the refusal would leave TIDAL's switch
         // on a mode nobody applies; kept as asked, the mode would reopen the output at each play.
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let mode = {
             if mode == OutputMode::Exclusive {
                 (self.callback)(PlayerEvent::DeviceError(
@@ -382,13 +384,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             }
             OutputMode::Shared
         };
+        #[cfg(target_os = "linux")]
+        let mode = match mode {
+            OutputMode::Asio => OutputMode::Shared,
+            mode => mode,
+        };
         // TIDAL re-emits player.devices.set (same device) right before play; rebuilding
         // here stops the decoder and reopens the output; the unpause reloads and reseeks.
         // No-op only while the shared stream is live (a dead one must still retry).
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         let shared_reassert =
             mode == OutputMode::Shared && !self.is_asio_mode && !self.is_exclusive_mode;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let shared_reassert = mode == OutputMode::Shared;
         // No-op only if the request resolves to the open device, whatever its
         // follow-class (see output_is_default). Fast-path id == the open name to
@@ -412,7 +419,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.output_is_default = requested_is_default;
             return;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             match mode {
                 // Idempotent ASIO re-assert: TIDAL re-emits player.devices.set around play/track
@@ -444,11 +451,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// re-dispatches a parked switch here directly: is_asio_mode stays true
     /// for the whole drain, and the guards above would no-op the replay (a
     /// parked switch back to ASIO would never respawn the handle).
-    #[cfg_attr(not(target_os = "windows"), expect(unused_variables))]
+    #[cfg_attr(target_os = "macos", expect(unused_variables))]
     pub(super) fn apply_device_switch(&mut self, id: String, mode: OutputMode) {
         // The fade's ring is attached to the stream about to be torn down.
         self.cancel_crossfade();
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             // Per-track mode skip: bail BEFORE retiring the live reader below. Toggling to
             // a mode this track can't do (e.g. ASIO while it plays in exclusive due to
@@ -486,7 +493,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     /// Takes the current output down for a bypass one, and returns what that cuts.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn leave_for_bypass(&mut self, via: Bypass) -> Interrupted {
         // All read before stop_decode(), which clears the seek. The owning backend's live position
         // first: mid-switch the old mode flag is still true, and the cpal counter there reads a
@@ -503,24 +510,31 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         // A mixer move still queued is the level the gain below starts from; taken while the
         // stream still says which endpoint the session is on.
+        #[cfg(target_os = "windows")]
         self.drain_session_events();
         self.stop_decode();
         // A stale device-loss signal must not trigger a shared-cpal rebuild in a bypass mode.
         self.cpal_stream_error = None;
 
-        // Seed the digital gain from last_volume, never a live GetMasterVolume(): a fresh session
+        // Windows seeds the gain from last_volume, never a live GetMasterVolume(): a fresh session
         // reports 1.0 whatever the real level, which would blast full scale. Below 100% the gain
         // breaks bit-perfect, the accepted price of a live slider.
+        #[cfg(target_os = "windows")]
         let gain = f32::from_bits(self.last_volume.load(Relaxed));
+        #[cfg(target_os = "linux")]
+        let gain = f32::from_bits(self.volume.load(Relaxed));
         self.exclusive_gain.store(f32::to_bits(gain), Relaxed);
         crate::vprintln!("[VOLUME] {} gain seeded: {gain:.3}", via.name());
-        self.volume_sync = None;
-        self.volume_rx = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.volume_sync = None;
+            self.volume_rx = None;
+        }
         cut
     }
 
     /// Switch TO ASIO (radio: mutually exclusive with shared / WASAPI-exclusive).
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn switch_to_asio(&mut self, id: String) {
         let cut = self.leave_for_bypass(Bypass::Asio);
         // Radio: tear down a live exclusive handle, then (re)spawn the ASIO one.
@@ -545,7 +559,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.resume_in_bypass(Bypass::Asio, id, cut);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn switch_to_exclusive(&mut self, id: String) {
         let cut = self.leave_for_bypass(Bypass::Exclusive);
         // Radio: tear down a live ASIO handle first. Its teardown is
@@ -574,7 +588,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     /// Brings the track back on the backend just spawned.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn resume_in_bypass(&mut self, via: Bypass, id: String, cut: Interrupted) {
         // A stale release timer from a prior session must not hand back the device just taken.
         self.slot_mut(via).release_at = None;
@@ -604,7 +618,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn bypass_to_shared(&mut self, via: Bypass, id: String) {
         match via {
             Bypass::Exclusive => {
@@ -639,12 +653,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     /// Driver-timed teardown: park the switch, the poll re-dispatches it.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn park_behind_asio_teardown(&mut self, old: AsioHandle, id: String, mode: OutputMode) {
         // The switch supersedes any pending idle release.
         self.asio.release_at = None;
         // Left armed through an unbounded drain, the watchdog ejects the track.
-        self.asio_watchdog_at = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.asio_watchdog_at = None;
+        }
         // No device is left to play on until the parked switch opens one.
         self.backend_live = false;
         self.asio_teardown = old.shutdown();
@@ -722,7 +739,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// A loss is told before the list that shows it: from the list alone, TIDAL moves the music to
     /// the default output, playing.
     pub(super) fn handle_devices_changed(&mut self) {
-        let devices = self.outputs.list();
+        let devices = self.outputs_after_a_loss();
         let left = self
             .cpal_stream
             .as_ref()
@@ -763,7 +780,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         {
             self.outputs.forget(index);
         }
-        self.handle_get_audio_devices();
+        (self.callback)(PlayerEvent::AudioDevices(self.outputs.list()));
         self.cpal_stream = None;
         // A late fault of the old stream would otherwise report twice.
         self.cpal_stream_error = None;
@@ -795,12 +812,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// the official engine re-inits there unprompted. The loss stays armed until an open works,
     /// since Windows orders neither its events nor the default's readiness.
     pub(super) fn reopen_lost_default_output(&mut self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         let bypass_busy = self.is_exclusive_mode
             || self.is_asio_mode
             || self.asio_teardown.is_some()
             || self.pending_device_switch.is_some();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let bypass_busy = false;
         let facts = ReopenFacts {
             armed: self.reopen_default_on_arrival,
@@ -959,8 +976,19 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
-    pub(super) fn handle_get_audio_devices(&mut self) {
+    /// The outputs to show, once the loss of exclusive's card is told. The card is checked after
+    /// listing, which waits on a server: a card that goes meanwhile is still on that list.
+    fn outputs_after_a_loss(&mut self) -> Vec<crate::player::AudioDevice> {
         let devices = self.outputs.list();
+        #[cfg(target_os = "linux")]
+        if self.lose_unplugged_card() {
+            return self.outputs.list();
+        }
+        devices
+    }
+
+    pub(super) fn handle_get_audio_devices(&mut self) {
+        let devices = self.outputs_after_a_loss();
         (self.callback)(PlayerEvent::AudioDevices(devices));
     }
 }

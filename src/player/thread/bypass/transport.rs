@@ -1,5 +1,4 @@
 use super::{Bypass, BypassStart};
-use crate::player::asio::host::AsioCommand;
 use crate::player::buffer::RamBuffer;
 use crate::player::exclusive::ExclusiveCommand;
 use crate::player::seek_request::SeekRequest;
@@ -77,14 +76,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     });
                 }
             }
-            Bypass::Asio => {
-                if let Some(ref handle) = self.asio_handle {
-                    handle.send(match what {
-                        Transport::Play => AsioCommand::Play { stream_id },
-                        Transport::Pause => AsioCommand::Pause { stream_id },
-                    });
-                }
-            }
+            Bypass::Asio => self.tell_asio(what, stream_id),
         }
         true
     }

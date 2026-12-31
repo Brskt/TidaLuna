@@ -181,6 +181,8 @@ impl Outputs {
         device_id: Option<&str>,
     ) -> Option<OutputDevice> {
         #[cfg(target_os = "linux")]
+        crate::player::alsa::wait_for_return(device_id);
+        #[cfg(target_os = "linux")]
         if let Some(sinks) = self.server.sinks() {
             return pick_device(
                 device_id,

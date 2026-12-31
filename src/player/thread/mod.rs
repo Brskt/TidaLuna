@@ -1,4 +1,4 @@
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 mod bypass;
 mod crossfade;
 pub(super) mod decode;
@@ -27,9 +27,9 @@ use std::time::Duration;
 #[cfg(any(target_os = "windows", test))]
 use std::sync::atomic::Ordering::Relaxed;
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use super::asio::host::AsioHandle;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use super::exclusive::ExclusiveHandle;
 
 /// How often the loop polls with nothing to do, and how long the played count must hold before
@@ -133,7 +133,7 @@ pub(super) struct PlayerThread<F> {
     #[cfg(target_os = "windows")]
     last_volume: Arc<AtomicU32>,
     // Digital gain for the exclusive render (it bypasses the OS mixer).
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     exclusive_gain: Arc<AtomicU32>,
     // The app owns a level: restored, set, moved on the mixer, or adopted at cold start. From
     // then on, (re-)inits assert last_volume into the session rather than adopt its level.
@@ -231,7 +231,7 @@ pub(super) struct PlayerThread<F> {
     current_seq: u32,
     // The seq of the latest accepted load. `current_seq` also moves on a stop, which keeps the
     // stream of the load it stops.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     load_seq: u32,
     // The generation of the last load handled, which a fade keeps. A released track, or one a stop
     // or a load may have replaced, counts only while that load was the last to publish
@@ -248,7 +248,7 @@ pub(super) struct PlayerThread<F> {
     // with the canonical id of the track it targets. Supersedes pending_resume_seek at
     // stream start (explicit seek wins over auto-resume). Untagged, every load had to
     // drop it: nothing said which track it belonged to.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     user_seek_override: Option<(String, f64)>,
     allow_startup_auto_resume: bool,
     // Device
@@ -270,27 +270,27 @@ pub(super) struct PlayerThread<F> {
     // The page's latest device asks, which `GetAudioDevices` and `SetAudioDevice` read.
     device_requests: Arc<crate::player::protocol::DeviceRequests>,
     // Exclusive output
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     exclusive_handle: Option<ExclusiveHandle>,
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     is_exclusive_mode: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     exclusive: bypass::BypassSlot,
     // ASIO output (parallel to the exclusive fields; mutually exclusive with it).
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     asio_handle: Option<AsioHandle>,
     // Parked ASIO teardown: the control thread drains ASIOStop/Release
     // driver-side; joining froze the command thread. Polled by
     // poll_asio_teardown; gates any ASIO respawn (one driver instance at a time).
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     asio_teardown: Option<std::thread::JoinHandle<()>>,
     // Device switch parked behind asio_teardown (latest wins), re-dispatched
     // once the teardown drains.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     pending_device_switch: Option<(String, super::OutputMode)>,
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     is_asio_mode: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     asio: bypass::BypassSlot,
     // ASIO progress watchdog: anchor reset on Active and on each forward TimeUpdate. If the
     // clock is started+playing but the position never advances within the timeout, a genuine
@@ -392,7 +392,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             volume: Arc::new(AtomicU32::new(f32::to_bits(gain))),
             #[cfg(target_os = "windows")]
             last_volume: Arc::new(AtomicU32::new(f32::to_bits(gain))),
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             exclusive_gain: Arc::new(AtomicU32::new(f32::to_bits(gain))),
             // A restored level is newer than the OS session's, which only sees the changes made
             // while shared output synced it: it seeds the session instead of adopting it.
@@ -430,7 +430,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             last_media_format: None,
             duration_announced: false,
             current_seq: 0,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             load_seq: 0,
             buffer_load_gen: None,
             decoded_samples: Arc::new(AtomicU64::new(0)),
@@ -438,7 +438,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             channels: 2,
             resume_store: ResumeStore::load(),
             pending_resume_seek: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             user_seek_override: None,
             allow_startup_auto_resume: true,
             current_device_id: None,
@@ -450,21 +450,21 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 crate::player::LoadOrigin::Local,
             )),
             device_requests: Arc::default(),
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             exclusive_handle: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             is_exclusive_mode: false,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             exclusive: Default::default(),
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             asio_handle: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             asio_teardown: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             pending_device_switch: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             is_asio_mode: false,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             asio: Default::default(),
             #[cfg(target_os = "windows")]
             asio_watchdog_at: None,
@@ -581,7 +581,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// feature three waves of omissions; a single owner for the swap is what stops the fourth.
     ///
     /// Every shared-mode path that makes a DIFFERENT track current comes through here. The
-    /// Windows bypass paths install their own buffer without it, and may: `handle_load` has
+    /// bypass paths install their own buffer without it, and may: `handle_load` has
     /// cleared the stall mirror by then, and `arm_crossfade` refuses to arm there. Nor do the
     /// paths that reinstall a CLONE of the current buffer (a device rebuild, an exclusive or ASIO
     /// respawn): same track, same shared state, both mirrors still correct.
@@ -622,7 +622,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.handle_command(cmd);
             }
 
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             self.poll_exclusive_events();
 
             #[cfg(target_os = "windows")]
@@ -683,7 +683,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // Hand a live driver off unjoined, as the debounced idle release in
                     // `poll_asio_events` does. Letting the field drop instead would call
                     // `AsioHandle::drop`, whose join lasts as long as the driver wants.
-                    #[cfg(target_os = "windows")]
+                    #[cfg(not(target_os = "macos"))]
                     if let Some(handle) = self.asio_handle.take() {
                         self.asio_teardown = handle.shutdown();
                     }

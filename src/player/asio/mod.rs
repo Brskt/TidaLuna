@@ -7,7 +7,8 @@
 pub(crate) mod convert;
 pub(crate) mod driver;
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(target_os = "linux", path = "no_host.rs")]
 pub(crate) mod host;
 #[cfg(target_os = "windows")]
 pub(crate) mod iasio;

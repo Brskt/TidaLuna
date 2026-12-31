@@ -56,7 +56,7 @@ fn decode_failure_needs_settle(pending_complete: bool, played_samples: u64) -> b
 /// opened keeps that load's seq: the backend reports on its own clock, a render stop and reset
 /// can outlast the track change that retired the stream, and its state must still read as
 /// before the load that replaced it. Pure, to be unit-tested without a backend.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn stream_state_seq(opened_under: u32, load_seq: u32, current_seq: u32) -> u32 {
     if opened_under < load_seq {
         opened_under
@@ -68,7 +68,7 @@ pub(super) fn stream_state_seq(opened_under: u32, load_seq: u32, current_seq: u3
 /// Whether a bypass backend's own state still reaches the page. After a stop (`idle_state`
 /// Stopped) the current stream's pause ack, or a start that raced the stop, would land after
 /// `stopped`; only a play since makes either the page's. A retired stream's states relay.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn relays_backend_state(
     state: PlaybackState,
     opened_under: u32,
@@ -153,9 +153,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     pub(super) fn poll_playback(&mut self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         let should_poll = !self.is_exclusive_mode && !self.is_asio_mode;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let should_poll = true;
 
         // Update governor buffer progress whenever a track is loaded, in EVERY output mode:

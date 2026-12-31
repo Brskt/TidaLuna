@@ -1,6 +1,6 @@
 use super::{Bypass, verdict_names_current_stream};
 use crate::player::exclusive::feeder::stream_reader_to_exclusive;
-use crate::player::exclusive::{EndpointFailure, ExclusiveEvent};
+use crate::player::exclusive::{EndpointFailure, ExclusiveEvent, TAG};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::thread::PlayerThread;
 use crate::player::{
@@ -63,11 +63,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     gains,
                 ) && !decoder_cancel.load(Relaxed)
                 {
-                    crate::vprintln!("[WASAPI] Stream decode failed: {e}");
+                    crate::vprintln!("{TAG} Stream decode failed: {e}");
                 }
             });
         if let Err(e) = spawned {
-            crate::verr!("[WASAPI] cannot spawn the decoder thread: {e}");
+            crate::verr!("{TAG} cannot spawn the decoder thread: {e}");
             self.end_track_on_refused_decoder(seek_to);
             return false;
         }
@@ -117,7 +117,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     cause,
                 } => {
                     if self.is_live_decoder(VIA, stream_id) {
-                        crate::vprintln!("[WASAPI] decoder died: {error}");
+                        crate::vprintln!("{TAG} decoder died: {error}");
                         decode_failure = Some((error, cause));
                     }
                 }
@@ -127,7 +127,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     cause,
                 } => {
                     if self.is_live_decoder(VIA, stream_id) {
-                        crate::vprintln!("[WASAPI] decoder never started: {error}");
+                        crate::vprintln!("{TAG} decoder never started: {error}");
                         decode_failure = Some((error, cause));
                     }
                 }
@@ -144,21 +144,21 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // No shared replay: it would open the same gone device and report it a
                 // second time. Answered as a device gone at open, which settles the load.
                 ExclusiveEvent::DeviceNotFound(e) => {
-                    crate::vprintln!("[WASAPI] Device not found: {e}");
+                    crate::vprintln!("{TAG} Device not found: {e}");
                     self.end_stream_on_lost_endpoint(LostEndpoint::GoneAtOpen);
                 }
                 ExclusiveEvent::ModeDisabled(e) => {
                     crate::vprintln!(
-                        "[WASAPI] Exclusive mode disabled, falling back to shared mode: {e}"
+                        "{TAG} Exclusive mode disabled, falling back to shared mode: {e}"
                     );
                     self.fall_back(VIA, DeviceErrorKind::ExclusiveModeNotAllowed);
                 }
                 ExclusiveEvent::InitFailed(e) => {
-                    crate::vprintln!("[WASAPI] Init failed, falling back to shared mode: {e}");
+                    crate::vprintln!("{TAG} Init failed, falling back to shared mode: {e}");
                     self.fall_back(VIA, DeviceErrorKind::ExclusiveInitFailed);
                 }
                 ExclusiveEvent::DeviceLocked(e) => {
-                    crate::vprintln!("[WASAPI] Device locked by another process: {e}");
+                    crate::vprintln!("{TAG} Device locked by another process: {e}");
                     self.fall_back(VIA, DeviceErrorKind::Locked);
                 }
                 ExclusiveEvent::FormatUnsupported { stream_id } => {
@@ -170,12 +170,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // is owed either way, but the mark belongs to the refused track.
                     if verdict_names_current_stream(self.exclusive.stream_id, Some(stream_id)) {
                         crate::vprintln!(
-                            "[WASAPI] device can't do this track's format in exclusive; this track plays shared (exclusive stays on for other rates)"
+                            "{TAG} device can't do this track's format in exclusive; this track plays shared (exclusive stays on for other rates)"
                         );
                         self.exclusive.skip_track = self.current_track_id.clone();
                     } else {
                         crate::vprintln!(
-                            "[WASAPI] format refused for superseded stream {stream_id} (current {:?}); re-arming shared without marking the live track",
+                            "{TAG} format refused for superseded stream {stream_id} (current {:?}); re-arming shared without marking the live track",
                             self.exclusive.stream_id
                         );
                     }
@@ -186,18 +186,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     // No shared replay: it would open the same gone device.
                     EndpointFailure::Lost(loss) => {
                         crate::vprintln!(
-                            "[WASAPI] exclusive endpoint lost ({loss:?}): paused, no shared replay"
+                            "{TAG} exclusive endpoint lost ({loss}): paused, no shared replay"
                         );
                         self.end_stream_on_lost_endpoint(LostEndpoint::LostInPlay);
                     }
                     // Gone before the stream opened: the shared open's NotFound, which
                     // ends the track and stays terminal for the page.
                     EndpointFailure::GoneAtOpen(e) => {
-                        crate::vprintln!("[WASAPI] exclusive endpoint gone at open: {e}");
+                        crate::vprintln!("{TAG} exclusive endpoint gone at open: {e}");
                         self.end_stream_on_lost_endpoint(LostEndpoint::GoneAtOpen);
                     }
                     EndpointFailure::Broken(e) => {
-                        crate::verr!("[WASAPI] endpoint failed, re-arming shared: {e}");
+                        crate::verr!("{TAG} endpoint failed, re-arming shared: {e}");
                         self.fall_back(VIA, DeviceErrorKind::Unknown);
                     }
                 },
@@ -214,7 +214,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // there is no healthy state it can misread, which is why polling it is safe
         // where a timer would not be.
         if backend_died && self.is_exclusive_mode {
-            crate::verr!("[WASAPI] render thread died; re-arming shared");
+            crate::verr!("{TAG} render thread died; re-arming shared");
             self.fall_back(VIA, DeviceErrorKind::ExclusiveBackendDied);
         }
 
@@ -256,6 +256,26 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // Left set, a same-track reload is skipped as idempotent with nothing to resume.
             self.set_committed_track(None);
         }
+    }
+
+    /// Before a device list leaves, ends exclusive if its card was unplugged: TIDAL hears of the
+    /// loss first. The engine would report it a moment later, and never while paused.
+    /// `true`: exclusive was left just now.
+    #[cfg(target_os = "linux")]
+    pub(in crate::player::thread) fn lose_unplugged_card(&mut self) -> bool {
+        let engaged = self.is_exclusive_mode;
+        // The engine may have reported the loss already.
+        self.poll_exclusive_events();
+        if self.is_exclusive_mode && crate::player::alsa::unplugged() {
+            crate::vprintln!("{TAG} the card was unplugged");
+            self.end_stream_on_lost_endpoint(if self.awaits_length() {
+                LostEndpoint::GoneAtOpen
+            } else {
+                LostEndpoint::LostInPlay
+            });
+            self.exclusive_handle = None;
+        }
+        engaged && !self.is_exclusive_mode
     }
 
     /// A device gone at open is reported as the shared open reports it: NotFound once. Unlike

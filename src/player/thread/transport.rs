@@ -136,14 +136,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // and starts at 0; the mode's own live position is the floor-free
         // fast-path.
         let replayed = crate::player::canonical_track_id(&track.url);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let position = self.resume_store.get(replayed);
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         let position = self.resume_position(self.last_bypass_position(), Some(&track));
         // A seek taken while the device was released outranks both the live
         // mirror and the store: it names where the user asked to be. Read rather
         // than taken, since the load this replay triggers is what consumes it.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         let position = self
             .user_seek_override
             .as_ref()
@@ -172,7 +172,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         self.allow_startup_auto_resume = false;
         // Resuming cancels a pending real-stop device release (the user came back).
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             self.exclusive.release_at = None;
             self.asio.release_at = None;
@@ -186,7 +186,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         };
         let action = decide_play(current, self.loading_gen, retained.is_some());
         // An idle release left the bytes: the device reopens on them, network or not.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if matches!(action, PlayAction::ReArm | PlayAction::Ignore)
             && !self.has_track
             && self.play_released_buffer()
@@ -229,7 +229,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         self.pending_play = None;
 
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if let Some(via) = self.engaged() {
             return self.play_bypass(via);
         }
@@ -291,12 +291,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // otherwise handle_load would auto-play it against this pause intent.
         self.pending_play = None;
         // User pause: a same-track re-assert must not auto-resume. Set above the
-        // windows early-returns, covering every mode (see resume_on_reassert).
+        // bypass early-returns, covering every mode (see resume_on_reassert).
         self.resume_on_reassert = false;
         // A pause is not a stop; handle_stop overwrites this after calling here. Ahead of
-        // the windows early-returns like resume_on_reassert, letting every mode record it.
+        // the bypass early-returns like resume_on_reassert, letting every mode record it.
         self.idle_state = PlaybackState::Paused;
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if let Some(via) = self.engaged() {
             return self.pause_bypass(via, announce);
         }
@@ -364,7 +364,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// `handle_release` at once. ASIO and exclusive are mutually exclusive; the shared path,
     /// which a stop only pauses, drops its stream and decoder.
     pub(super) fn free_backend_now(&mut self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if let Some(via) = self.engaged() {
             return self.free_bypass(via);
         }
@@ -378,12 +378,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.current_seq = event_seq;
         // A late state of a stream opened before the release keeps its older seq, which the
         // page drops, instead of reading as newer than this Stopped.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             self.load_seq = event_seq;
         }
         self.free_backend_now();
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             self.exclusive.release_at = None;
             self.asio.release_at = None;
@@ -428,7 +428,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return;
         }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if let Some(via) = self.engaged() {
             return self.seek_bypass(via, latest_time);
         }

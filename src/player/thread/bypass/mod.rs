@@ -10,6 +10,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use transport::Transport;
 
+#[cfg_attr(target_os = "linux", path = "no_asio.rs")]
 mod asio;
 mod events;
 mod exclusive;
@@ -34,7 +35,7 @@ impl Bypass {
     /// The log prefix of its backend.
     pub(super) fn tag(self) -> &'static str {
         match self {
-            Self::Exclusive => "[WASAPI]",
+            Self::Exclusive => crate::player::exclusive::TAG,
             Self::Asio => "[ASIO]",
         }
     }

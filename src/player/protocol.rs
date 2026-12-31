@@ -38,14 +38,14 @@ impl PlaybackState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// A variant marked `expect(dead_code)` is built only by the Windows backends.
+// A variant marked `expect(dead_code)` is built only by the exclusive and ASIO backends.
 pub enum DeviceErrorKind {
     NotFound,
     FormatNotSupported,
     ExclusiveModeNotAllowed,
-    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     ExclusiveInitFailed,
-    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     ExclusiveFormatUnsupported,
     Locked,
     Disconnected,
@@ -54,7 +54,7 @@ pub enum DeviceErrorKind {
     AsioDriverNotFound,
     #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     AsioFormatUnsupported,
-    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     AsioInitFailed,
     #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     AsioRateUnsupported,
@@ -62,7 +62,7 @@ pub enum DeviceErrorKind {
     /// reports before exiting; a PANIC produces no error value at all, and no hook turns
     /// one into anything. Left unnoticed it stranded two threads: the render thread, and
     /// the decoder parked against a `consumed` counter only that thread advances.
-    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     ExclusiveBackendDied,
     #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     AsioBackendDied,
@@ -125,13 +125,12 @@ impl MediaErrorCode {
 /// The audio output backend a `player.devices.set` selects. The three modes are
 /// mutually exclusive (a radio choice), and a single enum replaces the former
 /// `(exclusive, asio)` boolean pair, which could encode the invalid both-true
-/// state. `Exclusive`/`Asio` are Windows-only at runtime (the frontend toggles
-/// gating them are win32-only); other platforms only ever see `Shared`.
+/// state. `Asio` is Windows-only (its toggle is win32-only), and macOS only ever plays `Shared`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
     /// Shared output through the OS mixer.
     Shared,
-    /// Exclusive WASAPI: bypasses the OS mixer.
+    /// The device itself, through WASAPI or ALSA: bypasses the OS mixer.
     Exclusive,
     /// ASIO driver output: bypasses the OS mixer.
     Asio,

@@ -13,7 +13,11 @@ use device::ExclusiveDevice;
 use render::render_thread;
 
 /// The log prefix of the sound API behind the exclusive output.
-const TAG: &str = "[WASAPI]";
+pub(super) const TAG: &str = if cfg!(target_os = "linux") {
+    "[ALSA]"
+} else {
+    "[WASAPI]"
+};
 
 /// The stream a decoder opened, as the render adopts it: its identity, format and starting point.
 pub(super) struct StreamStart {

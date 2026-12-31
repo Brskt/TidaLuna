@@ -8,6 +8,7 @@ pub(in crate::player) enum PcmLayout {
     Int24,
     /// Holds a shallower source in its upper bits.
     Int32,
+    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     Float32,
 }
 

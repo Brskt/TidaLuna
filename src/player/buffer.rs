@@ -601,10 +601,8 @@ impl RamBuffer {
 
     /// Whether a fresh decoder can start on the held bytes: a head, whole or still arriving, of a
     /// download neither cancelled, failed nor ended short. An empty one would read instant EOF.
-    // Callers are all cfg(windows) (the buffer-reuse gates in thread/device.rs), and
-    // Linux clippy therefore sees it as dead; keep it compiled/type-checked there anyway
-    // (same pattern as declick.rs / convert.rs).
-    #[cfg_attr(all(not(target_os = "windows"), not(test)), expect(dead_code))]
+    // Its one caller, `SwitchRearm::choose`, is not built on macOS outside tests.
+    #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
     pub fn is_reusable(&self) -> bool {
         let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cut_short = inner.finished && inner.window.is_none() && !inner.is_whole();

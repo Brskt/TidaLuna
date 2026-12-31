@@ -1,5 +1,5 @@
 use super::PlayerThread;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use super::bypass::queued_seek_survives;
 use super::decode::{DecodeThreadConfig, spawn_decode_thread};
 use super::output::{
@@ -75,9 +75,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// The same answer, consuming neither candidate: a load announces where it will open
     /// before the backend that consumes the pair has been chosen.
     fn start_position(&self) -> Option<f64> {
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         let queued = self.user_seek_override.as_ref().map(|(_, time)| *time);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let queued: Option<f64> = None;
         resolve_start_position(queued, self.pending_resume_seek)
     }
@@ -91,7 +91,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.has_track = false;
         self.is_playing = false;
         self.clear_seek_pin();
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             self.exclusive.seek_tx = None;
             self.asio.seek_tx = None;
@@ -138,7 +138,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// Announce a track that is loaded and silent. The bypass backends open their device on
     /// another thread, which costs seconds on a rate-locked interface; the frontend otherwise
     /// keeps the `active` it last had and runs its own clock over a stream yet to start.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn announce_loaded(&self) {
         (self.callback)(PlayerEvent::StateChange(
             PlaybackState::Ready,
@@ -149,7 +149,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     pub(super) fn handle_load(
         &mut self,
         req: LoadRequest,
-        #[cfg_attr(not(target_os = "windows"), expect(unused_variables))] auto_play: bool,
+        #[cfg_attr(target_os = "macos", expect(unused_variables))] auto_play: bool,
     ) -> bool {
         let LoadRequest {
             buffer,
@@ -206,7 +206,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.pending_resume_seek =
             sought.or_else(|| self.resolve_resume_policy(resume_policy, &track_id));
         self.current_seq = event_seq;
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             self.load_seq = event_seq;
         }
@@ -235,13 +235,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let handle_start = std::time::Instant::now();
 
         // Cancel previous playback
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             self.exclusive.reset_for_load(&track_id);
             self.asio.reset_for_load(&track_id);
             // Re-anchor the ASIO progress watchdog: a stale timer from a prior stream (e.g. after
             // a shared fallback) must not trip 2s into the fresh track before its clock re-arms it.
-            self.asio_watchdog_at = None;
+            #[cfg(target_os = "windows")]
+            {
+                self.asio_watchdog_at = None;
+            }
             // A queued user seek carries the track it was issued against, which is what lets
             // it survive the re-arm of that same track: outliving the load it waits for is
             // its whole purpose.
@@ -275,17 +278,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // bypass stream's own start (start_paused=false) instead of a separate Play: the
         // decoder sends StartStream only after probing; a separate Play would race the
         // adoption. Same intent-travels-with-the-command shape as want_play.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         let deferred_play = self.pending_play == Some(load_gen);
         // A page load seeks for itself, later: until then its position is not known here, and the
         // 0 a bypass spawn records for it is dropped.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         let page_owns_position =
             resume_policy == ResumePolicy::SdkSeeks && self.start_position().is_none();
 
         // A paused restore enters paused, a deferred play folds into the start. Skipped for a
         // track this output cannot play (rate or format), leaving it shared without re-engaging.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if let Some(via) = self.engaged()
             && self.slot(via).skip_track.as_deref() != Some(track_id.as_str())
         {
@@ -461,7 +464,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Where a parked switch or a draining teardown lands. Folding the queued seek into the
         // slot the pre-seek reads applies it here instead of swallowing it; taking it stops the
         // drift into whichever bypass mode returns.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if let Some(queued) = self.take_user_seek_override() {
             self.pending_resume_seek = Some(queued);
         }
