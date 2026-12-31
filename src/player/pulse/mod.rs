@@ -6,8 +6,10 @@ mod playback;
 
 pub(super) use playback::Playback;
 
-use pulseaudio::protocol::{self, Command, CommandReply, Prop, Props, ProtocolError};
-use std::ffi::CString;
+use pulseaudio::protocol::{
+    self, ChannelMap, ChannelPosition, Command, CommandReply, Prop, Props, ProtocolError,
+};
+use std::ffi::{CStr, CString};
 use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -41,12 +43,85 @@ pub(super) struct Sink {
     pub(super) name: String,
     /// What a listener reads, and Chromium's label for the same output.
     pub(super) label: String,
+    /// The card behind it; `None` for an output that is no sound card, as a Bluetooth one.
+    pub(super) pcm: Option<HwPcm>,
+}
+
+/// A playback device of a sound card, by ALSA's numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HwPcm {
+    pub(super) card: u32,
+    pub(super) device: u32,
+    /// Whether `card` and `device` alone reach this output. Several outputs can share a device, as
+    /// channel pairs or subdevices, and opening it plays on the first. An AC-3 or DTS output is an
+    /// encoder in front of another device.
+    pub(super) first_output: bool,
+}
+
+impl HwPcm {
+    fn of(props: &Props, channels: &ChannelMap) -> Option<Self> {
+        let text = |key: &CStr| {
+            let text = std::str::from_utf8(props.get_bytes(key)?).ok()?;
+            Some(text.trim_end_matches('\0'))
+        };
+        // PipeWire's name of the PCM, or PulseAudio's: "hw:1,0,1", "<profile's name>:1,0,2,3".
+        let name = text(c"api.alsa.path").or_else(|| text(c"device.string"));
+        let part = |index| name.and_then(|name| name.split(',').nth(index));
+        let first_place = match text(c"api.alsa.split.position") {
+            // As "[AUX2,AUX3]".
+            Some(channels) => {
+                let channels = channels.trim_matches(['[', ']']).split(',');
+                channels.take(2).eq(["AUX0", "AUX1"])
+            }
+            None => part(2).is_none_or(|place| place == "0"),
+        };
+        // Some outputs share one name, and only their channels say which pair each one is.
+        let left = channels
+            .into_iter()
+            .position(|channel| channel == ChannelPosition::FrontLeft);
+        let encoder = name.is_some_and(|name| {
+            ["a52:", "dca:", "dcahdmi:"]
+                .iter()
+                .any(|encoder| name.contains(encoder))
+        });
+        let device = match text(c"alsa.device") {
+            Some(device) => device,
+            // PipeWire gives no `alsa.device` for a card whose outputs it lists untried.
+            None if name?.starts_with("hw:") => part(1).unwrap_or("0"),
+            None => return None,
+        };
+        // PipeWire set not to use card profiles gives `api.alsa.pcm.card` alone.
+        let card = text(c"alsa.card").or_else(|| text(c"api.alsa.pcm.card"));
+        Some(Self {
+            card: card?.parse().ok()?,
+            device: device.parse().ok()?,
+            first_output: first_place && left.is_none_or(|index| index == 0) && !encoder,
+        })
+    }
 }
 
 /// The server's outputs; `None` when no server answers.
 pub(super) fn sinks() -> Option<Vec<Sink>> {
-    let list = Server::connect(LISTS)?.sinks();
-    list.inspect_err(|e| crate::vprintln!("[PULSE]  the outputs could not be listed: {e}"))
+    answered(Server::connect(LISTS)?.sinks())
+}
+
+/// The server's outputs with the name of its default one; `None` when no server answers.
+pub(super) fn sinks_and_default() -> Option<(Vec<Sink>, Option<String>)> {
+    let mut server = Server::connect(LISTS)?;
+    let default = answered(server.info())?.default_sink_name;
+    let default = default.map(|name| name.to_string_lossy().into_owned());
+    Some((answered(server.sinks())?, default))
+}
+
+/// Whether the server is PipeWire speaking PulseAudio's protocol; `None` when none answers.
+pub(super) fn is_pipewire() -> Option<bool> {
+    let name = answered(Server::connect(LISTS)?.info())?.server_name?;
+    Some(name.to_string_lossy().contains("PipeWire"))
+}
+
+fn answered<T>(answer: Result<T, ProtocolError>) -> Option<T> {
+    answer
+        .inspect_err(|e| crate::vprintln!("[PULSE]  request failed: {e}"))
         .ok()
 }
 
@@ -131,9 +206,18 @@ impl Server {
                 let label = sink
                     .description
                     .map_or_else(|| name.clone(), |d| d.to_string_lossy().into_owned());
-                Sink { index, name, label }
+                Sink {
+                    index,
+                    name,
+                    label,
+                    pcm: HwPcm::of(&sink.props, &sink.channel_map),
+                }
             })
             .collect())
+    }
+
+    fn info(&mut self) -> Result<protocol::ServerInfo, ProtocolError> {
+        self.ask(&Command::GetServerInfo)
     }
 
     /// Asks for an event each time an output comes or goes, and waits for them without a limit.

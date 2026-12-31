@@ -33,6 +33,7 @@ pub(in crate::player) fn sink_of(index: u32, name: &str) -> Sink {
         index,
         name: name.to_string(),
         label: name.to_string(),
+        pcm: None,
     }
 }
 
