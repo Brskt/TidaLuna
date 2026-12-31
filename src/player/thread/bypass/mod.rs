@@ -356,11 +356,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// cpal counter) sits frozen at the last shared position while ASIO or exclusive is
     /// engaged, since neither bypass backend writes it. `None` before anything played.
     pub(super) fn live_position_secs(&self) -> Option<f64> {
-        if let Some(via) = self.engaged() {
-            return self.slot(via).last_pos;
+        let bypass = self.last_bypass_position();
+        if self.engaged().is_some() {
+            return bypass;
         }
         let shared = self.effective_position();
-        (shared > 0.0).then_some(shared)
+        // What exclusive left behind is newer than the shared counter.
+        bypass.or((shared > 0.0).then_some(shared))
     }
 
     /// Where a bypass output last stood. In shared this is what exclusive left, `None` once a

@@ -232,6 +232,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if matches!(self.held(), Held::Gone) {
             return;
         }
+        // `None` until a page load's first report. That load seeks by itself later: start at 0.0,
+        // not where the track was last left.
+        self.slot_mut(via).last_pos.get_or_insert(0.0);
         // Held bytes come back as a switch to shared brings them, network or not.
         if matches!(self.switch_rearm(None), SwitchRearm::Reuse(_)) {
             match via {

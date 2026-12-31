@@ -217,6 +217,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // branches never do -> stays None, and a re-assert cannot send a stale format).
         self.last_media_format = None;
         self.duration_announced = false;
+        // A bypass decoder tells it later: the last track's would answer for this one until then.
+        self.current_duration = 0.0;
         self.buffer_stalled = false;
         self.pending_complete = false;
         self.drain_watch = Default::default();
@@ -262,6 +264,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             old_buf.cancel();
         }
         self.stop_decode();
+        // Here and not where shared opens: a bypass output never moves it, and would leave the last
+        // track's position to answer for this one.
+        self.played_samples.store(0, Relaxed);
 
         // The bar snaps to where the load opens instead of lingering on the previous track until
         // the backend's first report. Not a `TimeUpdate`: the SDK adopts those as its position,
@@ -346,7 +351,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         self.current_duration = source_duration;
         self.decoded_samples.store(0, Relaxed);
-        self.played_samples.store(0, Relaxed);
 
         // Emit version once (fire-once at first load)
         if !self.version_emitted {

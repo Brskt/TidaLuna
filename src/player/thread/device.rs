@@ -300,7 +300,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.asio.last_pos = None;
         let released = !self.has_track;
         let seek_to = self
-            .take_user_seek_override()
+            .take_start_position()
             .or(position)
             .or_else(|| {
                 self.current_track_id
@@ -603,6 +603,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     #[cfg(not(target_os = "macos"))]
     fn switch_to_asio(&mut self, id: String) {
         let cut = self.leave_for_bypass(Bypass::Asio);
+        // `last_bypass_position` reads this slot once ASIO is left: it would answer for ASIO.
+        self.exclusive.last_pos = None;
         // Radio: tear down a live exclusive handle, then (re)spawn the ASIO one.
         if let Some(old) = self.exclusive_handle.take() {
             old.shutdown();
@@ -635,6 +637,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return self.park_behind_asio_teardown(old, id, OutputMode::Exclusive);
         }
         self.is_asio_mode = false;
+        // Not before the park above, whose switch reads it again. Kept past that, a Play on ASIO
+        // later would replay an ended track from this position.
+        self.asio.last_pos = None;
         if let Some(old) = self.exclusive_handle.take() {
             old.shutdown();
         }
@@ -705,9 +710,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 self.clear_own_load();
                 self.seeking = false;
                 self.seek_target = None;
-                // The seek queued while the old device was released is still pending,
-                // and this spawn is its last reader: nothing downstream looks at it.
-                let seek_to = self.take_user_seek_override().or(cut.position);
+                // A seek queued while the old device was released, or the position of a load still
+                // paused. Left armed, the next Play would seek there and never start the backend.
+                let seek_to = self.take_start_position().or(cut.position);
                 // A refused decoder ends the track itself: nothing is left to rebuild here.
                 self.spawn_bypass_decoder(via, buffer, seek_to, !cut.was_playing);
                 self.recommit_released_track();

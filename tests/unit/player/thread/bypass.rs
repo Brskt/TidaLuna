@@ -9,7 +9,9 @@ use super::seek_ack_is_current;
 use super::verdict_names_current_stream;
 #[cfg(target_os = "windows")]
 use crate::player::asio::host::{AsioEvent, AsioHandle};
-use crate::player::exclusive::{ExclusiveCommand, ExclusiveEvent, ExclusiveHandle};
+use crate::player::exclusive::{
+    EndpointFailure, ExclusiveCommand, ExclusiveEvent, ExclusiveHandle,
+};
 use crate::player::thread::harness::{Harness, Spy, harness, last_state, load_req, load_req_of};
 use crate::player::thread::wav_fixture::wav_s16_mono;
 use crate::player::{DeviceErrorKind, PlaybackState, PlayerEvent, ResumePolicy};
@@ -1177,6 +1179,39 @@ fn a_held_head_comes_back_without_a_new_load() {
         );
         h.player.stop_decode();
     }
+}
+
+/// No bypass output moves the shared counter: a track lost before its first report must not open
+/// where the last shared track stood.
+#[tokio::test]
+async fn a_track_lost_before_its_first_report_does_not_open_where_another_stood() {
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let _track = ReplayableTrack::set("https://example.invalid/track-2.flac");
+    let mut h = harness();
+    h.player.set_played_position(100.0);
+    let (events, _commands) = engage_exclusive(&mut h);
+    h.player.current_device_id = Some(NO_SUCH_DEVICE_A.to_string());
+    let mut load = load_req(2, "track-2");
+    load.resume_policy = ResumePolicy::SdkSeeks;
+    let _ = h.player.handle_load(load, false);
+    let stream_id = h.player.exclusive.stream_id.unwrap();
+    let length = ExclusiveEvent::Duration {
+        stream_id,
+        secs: 200.0,
+    };
+    let lost = ExclusiveEvent::EndpointFailed(EndpointFailure::Lost("unplugged".into()));
+    for event in [length, lost] {
+        events.send(event).unwrap();
+    }
+    h.player.poll_exclusive_events();
+
+    h.player.handle_set_audio_device(
+        NO_SUCH_DEVICE_A.to_string(),
+        crate::player::OutputMode::Exclusive,
+    );
+    h.player.handle_play();
+
+    assert_eq!(h.player.exclusive.last_pos, Some(0.0));
 }
 
 /// The page still shows its mode after one refused track, and picks nothing again.
