@@ -32,7 +32,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let Some(via) = self.engaged() else {
             return BypassStart::NotEngaged;
         };
-        if via == Bypass::Asio && !self.ensure_asio_handle() {
+        let ready = match via {
+            Bypass::Exclusive => self.ensure_exclusive_handle(),
+            Bypass::Asio => self.ensure_asio_handle(),
+        };
+        if !ready {
             return BypassStart::NotEngaged;
         }
         let seek_to = self.take_start_position();

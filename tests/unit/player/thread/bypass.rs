@@ -1194,6 +1194,84 @@ fn a_held_head_comes_back_without_a_new_load() {
     }
 }
 
+/// The refusals that wait for the next Play when nothing plays.
+const REFUSALS: [&str; 4] = ["lookup", "open", "busy", "format"];
+
+/// Picks exclusive with nothing playing, at 33 s, and has the engine refuse: only what that refusal
+/// says is left in the events.
+fn refuse_an_exclusive_pick(h: &mut Harness, refusal: &str) {
+    h.player.is_playing = false;
+    h.player.set_played_position(33.0);
+    h.player.handle_set_audio_device(
+        NO_SUCH_DEVICE_A.to_string(),
+        crate::player::OutputMode::Exclusive,
+    );
+    // Not `engage_exclusive`: the mode is the pick's to set.
+    let (handle, events, _commands) = ExclusiveHandle::for_test();
+    h.player.exclusive_handle = Some(handle);
+    let refusal = match refusal {
+        "lookup" => ExclusiveEvent::DeviceNotFound("gone".into()),
+        "open" => ExclusiveEvent::EndpointFailed(EndpointFailure::GoneAtOpen("gone".into())),
+        "busy" => ExclusiveEvent::DeviceLocked("busy".into()),
+        _ => ExclusiveEvent::FormatUnsupported { stream_id: 7 },
+    };
+    events.send(refusal).unwrap();
+    h.events.lock().unwrap().clear();
+    h.player.poll_exclusive_events();
+}
+
+/// The page's load awaits a length, playing or not.
+#[test]
+fn a_pick_refused_before_the_length_answers_the_load() {
+    for refusal in REFUSALS {
+        let mut h = harness();
+        let _slot = hold_a_landed_track(&mut h, false);
+
+        refuse_an_exclusive_pick(&mut h, refusal);
+
+        let events = h.events.lock().unwrap();
+        let length = |ev: &PlayerEvent| matches!(ev, PlayerEvent::Duration(..));
+        assert!(events.iter().any(length), "{refusal}: {events:?}");
+    }
+}
+
+/// An exclusive pick with the track paused in shared, or ended. A refusal told there turns
+/// exclusive off under a switch that still shows it, and TIDAL's answer loses the place.
+#[test]
+fn a_pick_refused_while_nothing_plays_waits_for_the_next_play() {
+    for (refusal, ended) in REFUSALS
+        .into_iter()
+        .flat_map(|it| [(it, false), (it, true)])
+    {
+        let mut h = harness();
+        let _slot = hold_a_landed_track(&mut h, true);
+        if ended {
+            h.player.has_track = false;
+            h.player.current_track_id = None;
+        }
+
+        refuse_an_exclusive_pick(&mut h, refusal);
+
+        let case = format!("{refusal}, ended {ended}");
+        assert!(
+            h.events.lock().unwrap().is_empty(),
+            "{case}: {:?}",
+            h.events
+        );
+        assert!(h.player.is_exclusive_mode, "{case}");
+        assert!(
+            h.player.exclusive_handle.is_none(),
+            "{case}: dead engine kept"
+        );
+        assert_eq!(h.player.exclusive.stream_id, None, "{case}");
+        if !ended {
+            h.player.handle_play();
+            assert!(h.player.exclusive.stream_id.is_some(), "{case}");
+            assert_eq!(h.player.exclusive.last_pos, Some(33.0), "{case}");
+        }
+    }
+}
+
 /// A device that refuses after a Pause never says `paused`: the media keys would keep pausing.
 #[test]
 fn a_pause_taken_while_the_device_opens_is_told() {
@@ -1274,6 +1352,37 @@ fn a_released_track_that_shared_output_refuses_waits_for_the_next_play() {
         };
         assert_eq!(events.iter().filter(tried).count(), 2, "{events:?}");
         assert_eq!(h.player.effective_position(), 26.0, "{via:?}");
+    }
+}
+
+/// The list without the device can beat the loss to TIDAL, which leaves exclusive with no output
+/// to open. A told error gets a STOP, and the track comes back at 0:00 in shared.
+#[test]
+fn a_paused_track_left_with_no_output_waits_for_the_play() {
+    use crate::player::OutputMode::{Exclusive, Shared};
+    for back_to in [Exclusive, Shared] {
+        let mut h = harness();
+        let _slot = hold_a_landed_track(&mut h, true);
+        h.player.is_exclusive_mode = true;
+        h.player.is_playing = false;
+        h.player.exclusive.last_pos = Some(26.0);
+
+        for (device, mode) in [
+            (NO_SUCH_DEVICE_B, Shared),
+            (NO_SUCH_DEVICE_A, Shared),
+            (NO_SUCH_DEVICE_A, back_to),
+        ] {
+            h.player.handle_set_audio_device(device.to_string(), mode);
+        }
+
+        assert!(h.events.lock().unwrap().is_empty(), "{:?}", h.events);
+        assert_eq!(h.player.exclusive.stream_id, None, "opened before the Play");
+        h.player.handle_play();
+        let place = match back_to {
+            Exclusive => h.player.exclusive.last_pos.unwrap(),
+            _ => h.player.effective_position(),
+        };
+        assert_eq!(place, 26.0, "{back_to:?}");
     }
 }
 
@@ -1387,6 +1496,23 @@ fn a_play_no_output_takes_is_told_active_unless_live_or_replaced() {
             "exclusive {exclusive}, live {live}, replaced {replaced}"
         );
     }
+}
+
+/// A Play taken while an ASIO driver drains starts nothing itself: the switch parked behind that
+/// driver does. Left waiting for the next Play, the track would stay silent.
+#[test]
+fn a_released_track_starts_with_the_switch_that_owes_it_a_play() {
+    let mut h = harness();
+    let _slot = hold_a_landed_track(&mut h, true);
+    h.player.has_track = false;
+    h.player.is_playing = true;
+
+    h.player.apply_device_switch(
+        NO_SUCH_DEVICE_A.to_string(),
+        crate::player::OutputMode::Exclusive,
+    );
+
+    assert!(h.player.exclusive.stream_id.is_some() && h.player.is_playing);
 }
 
 /// The page's load awaits a length. A DASH track that exclusive refuses before sending one goes

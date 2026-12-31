@@ -193,17 +193,22 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if Instant::now() < at {
             return;
         }
-        self.slot_mut(via).release_at = None;
-        self.free_backend_now();
-        self.settle_seek_on_release();
-        // Both cleared: the next Play re-arms (decide_play ReArm) and a same-track reload reopens
-        // instead of being skipped as idempotent.
-        self.has_track = false;
-        self.set_committed_track(None);
+        self.release_paused_track(via);
         crate::vprintln!(
             "{} Released the idle device (other apps can use it)",
             via.tag()
         );
+    }
+
+    /// The device goes back, the bytes and the position stay for the next Play.
+    pub(super) fn release_paused_track(&mut self, via: Bypass) {
+        self.slot_mut(via).release_at = None;
+        self.free_backend_now();
+        self.settle_seek_on_release();
+        // Both cleared: the next Play takes the released bytes or re-arms, and a same-track reload
+        // reopens instead of being skipped as idempotent.
+        self.has_track = false;
+        self.set_committed_track(None);
     }
 
     /// Leaves a bypass output for shared after `error`, which the page hears first. The reader is

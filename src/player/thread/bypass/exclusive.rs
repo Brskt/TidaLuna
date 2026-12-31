@@ -11,6 +11,15 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
+    /// A device that would not open while nothing played left no render behind: a new render is
+    /// spawned. `false`: the OS refused the thread, and the mode is off.
+    pub(super) fn ensure_exclusive_handle(&mut self) -> bool {
+        match self.current_device_id.clone() {
+            Some(id) if self.exclusive_handle.is_none() => self.spawn_exclusive(&id),
+            _ => true,
+        }
+    }
+
     /// A fresh `stream_id` makes the render drop the prior decoder's stale PushPcm. No `Stop`
     /// (it emits `Stopped`, which clears the host-side track); the new `StartStream` is the
     /// reset. `false`: the track is already ended (no handle, or the OS refused the thread).
@@ -145,7 +154,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // second time. Answered as a device gone at open, which settles the load.
                 ExclusiveEvent::DeviceNotFound(e) => {
                     crate::vprintln!("{TAG} Device not found: {e}");
-                    self.end_stream_on_lost_endpoint(self.gone_at_open());
+                    if !self.leave_open_to_the_play() {
+                        self.end_stream_on_lost_endpoint(self.gone_at_open());
+                    }
                 }
                 ExclusiveEvent::ModeDisabled(e) => {
                     crate::vprintln!(
@@ -159,9 +170,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 }
                 ExclusiveEvent::DeviceLocked(e) => {
                     crate::vprintln!("{TAG} Device locked by another process: {e}");
-                    self.fall_back(VIA, DeviceErrorKind::Locked);
+                    if !self.leave_open_to_the_play() {
+                        self.fall_back(VIA, DeviceErrorKind::Locked);
+                    }
                 }
                 ExclusiveEvent::FormatUnsupported { stream_id } => {
+                    crate::vprintln!("{TAG} Format refused for stream {stream_id}");
+                    // A device plugged back a moment ago refuses every format.
+                    if self.leave_open_to_the_play() {
+                        continue;
+                    }
                     // Per-track skip: remember this track; its shared re-arm must not
                     // loop back into exclusive, but keep exclusive on globally
                     // (ExclusiveFormatUnsupported is not in the frontend disable list).
@@ -192,7 +210,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     }
                     EndpointFailure::GoneAtOpen(e) => {
                         crate::vprintln!("{TAG} exclusive endpoint gone at open: {e}");
-                        self.end_stream_on_lost_endpoint(self.gone_at_open());
+                        if !self.leave_open_to_the_play() {
+                            self.end_stream_on_lost_endpoint(self.gone_at_open());
+                        }
                     }
                     EndpointFailure::Broken(e) => {
                         crate::verr!("{TAG} endpoint failed, re-arming shared: {e}");
@@ -215,7 +235,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // hook turns one into anything. Judged on `is_finished`, a FACT not a deadline:
         // there is no healthy state it can misread, which is why polling it is safe
         // where a timer would not be.
-        if backend_died && self.is_exclusive_mode {
+        if backend_died && self.is_exclusive_mode && self.exclusive_handle.is_some() {
             crate::verr!("{TAG} render thread died; re-arming shared");
             self.fall_back(VIA, DeviceErrorKind::ExclusiveBackendDied);
         }
@@ -225,6 +245,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         } else {
             self.exclusive_handle = None;
         }
+    }
+
+    /// Nobody asked for sound: a device that would not open is not spoken of, as in shared, and the
+    /// next Play asks it again. `false`: a track plays, or a load still awaits its length.
+    fn leave_open_to_the_play(&mut self) -> bool {
+        if self.is_playing || self.awaits_length() {
+            return false;
+        }
+        self.release_paused_track(Bypass::Exclusive);
+        self.exclusive_handle = None;
+        crate::vprintln!("{TAG} nothing plays: the next Play opens the device again");
+        true
     }
 
     /// The device went before the stream opened. A load ends there, on the shared open's NotFound;

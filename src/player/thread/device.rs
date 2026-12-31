@@ -322,6 +322,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
+    /// Released, by a lost device or an idle one, and paused: only the next Play opens an output. A
+    /// device just plugged back is missing or refuses to open for a moment, and TIDAL answers that
+    /// error with a STOP.
+    #[cfg(not(target_os = "macos"))]
+    fn awaits_play(&self) -> bool {
+        !self.has_track && !self.is_playing && matches!(self.held(), Held::Track(_))
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn reuse_in_shared(&mut self, position: Option<f64>, was_seeking: bool) {
         // Neither moves in shared output, and no load follows to clear them: a later Play would
@@ -540,8 +548,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     }
                 }
                 // Exclusive omits has_track (unlike shared): a track-change set arrives
-                // after stop cleared it and re-arming would double-load. is_exclusive_mode
-                // implies a live handle; a dead pipeline still re-arms.
+                // after stop cleared it and re-arming would double-load. A handle dropped for a
+                // device that would not open is spawned by the next Play or load.
                 OutputMode::Exclusive => {
                     if self.is_exclusive_mode
                         && self.current_device_id.as_deref() == Some(id.as_str())
@@ -752,6 +760,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         crate::vprintln!("[AUDIO] Switched to {} output: {id}", via.name());
         self.current_device_id = Some(id);
 
+        if self.awaits_play() {
+            self.slot_mut(via).last_pos = cut.position;
+            return;
+        }
+
         match self.switch_rearm(super::retained_track()) {
             // A reusable buffer feeds the decoder directly: no re-download, network or not. No new
             // load: clear the load bookkeeping.
@@ -796,6 +809,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // This position is the held buffer's: a reuse takes it as it is, and a replay checks it
         // first. The source is CURRENT_TRACK's: a polled Stopped may have nulled current_track_id.
         let position = self.slot(via).last_pos;
+        if self.awaits_play() {
+            // Shared reads what a bypass output left in the exclusive slot.
+            self.asio.last_pos = None;
+            self.exclusive.last_pos = position;
+            return;
+        }
         let was_playing = self.is_playing;
         match self.switch_rearm(super::retained_track()) {
             // Rebuilt in place on the held bytes. A seek the backend never acked is re-armed
