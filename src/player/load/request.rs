@@ -116,8 +116,8 @@ impl Player {
         event_seq
     }
 
-    /// `opening` is unused by a re-assert in place, which keeps its position, and by a restart of
-    /// the committed track, which opens at 0.
+    /// `opening` is unused by a re-assert in place, which keeps its position, and by a restart,
+    /// which opens at 0.
     pub fn load(&self, track: TrackInfo, intent: LoadIntent, opening: ResumePolicy) {
         let LoadIntent { restart, want_play } = intent;
         // Idempotent reconcile: when the SDK re-loads the track currently COMMITTED in
@@ -207,7 +207,9 @@ impl Player {
             return;
         }
         // `want_play` carries the SELECT's play intent: the page sends no player.play of its own.
-        let opening = if same_committed && restart {
+        // A seek kept for the track's last play instance is not this one's, even with another track
+        // asked for in between.
+        let opening = if restart {
             ResumePolicy::Restart
         } else {
             opening
