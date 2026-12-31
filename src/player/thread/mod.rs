@@ -292,6 +292,10 @@ pub(super) struct PlayerThread<F> {
     is_asio_mode: bool,
     #[cfg(not(target_os = "macos"))]
     asio: bypass::BypassSlot,
+    // The output that refused the current track alone, for its rate or format. The page still shows
+    // its mode, and sends no device when the queue moves on: the next track takes it back.
+    #[cfg(not(target_os = "macos"))]
+    retake: Option<bypass::Bypass>,
     // ASIO progress watchdog: anchor reset on Active and on each forward TimeUpdate. If the
     // clock is started+playing but the position never advances within the timeout, a genuine
     // driver failure not recovered by the asio_message reset path -> fall back to shared, and the
@@ -466,6 +470,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             is_asio_mode: false,
             #[cfg(not(target_os = "macos"))]
             asio: Default::default(),
+            #[cfg(not(target_os = "macos"))]
+            retake: None,
             #[cfg(target_os = "windows")]
             asio_watchdog_at: None,
             #[cfg(target_os = "windows")]

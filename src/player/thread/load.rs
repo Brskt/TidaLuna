@@ -286,6 +286,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let page_owns_position =
             resume_policy == ResumePolicy::SdkSeeks && self.start_position().is_none();
 
+        #[cfg(not(target_os = "macos"))]
+        self.retake_output();
+
         // A paused restore enters paused, a deferred play folds into the start. Skipped for a
         // track this output cannot play (rate or format), leaving it shared without re-engaging.
         #[cfg(not(target_os = "macos"))]

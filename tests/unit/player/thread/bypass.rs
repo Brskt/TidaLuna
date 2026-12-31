@@ -1179,6 +1179,25 @@ fn a_held_head_comes_back_without_a_new_load() {
     }
 }
 
+/// The page still shows its mode after one refused track, and picks nothing again.
+#[tokio::test]
+async fn the_next_load_takes_back_the_output_that_refused_a_track() {
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let _slot = CurrentTrackSlot::clear();
+    let mut h = harness();
+    let (events, _commands) = engage_exclusive(&mut h);
+    h.player.exclusive.stream_id = Some(7);
+    h.player.current_device_id = Some(NO_SUCH_DEVICE_A.to_string());
+    let refused = ExclusiveEvent::FormatUnsupported { stream_id: 7 };
+    events.send(refused).unwrap();
+    h.player.poll_exclusive_events();
+    assert!(!h.player.is_exclusive_mode);
+
+    let _ = h.player.handle_load(load_req(1, "track-2"), false);
+
+    assert!(h.player.is_exclusive_mode);
+}
+
 /// The newer load, asked for again, would lose its Play.
 #[test]
 fn a_switch_leaves_the_load_of_the_retained_track_in_flight() {

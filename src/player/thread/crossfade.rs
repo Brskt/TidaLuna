@@ -109,10 +109,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return;
         }
         // Exclusive and ASIO carry no resampler and must release the device on a
-        // format change: neither can host an overlap.
+        // format change: neither can host an overlap, nor be taken back during one.
         #[cfg(not(target_os = "macos"))]
         {
-            if self.is_exclusive_mode || self.is_asio_mode {
+            if self.is_exclusive_mode || self.is_asio_mode || self.retake.is_some() {
                 return;
             }
         }

@@ -214,6 +214,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             Bypass::Exclusive => self.is_exclusive_mode = false,
             Bypass::Asio => self.is_asio_mode = false,
         }
+        self.retake = matches!(
+            error,
+            DeviceErrorKind::ExclusiveFormatUnsupported | DeviceErrorKind::AsioRateUnsupported
+        )
+        .then_some(via);
         (self.callback)(PlayerEvent::DeviceError(error));
         self.rearm_shared(via, error);
     }

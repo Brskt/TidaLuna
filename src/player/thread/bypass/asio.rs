@@ -337,14 +337,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             && let Some((id, mode)) = self.pending_device_switch.take()
         {
             crate::vprintln!("[ASIO] teardown: parked switch re-dispatched");
+            self.forget_refusals_of_another_device(&id);
             // The driver is gone. A mode this track cannot play would keep the current output,
-            // and there is none: shared plays it.
-            let mode = if self.is_asio_mode && self.skips_current_track(mode) {
-                OutputMode::Shared
+            // and there is none: shared plays it, and the next track takes the mode.
+            if self.is_asio_mode && self.skips_current_track(mode) {
+                self.retake = Bypass::of(mode);
+                self.apply_device_switch(id, OutputMode::Shared);
             } else {
-                mode
-            };
-            self.apply_device_switch(id, mode);
+                self.apply_device_switch(id, mode);
+            }
         }
     }
 

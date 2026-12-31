@@ -67,9 +67,9 @@ pub(super) struct BypassSlot {
     /// Debounced device release, armed on an idle held device. Cleared on resume, load and
     /// re-engage: a short pause or a track-change stop->load never releases.
     pub(super) release_at: Option<Instant>,
-    /// The canonical id of a track this output cannot play (rate or format). Its shared re-arm
-    /// must not engage the output again (loop); other tracks keep using it. Cleared when a
-    /// different track loads.
+    /// The canonical id of a track the device in use cannot play here (rate or format). Its shared
+    /// re-arm must not engage the output again (loop); other tracks keep using it. Cleared when a
+    /// different track loads, the device changes or the output engages again.
     pub(super) skip_track: Option<String>,
 }
 

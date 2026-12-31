@@ -400,7 +400,27 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         })
     }
 
+    /// A refusal is the answer of the device in use: a switch to another one forgets it.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn forget_refusals_of_another_device(&mut self, id: &str) {
+        if self.current_device_id.as_deref().is_none_or(|it| it == id) {
+            return;
+        }
+        // The default output and the device behind it are two ids of one device.
+        if self.cpal_stream.is_some()
+            && self.current_output_name.is_some()
+            && self.outputs.resolved_name(id) == self.current_output_name
+        {
+            return;
+        }
+        self.exclusive.skip_track = None;
+        self.asio.skip_track = None;
+    }
+
     pub(super) fn handle_set_audio_device(&mut self, id: String, mode: OutputMode) {
+        // The pick of another mode is newer than the one a refused track left waiting.
+        #[cfg(not(target_os = "macos"))]
+        self.retake.take_if(|via| Bypass::of(mode) != Some(*via));
         // An ASIO teardown is still draining driver-side: two driver instances
         // must never coexist and the old one still holds its KS claim: park
         // the switch (latest wins); poll_asio_teardown re-dispatches it.
@@ -409,6 +429,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.pending_device_switch = Some((id, mode));
             return;
         }
+        // Before the returns below, which record the new device and stop there.
+        #[cfg(not(target_os = "macos"))]
+        self.forget_refusals_of_another_device(&id);
         // No exclusive engine on macOS. Unreported, the refusal would leave TIDAL's switch
         // on a mode nobody applies; kept as asked, the mode would reopen the output at each play.
         #[cfg(target_os = "macos")]
@@ -493,21 +516,27 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.cancel_crossfade();
         #[cfg(not(target_os = "macos"))]
         {
-            // Per-track mode skip: bail BEFORE retiring the live reader below. Toggling to
-            // a mode this track can't do (e.g. ASIO while it plays in exclusive due to
-            // asio_skip_track) must not kill the live decoder with nothing re-armed: that
-            // leaves silence with stale is_playing/mode flags. Keep the current backend
-            // playing; the skip clears on the next different-track load.
+            // Per-track mode skip: bail BEFORE retiring the live reader below. A mode this track
+            // can't do must not kill the live decoder with nothing re-armed: that leaves silence
+            // with stale is_playing/mode flags. `skip_track` says when the mark clears.
             if let Some(via) = Bypass::of(mode)
                 && self.skips_current_track(mode)
             {
-                self.current_device_id = Some(id);
                 // Several refusals set this mark, and each logs its own reason where it decides:
                 // name the effect here, never a cause.
                 crate::vprintln!(
-                    "{} skip: this track is marked to play shared; keeping the current output",
+                    "{} skip: this track plays shared, the next one takes the mode",
                     via.tag()
                 );
+                self.retake = Some(via);
+                match self.engaged() {
+                    // Kept in the other bypass, the next track would stay there too.
+                    Some(left) if left != via => {
+                        self.retire_bypass_reader(left);
+                        self.bypass_to_shared(left, id);
+                    }
+                    _ => self.current_device_id = Some(id),
+                }
                 return;
             }
             // Retire any live exclusive/asio reader before the new stream contends
@@ -549,6 +578,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         #[cfg(target_os = "windows")]
         self.drain_session_events();
         self.stop_decode();
+        self.retake = None;
         // A stale device-loss signal must not trigger a shared-cpal rebuild in a bypass mode.
         self.cpal_stream_error = None;
 
@@ -608,19 +638,53 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if let Some(old) = self.exclusive_handle.take() {
             old.shutdown();
         }
-        let Some(handle) = ExclusiveHandle::spawn::<SystemDevice>(
-            id.clone(),
-            self.exclusive_gain.clone(),
-            self.normalization.clone(),
-        ) else {
+        if !self.spawn_exclusive(&id) {
             // Not `ExclusiveModeNotAllowed`: the device was never asked, and that kind rewrites
             // the page's mode. With the pipeline gone, the track comes back shared.
             (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::Unknown));
             return self.rearm_shared_after_refused_backend(Bypass::Exclusive, cut);
-        };
-        self.is_exclusive_mode = true;
-        self.exclusive_handle = Some(handle);
+        }
         self.resume_in_bypass(Bypass::Exclusive, id, cut);
+    }
+
+    /// `false`: the OS refused the thread, and the mode stays off.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn spawn_exclusive(&mut self, id: &str) -> bool {
+        self.exclusive_handle = ExclusiveHandle::spawn::<SystemDevice>(
+            id.to_string(),
+            self.exclusive_gain.clone(),
+            self.normalization.clone(),
+        );
+        self.is_exclusive_mode = self.exclusive_handle.is_some();
+        self.is_exclusive_mode
+    }
+
+    /// Before a load starts: the output that refused the track before this one is asked again.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn retake_output(&mut self) {
+        let Some(via) = self.retake else {
+            return;
+        };
+        // The same track again, or a switch parked behind a draining ASIO driver: that switch would
+        // give the output up again.
+        if self.slot(via).skip_track.is_some()
+            || self.engaged().is_some()
+            || self.pending_device_switch.is_some()
+        {
+            return;
+        }
+        let Some(id) = self.current_device_id.clone() else {
+            return;
+        };
+        self.leave_for_bypass(via);
+        crate::vprintln!("{} taken back after a track it refused", via.tag());
+        match via {
+            Bypass::Exclusive => {
+                self.spawn_exclusive(&id);
+            }
+            // The start of the track opens its driver.
+            Bypass::Asio => self.is_asio_mode = true,
+        }
     }
 
     /// Brings the track back on the backend just spawned.
@@ -628,6 +692,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     fn resume_in_bypass(&mut self, via: Bypass, id: String, cut: Interrupted) {
         // A stale release timer from a prior session must not hand back the device just taken.
         self.slot_mut(via).release_at = None;
+        // Asked again, the device answers again: a load that skipped the backend with its mode on
+        // would build a shared pipeline that no Play reaches.
+        self.slot_mut(via).skip_track = None;
         crate::vprintln!("[AUDIO] Switched to {} output: {id}", via.name());
         self.current_device_id = Some(id);
 
