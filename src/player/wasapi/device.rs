@@ -90,6 +90,12 @@ impl ExclusiveStream for WasapiStream {
         Ok(self.client.get_available_space_in_frames()? as usize)
     }
 
+    fn check(&mut self) -> Result<(), EndpointFailure> {
+        // The call Windows documents as failing once the device is gone.
+        self.client.get_current_padding()?;
+        Ok(())
+    }
+
     fn write(&mut self, data: &[u8]) -> Result<(), EndpointFailure> {
         // Exclusive event mode requires full-buffer packets: zero-pad a short tail (track end),
         // else the write returns AUDCLNT_E_BUFFER_SIZE_ERROR and drops the last frames.

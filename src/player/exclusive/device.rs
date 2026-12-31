@@ -32,6 +32,12 @@ pub(in crate::player) trait ExclusiveStream {
 
     fn free_frames(&mut self) -> Result<usize, EndpointFailure>;
 
+    /// Asked while paused, when nothing else touches the device: `Err` once it is gone. A system
+    /// that tells the player of the loss another way needs no answer here.
+    fn check(&mut self) -> Result<(), EndpointFailure> {
+        Ok(())
+    }
+
     /// Queue whole frames, no more than `free_frames` reported. `Err` ends the stream: a failure
     /// the device survives is logged and costs that audio alone.
     fn write(&mut self, data: &[u8]) -> Result<(), EndpointFailure>;

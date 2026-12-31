@@ -284,6 +284,11 @@ impl ExclusiveStream for FakeStream {
         Ok(FAKE_BUFFER - self.queued.len() / FRAME_BYTES)
     }
 
+    /// Only a paused stream is asked, and this device is gone by then.
+    fn check(&mut self) -> Result<(), EndpointFailure> {
+        Err(EndpointFailure::Lost("unplugged".into()))
+    }
+
     fn write(&mut self, data: &[u8]) -> Result<(), EndpointFailure> {
         self.queued.extend_from_slice(data);
         Ok(())
@@ -300,6 +305,37 @@ impl ExclusiveStream for FakeStream {
             self.wait(0);
         }
     }
+}
+
+/// Nothing is written during a pause: unchecked, the loss would wait for the next Play, long
+/// after TIDAL had moved to another output.
+#[test]
+fn a_device_lost_during_a_pause_is_told_without_a_play() {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    cmd_tx
+        .send(ExclusiveCommand::StartStream(stream_seven(true)))
+        .unwrap();
+    let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+    let render = std::thread::spawn(move || {
+        render_thread::<FakeDevice>(
+            "fake".into(),
+            cmd_rx,
+            event_tx,
+            gain,
+            Normalization::default(),
+        )
+    });
+
+    let lost = |ev: &ExclusiveEvent| {
+        matches!(ev, ExclusiveEvent::EndpointFailed(EndpointFailure::Lost(_)))
+    };
+    let wait = Duration::from_secs(10);
+    let told = std::iter::from_fn(|| event_rx.recv_timeout(wait).ok()).any(|ev| lost(&ev));
+    // Kept until here: a closed channel would end the render another way.
+    drop(cmd_tx);
+    render.join().unwrap();
+    assert!(told);
 }
 
 #[test]

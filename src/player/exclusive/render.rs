@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,8 @@ fn position_frames(secs: f64, sample_rate: u32) -> u64 {
 pub(in crate::player) const EVENT_WAIT_RUNNING_MS: u32 = 50;
 /// Wait while priming, spent whole: a stopped clock drains nothing.
 const EVENT_WAIT_PRIMING_MS: u32 = 5;
+/// Between two looks at a paused stream's device.
+const PAUSED_CHECK: Duration = Duration::from_millis(200);
 
 /// Wall-clock accounting for the render loop: a span outlasting one event wait plus two
 /// buffers is a stall. An iteration count cannot find one, saying how often the loop turned
@@ -45,8 +48,7 @@ struct StallProbe {
     /// Longest span treated as normal, re-derived from the negotiated buffer: a driver
     /// realigning it moves the bar too.
     threshold: Duration,
-    /// Start of the open span, or `None` while the loop is parked on a `recv` whose wait
-    /// is unbounded by design.
+    /// Start of the open span, or `None` while the loop waits for a command on purpose.
     since: Option<Instant>,
 }
 
@@ -452,9 +454,7 @@ impl<S: ExclusiveStream> RenderContext<S> {
             self.client_started = false;
             self.pending_start = true;
             self.state = RenderState::Paused;
-            // From here the loop blocks on `recv` and nothing downstream
-            // reports again until a command wakes it. Only `release_device`
-            // hands the device back, never a pause.
+            // A pause keeps the device: only a release, a shutdown or a failure gives it back.
             crate::vprintln!("{TAG} render paused, endpoint still held (stream {stream_id})");
             let _ = event_tx.send(ExclusiveEvent::StateChange {
                 opened_under: self.opened_under,
@@ -652,6 +652,7 @@ fn render_thread_inner<D: ExclusiveDevice>(
     let mut diag_min_rem = usize::MAX;
 
     let mut stall = StallProbe::new();
+    let mut looked = Instant::now();
     loop {
         // Every `continue` in the arms below lands here; this lap is what makes the
         // accounting exhaustive: a call nobody wrapped is still reported, charged to the
@@ -1071,15 +1072,27 @@ fn render_thread_inner<D: ExclusiveDevice>(
             }
 
             RenderState::Paused => {
-                // Unbounded by design, like the Idle arm: a paused render waits on a user action.
+                // Nothing is written during a pause: without this check the loss would show at the
+                // next Play, after TIDAL has seen a list without the device. It runs by the time
+                // elapsed, not on a quiet channel, which a decoder filling the cushion keeps busy.
+                if looked.elapsed() >= PAUSED_CHECK {
+                    looked = Instant::now();
+                    if let Some(stream) = &mut ctx.stream {
+                        stream.check()?;
+                    }
+                    stall.lap("check");
+                }
+                // Not measured, like the Idle arm: a paused render waits on a user action.
                 stall.park();
-                let cmd = cmd_rx.recv();
+                let cmd = cmd_rx.recv_timeout(PAUSED_CHECK);
                 stall.arm();
                 let handler = match &cmd {
                     Ok(c) => c.label(),
-                    Err(_) => "disconnect",
+                    Err(RecvTimeoutError::Timeout) => "wait",
+                    Err(RecvTimeoutError::Disconnected) => "disconnect",
                 };
                 match cmd {
+                    Err(RecvTimeoutError::Timeout) => {}
                     Ok(ExclusiveCommand::Play { stream_id }) => {
                         // Falls through on the latched branch, like the Playing arm's Pause:
                         // an early exit would leave the probe's span open.
@@ -1122,7 +1135,7 @@ fn render_thread_inner<D: ExclusiveDevice>(
                     Ok(ExclusiveCommand::ReleaseDevice) => {
                         ctx.release_device(&mut device);
                     }
-                    Ok(ExclusiveCommand::Shutdown) | Err(_) => {
+                    Ok(ExclusiveCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                         ctx.stop_stream();
                         return Ok(());
                     }
