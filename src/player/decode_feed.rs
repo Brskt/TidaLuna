@@ -13,7 +13,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
-use crate::player::buffer::{RamBuffer, ReadStop};
+use crate::player::buffer::{RamBuffer, ReadStop, TrackHeader};
 use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
 use crate::player::rewindable::rewindable;
 use crate::player::seek_request::{Attempt, Miss, PendingSeek, SeekRequest};
@@ -170,6 +170,14 @@ pub(super) fn run<S: FeedSink>(
         .count() as u32;
     sink.adopt_format(codec_params);
     let duration_secs = crate::player::length::track_secs(&track, sample_rate, whole);
+    // A retired decoder's count was cut short, and its 0 would pass for the track's length.
+    if !cancel.load(Relaxed) {
+        whole.note_header(TrackHeader {
+            sample_rate,
+            channels: channels as u16,
+            duration: duration_secs,
+        });
+    }
 
     // StartStream FIRST at offset 0 makes the backend adopt this stream_id and open the
     // device immediately, rather than staying silent while a forward seek into

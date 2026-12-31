@@ -299,6 +299,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     .and_then(|tid| self.resume_store.get(tid))
             })
             .unwrap_or(0.0);
+        if !self.duration_announced && !self.announce_held_length() {
+            return;
+        }
         // A bypass output never moved the shared counter, which a refused rebuild keeps.
         self.set_played_position(seek_to);
         match self.rebuild_held_pipeline(seek_to, OpenBy::Request, was_seeking) {
@@ -328,6 +331,30 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     self.handle_pause();
                 }
                 self.answer_abandoned_seek(was_seeking.then_some(seek_to));
+            }
+        }
+    }
+
+    /// The backend went before the track's length reached the page, which still awaits it. Such a
+    /// track is whole in memory (`switch_rearm`): its header is read without waiting. `false`: it
+    /// cannot be read, and the track has ended.
+    #[cfg(not(target_os = "macos"))]
+    fn announce_held_length(&mut self) -> bool {
+        let Some(buffer) = self.current_buffer.as_ref() else {
+            return true;
+        };
+        let length = match buffer.header() {
+            Some(header) => Ok(header.duration),
+            None => super::output::probe_audio_format(buffer).map(|probe| probe.duration),
+        };
+        match length {
+            Ok(secs) => {
+                self.announce_length(secs);
+                true
+            }
+            Err(e) => {
+                self.end_failed_track(e, MediaErrorCode::UnreadableFile, None);
+                false
             }
         }
     }
@@ -844,12 +871,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         seek_to: f64,
         by: OpenBy,
     ) -> Result<(), DeviceErrorKind> {
-        // Track unchanged on a switch/recovery: the format is known. Re-probing
-        // here would block the player thread on a mid-stream buffer, which means
-        // silence since the pipeline is already torn down. Reuse the format for the
-        // cpal open; the decode thread re-probes on its own thread.
-        let sr = self.sample_rate;
-        let ch = self.channels;
+        // The track's own format, whichever output read its header: the last shared stream may
+        // have played another one. Not probed here, which would block the player thread on a
+        // mid-stream buffer.
+        let (sr, ch) = match buffer.header() {
+            Some(header) => (header.sample_rate, header.channels),
+            None => (self.sample_rate, self.channels),
+        };
 
         let device = self.resolve_output_device(by)?;
 

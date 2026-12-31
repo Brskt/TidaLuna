@@ -262,6 +262,15 @@ impl Inner {
     }
 }
 
+/// What a decoder or a probe read of the whole track.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TrackHeader {
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+    /// 0 when unknown.
+    pub(crate) duration: f64,
+}
+
 /// Shared state between readers, writers, and the async download loop.
 struct SharedState {
     inner: Mutex<Inner>,
@@ -284,6 +293,8 @@ struct SharedState {
     owner: OnceLock<Arc<OriginCell>>,
     /// The decoder is past its probe, which a cut-short read would fail for good.
     demuxing: AtomicBool,
+    /// What the first reader of the header found, for an output opened again on these bytes.
+    header: OnceLock<TrackHeader>,
     /// The download filling this buffer. A buffer that arrived complete carries one that
     /// is already cancelled rather than none at all: every accessor stays total, and a
     /// download whose handle went missing cannot be mistaken for one that needs no
@@ -368,6 +379,7 @@ impl RamBuffer {
             seek_asked: AtomicU32::new(0),
             seek_taken: AtomicU32::new(0),
             demuxing: AtomicBool::new(false),
+            header: OnceLock::new(),
             owner: OnceLock::new(),
             download: DownloadHandle {
                 owner: AtomicU8::new(owner.as_bits()),
@@ -423,6 +435,7 @@ impl RamBuffer {
             seek_asked: AtomicU32::new(0),
             seek_taken: AtomicU32::new(0),
             demuxing: AtomicBool::new(false),
+            header: OnceLock::new(),
             owner: OnceLock::new(),
             // Complete on arrival: cancelled from the start, because there is no task to
             // stop and nothing further will be written.
@@ -586,6 +599,15 @@ impl RamBuffer {
     pub fn is_complete(&self) -> bool {
         let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.is_whole()
+    }
+
+    pub(crate) fn note_header(&self, header: TrackHeader) {
+        let _ = self.shared.header.set(header);
+    }
+
+    /// `None` until a decoder or a probe has read it.
+    pub(crate) fn header(&self) -> Option<TrackHeader> {
+        self.shared.header.get().copied()
     }
 
     /// True once the download feeding this buffer has ended in failure.

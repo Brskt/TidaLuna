@@ -150,6 +150,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if !verdict_names_current_stream(self.slot(via).stream_id, Some(stream_id)) {
             return;
         }
+        self.announce_length(secs);
+    }
+
+    pub(in crate::player::thread) fn announce_length(&mut self, secs: f64) {
         self.current_duration = secs;
         (self.callback)(PlayerEvent::Duration(
             secs,
@@ -219,7 +223,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             return;
         }
         // Held bytes come back as a switch to shared brings them, network or not.
-        if self.duration_announced && matches!(self.switch_rearm(None), SwitchRearm::Reuse(_)) {
+        if matches!(self.switch_rearm(None), SwitchRearm::Reuse(_)) {
             match via {
                 Bypass::Exclusive => self.exclusive.stream_id = None,
                 // The switch leaves ASIO itself, once the driver has drained.

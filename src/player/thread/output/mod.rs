@@ -93,10 +93,16 @@ fn read_audio_format(buffer: &crate::player::buffer::RamBuffer) -> Result<ProbeI
 
     let source_format =
         crate::player::source_format::SourceFormat::of(params).map_err(|e| e.to_string())?;
+    let duration = crate::player::length::track_secs(track, source_format.sample_rate, buffer);
+    buffer.note_header(crate::player::buffer::TrackHeader {
+        sample_rate: source_format.sample_rate,
+        channels: source_format.channels,
+        duration,
+    });
     Ok(ProbeInfo {
         sample_rate: source_format.sample_rate,
         channels: source_format.channels,
-        duration: crate::player::length::track_secs(track, source_format.sample_rate, buffer),
+        duration,
         bit_depth: params.bits_per_sample,
         codec: codec_name(params.codec),
     })
