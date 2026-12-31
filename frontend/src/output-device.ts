@@ -1,5 +1,5 @@
 import { sendIpc } from "./ipc";
-import { sdkNativeActive } from "./sdk-player";
+import { sdkNativeActive, sdkNativePlayer } from "./sdk-player";
 import { type CommittedOutput, committedOutput } from "../plugins/lib/src/redux/committedOutput";
 
 // The output device Rust plays on, whichever player TIDAL's SDK made active. TIDAL hands a device
@@ -51,6 +51,35 @@ export function deviceReleasedToShaka(): string | null {
 	}
 	const held: unknown = sdk.activeDevice?.nativeDeviceId;
 	return typeof held === "string" && held !== "default" ? held : null;
+}
+
+let warnedUnconfirmed = false;
+
+// TIDAL asks for a mode, then waits for the SDK to confirm it. The SDK drops in silence a mode it
+// already holds: after a device that went and came back, it holds exclusive while TIDAL's switch
+// (`shown`) is off, and no click on that switch does anything until the next play. The held mode is
+// confirmed here, by the SDK's own method, which also hands it to Rust again.
+export function confirmHeldMode(shown: () => unknown): void {
+	const devices = W.__lunaHostModules?.[SDK_OUTPUT_DEVICES]?.outputDevices;
+	const mode = devices && Object.getOwnPropertyDescriptor(Object.getPrototypeOf(devices), "deviceMode");
+	const get = mode?.get;
+	const set = mode?.set;
+	if (!get || !set) {
+		if (!warnedUnconfirmed) console.warn("[luna] SDK deviceMode not found: TIDAL's exclusive switch can stay off after its device comes back");
+		warnedUnconfirmed = true;
+		return;
+	}
+	Object.defineProperty(devices, "deviceMode", {
+		configurable: true,
+		get,
+		set(asked: unknown) {
+			const held = get.call(this) === asked;
+			set.call(this, asked);
+			if (!held || shown() === asked) return;
+			const player = sdkNativePlayer();
+			if (typeof player?.updateDeviceMode === "function") player.updateDeviceMode();
+		},
+	});
 }
 
 // The Chromium sink of the device chosen in the app, for a clip Chromium plays itself: TIDAL's store

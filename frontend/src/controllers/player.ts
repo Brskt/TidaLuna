@@ -1,7 +1,7 @@
 import { sendIpc, sendDbgIpc } from "../ipc";
 import { setSelfLoad, isSelfLoad } from "../audio-proxy";
 import { applyVolume } from "../volume";
-import { deviceReleasedToShaka, selectDevice } from "../output-device";
+import { confirmHeldMode, deviceReleasedToShaka, selectDevice } from "../output-device";
 import type { AudioDevice } from "../types";
 import { productOfStream, replayGainsOf } from "../sdk-playbackinfo";
 import { factorsOf } from "../loudness";
@@ -352,6 +352,8 @@ export const createNativePlayerComponent = () => {
             enableMQADecoder: () => {},
             listDevices: () => {
                 sendIpc("player.devices.get");
+                // The SDK asks right after it evaluated the module this patches.
+                confirmHeldMode(() => require("../../plugins/lib/src/redux/store").store?.getState?.()?.player?.activeDeviceMode);
             },
             load: (url: string, streamFormat: string, encryptionKey: string = "") => {
                 sendDbgIpc("SDK->load", streamFormat);

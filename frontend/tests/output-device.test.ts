@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { SentIpc } from "./setup";
 
-const { followCommittedOutput } = await import("../src/output-device");
+const { confirmHeldMode, followCommittedOutput, SDK_OUTPUT_DEVICES } = await import("../src/output-device");
 const { createNativePlayerComponent } = await import("../src/controllers/player");
 const { SDK_PLAYER_API } = await import("../src/sdk-player");
 
@@ -136,6 +136,34 @@ test("the delegate and a committed switch send Rust the same thing", () => {
 	expect(deviceSets()).toHaveLength(2);
 	const [fromDelegate, fromStore] = deviceSets();
 	expect(fromStore).toEqual(fromDelegate);
+});
+
+test("a mode the SDK already holds is confirmed only when TIDAL's switch shows another one", () => {
+	for (const [what, held, shown, asked, player, confirmed] of [
+		["exclusive asked again after its device came back", "exclusive", "shared", "exclusive", "nativePlayer", 1],
+		["a mode the switch already shows", "exclusive", "exclusive", "exclusive", "nativePlayer", 0],
+		["a new mode, which the SDK confirms itself", "shared", "shared", "exclusive", "nativePlayer", 0],
+		["no native player to hand the mode to", "exclusive", "shared", "exclusive", "shakaPlayer", 0],
+	] as const) {
+		let confirmations = 0;
+		// The SDK's accessor: a mode it already holds is dropped.
+		class OutputDevices {
+			#mode: string = held;
+			get deviceMode() {
+				return this.#mode;
+			}
+			set deviceMode(mode: string) {
+				if (mode !== this.#mode) this.#mode = mode;
+			}
+		}
+		const outputDevices = new OutputDevices();
+		W.__lunaHostModules[SDK_OUTPUT_DEVICES] = { outputDevices };
+		session.activePlayer = { name: player, updateDeviceMode: () => void confirmations++ } as typeof session.activePlayer;
+		confirmHeldMode(() => shown);
+		outputDevices.deviceMode = asked;
+		expect(confirmations, what).toBe(confirmed);
+		expect(outputDevices.deviceMode, what).toBe(asked);
+	}
 });
 
 test("exclusive still wins over ASIO on the delegate", () => {

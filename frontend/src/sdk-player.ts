@@ -26,7 +26,7 @@ export const findSdkPlayer = (host: Host = capturedHost()): SdkPlayer | null => 
 // The SDK's session singleton, exported by the same chunk: `activePlayer` is the player it hands a
 // device change to, undefined after its reset. Matched by its fields and getters, whose names the
 // minifier keeps.
-type SdkSession = { activePlayer?: { name?: unknown } };
+type SdkSession = { activePlayer?: { name?: unknown; updateDeviceMode?: unknown } };
 
 // Taken before any plugin loads.
 const hasOwn = Object.hasOwn;
@@ -43,6 +43,12 @@ const isSdkSession = (o: unknown): o is SdkSession =>
 export const sdkNativeActive = (host: Host = capturedHost()): boolean | null => {
 	const session = findCaptured(host, isSdkSession);
 	return session === null ? null : session.activePlayer?.name === "nativePlayer";
+};
+
+/** The SDK's active player while that is its native one. */
+export const sdkNativePlayer = (host: Host = capturedHost()): SdkSession["activePlayer"] | null => {
+	const player = findCaptured(host, isSdkSession)?.activePlayer;
+	return player?.name === "nativePlayer" ? player : null;
 };
 
 type NativeSdkPlayer = {
