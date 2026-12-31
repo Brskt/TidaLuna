@@ -782,18 +782,17 @@ async fn a_bypass_load_announces_that_nothing_plays_yet() {
     );
 }
 
-/// A park clears the seek channel with the handle. A Play landing in that window used to
-/// hand the UI the queued position as though a decoder had taken it.
+/// A park takes the handle, and the switch behind it starts the track at the queued position. A
+/// Play landing in that window must not tell the page that position: no decoder has taken it.
 #[test]
-fn a_play_during_an_asio_park_reports_the_real_position() {
+fn a_play_during_an_asio_park_leaves_the_position_to_the_switch() {
     let mut h = harness();
     h.player.is_asio_mode = true;
 
-    // The park took the handle and cleared the channel behind it. With `current_buffer` None,
-    // no respawn can carry the position either: nothing at all can honour this seek.
-    h.player.asio.seek_tx = None;
+    h.player.pending_device_switch = Some(("default".into(), crate::player::OutputMode::Shared));
     h.player.asio.last_pos = Some(37.5);
     h.player.pending_resume_seek = Some(120.0);
+    h.player.is_playing = false;
 
     h.player.handle_play();
 
@@ -809,14 +808,16 @@ fn a_play_during_an_asio_park_reports_the_real_position() {
         .collect();
     assert_eq!(
         positions,
-        vec![37.5],
-        "announcing 120.0 would report a position no decoder holds and none will reach"
+        Vec::<f64>::new(),
+        "announcing 120.0 would report a position no decoder holds yet"
     );
+    assert_eq!(h.player.asio.last_pos, Some(37.5));
     assert_eq!(
-        h.player.asio.last_pos,
-        Some(37.5),
-        "the fallback reports where playback stands without adopting the refused target"
+        h.player.take_start_position(),
+        Some(120.0),
+        "the switch starts the track there"
     );
+    assert!(h.player.is_playing);
 }
 
 /// An ASIO player holding one live stream, with the driver's event channel in the test's hand.
@@ -1194,6 +1195,77 @@ fn a_held_head_comes_back_without_a_new_load() {
     }
 }
 
+/// By itself, TIDAL picks a device that comes back, a moment before that device can open: only a
+/// Play may open it, or speak of it. The track then starts where the loss or a later seek left it,
+/// and a seek that no decoder would take moves nothing.
+#[test]
+fn a_device_picked_again_after_its_loss_opens_at_the_next_play() {
+    use crate::player::OutputMode::{Exclusive, Shared};
+    // (seeks, made before the pick, then a Play that finds no output) -> where the track starts
+    let cases: [(&[f64], bool, bool, f64); 4] = [
+        (&[], false, false, 26.0),
+        (&[120.0, 201.0], false, false, 120.0),
+        (&[200.0], true, false, 26.0),
+        (&[120.0], true, true, 120.0),
+    ];
+    for (seeks, sought_first, played_away, expected) in cases {
+        let case = format!("seeks {seeks:?}, first {sought_first}, played away {played_away}");
+        let mut h = harness();
+        let _slot = hold_a_landed_track(&mut h, true);
+        h.player.current_duration = 200.0;
+        let (events, _commands) = engage_exclusive(&mut h);
+        h.player.exclusive.stream_id = Some(7);
+        h.player.exclusive.last_pos = Some(26.0);
+        let lost = EndpointFailure::Lost("unplugged".into());
+        events.send(ExclusiveEvent::EndpointFailed(lost)).unwrap();
+        h.player.poll_exclusive_events();
+        assert!(!h.player.is_exclusive_mode, "{case}: on after the loss");
+        h.player
+            .handle_set_audio_device(NO_SUCH_DEVICE_A.to_string(), Shared);
+        let seek = |h: &mut Harness| seeks.iter().for_each(|secs| h.player.handle_seek(*secs));
+        if sought_first {
+            seek(&mut h);
+            h.player.handle_pause();
+            let events = h.events.lock().unwrap();
+            let shown = events.iter().rev().find_map(|ev| match ev {
+                PlayerEvent::TimeUpdate(at, _) => Some(*at),
+                _ => None,
+            });
+            assert_eq!(shown, Some(expected), "{case}");
+        }
+        if played_away {
+            h.player.handle_play();
+        }
+
+        h.player
+            .handle_set_audio_device(NO_SUCH_DEVICE_A.to_string(), Exclusive);
+        assert_eq!(h.player.exclusive.stream_id, None, "{case}");
+        // The device is still missing when the render looks it up.
+        let (handle, events, _commands) = ExclusiveHandle::for_test();
+        h.player.exclusive_handle = Some(handle);
+        events
+            .send(ExclusiveEvent::DeviceNotFound("gone".into()))
+            .unwrap();
+        drop(events);
+        h.events.lock().unwrap().clear();
+        h.player.poll_exclusive_events();
+        assert!(
+            h.events.lock().unwrap().is_empty(),
+            "{case}: {:?}",
+            h.events
+        );
+
+        if !sought_first {
+            seek(&mut h);
+        }
+        h.player.handle_play();
+
+        assert!(h.player.exclusive.stream_id.is_some(), "{case}");
+        assert!(h.player.is_playing, "{case}");
+        assert_eq!(h.player.exclusive.last_pos, Some(expected), "{case}");
+    }
+}
+
 /// The refusals that wait for the next Play when nothing plays.
 const REFUSALS: [&str; 4] = ["lookup", "open", "busy", "format"];
 
@@ -1414,6 +1486,75 @@ fn a_shared_track_left_with_no_output_speaks_at_the_play_alone() {
     assert_eq!(last_state(&h.events), Some(PlaybackState::Paused));
     assert!(!h.player.is_playing);
     assert_eq!(h.player.effective_position(), 33.0);
+}
+
+/// With the device away, no decoder takes a seek: the next Play starts from it, 0:00 included, and
+/// the end that was draining must not end the track. A seek past the end moves nothing.
+#[test]
+fn a_seek_with_the_shared_output_lost_is_where_the_next_play_starts() {
+    for (target, lands, stored, ending) in [
+        (120.0, 120.0, Some(120.0), false),
+        // The store keeps no position this close to the start.
+        (0.0, 0.0, None, false),
+        (200.0, 33.0, Some(33.0), true),
+    ] {
+        let mut h = harness();
+        let _slot = hold_a_dash_track(&mut h);
+        h.player.current_duration = 200.0;
+        h.player.set_played_position(33.0);
+        h.player.pending_complete = true;
+        h.player.resume_store.set("track-1", 50.0);
+        h.player.handle_device_lost();
+        h.player.handle_set_audio_device(
+            NO_SUCH_DEVICE_A.to_string(),
+            crate::player::OutputMode::Shared,
+        );
+        h.events.lock().unwrap().clear();
+
+        h.player.handle_seek(target);
+
+        let answered =
+            |ev: &PlayerEvent| matches!(ev, PlayerEvent::TimeUpdate(at, _) if *at == lands);
+        assert!(h.events.lock().unwrap().iter().any(answered), "{target}");
+        assert_eq!(h.player.pending_complete, ending, "{target}");
+        assert_eq!(h.player.resume_store.get("track-1"), stored, "{target}");
+        h.player.handle_play();
+        assert_eq!(h.player.effective_position(), lands, "{target}");
+    }
+}
+
+/// A loss stops nothing at TIDAL: a seek in flight when the pick is refused still waits for its
+/// answer, and the progress bar with it.
+#[test]
+fn a_seek_cut_by_a_pick_with_no_output_is_answered() {
+    let mut h = harness();
+    let _slot = hold_a_dash_track(&mut h);
+    h.player.set_played_position(33.0);
+    h.player.seeking = true;
+    h.player.seek_target = Some(90.0);
+
+    h.player.handle_set_audio_device(
+        NO_SUCH_DEVICE_A.to_string(),
+        crate::player::OutputMode::Shared,
+    );
+
+    assert!(!h.player.seeking);
+    let events = h.events.lock().unwrap();
+    let error = |ev: &PlayerEvent| matches!(ev, PlayerEvent::DeviceError(_));
+    let states = events
+        .iter()
+        .filter(|ev| matches!(ev, PlayerEvent::StateChange(PlaybackState::Paused, _)));
+    assert!(events.iter().any(error), "{events:?}");
+    // The last word: the pause says the same position before it.
+    assert!(
+        matches!(events.last(), Some(PlayerEvent::TimeUpdate(at, _)) if *at == 33.0),
+        "{events:?}"
+    );
+    assert_eq!(
+        states.count(),
+        2,
+        "the pause, then the seek's end: {events:?}"
+    );
 }
 
 /// A Play with the device still away. TIDAL stops the track on `NotFound`, which is for a load; on

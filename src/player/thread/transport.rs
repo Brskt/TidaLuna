@@ -316,6 +316,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
 
         if announce {
+            #[cfg(not(target_os = "macos"))]
+            let pos_secs = self.standing_position();
+            #[cfg(target_os = "macos")]
             let pos_secs = self.effective_position();
             (self.callback)(PlayerEvent::TimeUpdate(pos_secs, self.current_seq));
         }
@@ -395,6 +398,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         ));
     }
 
+    /// Whether a decoder would refuse `time`: the exact end holds no frame. Unknown length: no.
+    pub(super) fn is_past_the_end(&self, time: f64) -> bool {
+        self.current_duration > 0.0 && time >= self.current_duration
+    }
+
     /// A seek persists its target only once a backend has accepted it. Persisting on entry
     /// left a refused seek in the store, and a later auto-resume honoured a position
     /// playback never reached. The deferred branches persist nothing: the load they wait on
@@ -418,6 +426,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         };
 
         self.pending_resume_seek = None;
+        // A seek kept for the track's return is older, and would win over this one.
+        #[cfg(not(target_os = "macos"))]
+        if !self.is_past_the_end(latest_time)
+            && let Some((_, kept)) = &mut self.user_seek_override
+        {
+            *kept = latest_time;
+        }
 
         // A load superseded by a stop or a newer one has lost the current generation.
         let awaited = self.awaited_load.as_mut();
@@ -431,6 +446,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         #[cfg(not(target_os = "macos"))]
         if let Some(via) = self.engaged() {
             return self.seek_bypass(via, latest_time);
+        }
+        // No output holds the track: the seek is kept for the Play that brings it back.
+        #[cfg(not(target_os = "macos"))]
+        if !self.has_track
+            && matches!(self.held(), super::device::Held::Track(_))
+            && self.queue_user_seek(latest_time)
+        {
+            return;
         }
 
         // Minted before the borrow below.
@@ -464,16 +487,34 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             );
         } else if self.has_track && self.loading_gen.is_none() {
             // The pipeline died (a fatal decode error nulls the sender); queuing is a lie
-            // here, the next load overwrites the queue. Clear before setting: set() drops
-            // anything at or under RESUME_MIN_SECONDS and would leave an older entry standing.
-            let live = self.played_position_secs();
+            // here, the next load overwrites the queue.
+            // With the output lost too, the next Play or device rebuilds at the played count. Past
+            // the end, that decoder would refuse the target and start at 0:00.
+            let kept = self.cpal_stream.is_none()
+                && self.current_buffer.is_some()
+                && !self.is_past_the_end(latest_time);
+            if kept {
+                self.set_played_position(latest_time);
+                // Lost while its last seconds drained, the track is not over any more.
+                self.pending_complete = false;
+            }
+            let position = self.played_position_secs();
+            // Clear before setting: set() drops anything at or under RESUME_MIN_SECONDS and would
+            // leave an older entry standing.
             if let Some(track_id) = &self.current_track_id {
                 self.resume_store.clear(track_id);
-                self.resume_store.set(track_id, live);
+                self.resume_store.set(track_id, position);
                 self.resume_store.flush_if_due(true);
             }
-            (self.callback)(PlayerEvent::TimeUpdate(live, self.current_seq));
-            crate::vprintln!("[SEEK]   no decoder and no load coming; position restored");
+            (self.callback)(PlayerEvent::TimeUpdate(position, self.current_seq));
+            crate::vprintln!(
+                "[SEEK]   no decoder and no load coming; position {}",
+                if kept {
+                    "kept for the next Play"
+                } else {
+                    "restored"
+                }
+            );
         } else {
             // The IPC handler flushed the target before dispatching. Staying silent leaves a
             // position playback never reached on screen until some later load announces one.

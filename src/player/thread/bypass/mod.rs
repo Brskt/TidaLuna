@@ -196,11 +196,20 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// Queue a seek issued while no bypass decoder is live, tagged with the track it
     /// targets, letting the upcoming load tell whether it still applies. Reports whether the
-    /// seek was kept: a dropped one is owed an answer; nothing will make it come true.
+    /// seek was answered: one dropped for want of a track is owed the position that stands.
     pub(super) fn queue_user_seek(&mut self, time: f64) -> bool {
+        // The decoder would refuse it and start the track at 0:00.
+        if self.is_past_the_end(time) {
+            (self.callback)(PlayerEvent::TimeUpdate(
+                self.standing_position(),
+                self.current_seq,
+            ));
+            return true;
+        }
         match self.current_track_id.clone() {
             Some(track_id) => {
                 self.user_seek_override = Some((track_id, time));
+                (self.callback)(PlayerEvent::TimeUpdate(time, self.current_seq));
                 true
             }
             // A decode failure drops the track identity before the SDK's recovery reload;
@@ -363,6 +372,15 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let shared = self.effective_position();
         // What exclusive left behind is newer than the shared counter.
         bypass.or((shared > 0.0).then_some(shared))
+    }
+
+    /// Where the next Play starts, or where playback is.
+    pub(super) fn standing_position(&self) -> f64 {
+        self.user_seek_override
+            .as_ref()
+            .map(|(_, time)| *time)
+            .or_else(|| self.live_position_secs())
+            .unwrap_or(0.0)
     }
 
     /// Where a bypass output last stood. In shared this is what exclusive left, `None` once a

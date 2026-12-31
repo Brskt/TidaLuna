@@ -102,7 +102,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     }
 
     pub(in crate::player::thread) fn play_bypass(&mut self, via: Bypass) {
-        if let Some(seek_time) = self.take_start_position() {
+        // The switch parked behind a draining driver starts the track, at the queued seek.
+        let parked = !self.has_handle(via) && self.pending_device_switch.is_some();
+        if !parked && let Some(seek_time) = self.take_start_position() {
             // Announce the position something actually took, as `seek_bypass` does: a queued
             // seek can outlive its decoder, and a park leaves none at all.
             let target = seek_time.max(0.0);
@@ -165,6 +167,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Dispatch first: announcing before a successful send would pin the UI on a target the
         // decoder never received.
         if !self.dispatch_bypass_seek(via, secs) {
+            // The switch parked behind the draining driver starts the track again, at `secs`.
+            if self.pending_device_switch.is_some() && self.queue_user_seek(secs) {
+                return;
+            }
             self.restore_bypass_position(via);
             crate::vprintln!(
                 "[SEEK]   {}: no live decoder; position restored",
