@@ -70,7 +70,7 @@ fn a_host_whose_server_listed_opens_no_card() {
     let mut h = harness();
     h.player.outputs.server.hear(Some(Vec::new()));
 
-    let device = h.player.resolve_output_device(super::OpenBy::Request);
+    let device = h.player.resolve_output_device(super::OpenBy::Load);
 
     assert!(matches!(device, Ok(OutputDevice::Server(None))));
 }

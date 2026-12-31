@@ -511,6 +511,14 @@ fn hold_a_dash_track(h: &mut Harness) -> CurrentTrackSlot {
     CurrentTrackSlot::clear()
 }
 
+/// `hold_a_dash_track` once its load has landed. `announced`: the page has its length.
+fn hold_a_landed_track(h: &mut Harness, announced: bool) -> CurrentTrackSlot {
+    let slot = hold_a_dash_track(h);
+    h.player.buffer_load_gen = Some(0);
+    h.player.duration_announced = announced;
+    slot
+}
+
 /// Exclusive in use with no render thread: the test holds both ends of its channels.
 fn engage_exclusive(
     h: &mut Harness,
@@ -1141,33 +1149,38 @@ fn a_replay_takes_the_held_position_only_for_the_source_it_measured() {
     }
 }
 
-/// An idle release or a lost backend leaves the head in memory: the track comes back on it, where
-/// a new load would fail offline. Only a length the page still awaits takes one.
+/// After an idle release or a lost backend, the track comes back on its head in memory: a new load
+/// fails offline or with no device. A newer source, or a partial head with its length awaited,
+/// takes a load. A stop alone does not: TIDAL stops a track and loads the same one to play it.
 #[test]
 fn a_held_head_comes_back_without_a_new_load() {
     let _track = ReplayableTrack::set("https://example.invalid/track-1.flac");
     let published = crate::player::thread::retained_track().unwrap().load_gen;
-    for (released, announced, replayed) in [
-        (true, true, false),
-        (false, true, false),
-        (true, false, true),
+    let (stop, replaced) = (Some(published), published + 1);
+    for (released, exclusive, announced, stopped, held_gen, replayed) in [
+        (true, true, true, None, published, false),
+        (true, false, true, None, published, false),
+        (false, false, true, None, published, false),
+        (true, true, false, None, published, true),
+        (true, false, true, stop, published, false),
+        (true, false, true, stop, replaced, true),
     ] {
         let mut h = harness();
         let (buffer, writer) = crate::player::buffer::RamBuffer::new_for_test(1_000);
         let _ = writer.write_counted(b"fLaC");
         let (handle, _events, _commands) = ExclusiveHandle::for_test();
-        h.player.is_exclusive_mode = true;
+        h.player.is_exclusive_mode = exclusive;
         h.player.exclusive_handle = Some(handle);
         h.player.current_device_id = Some(NO_SUCH_DEVICE_A.to_string());
         h.player.current_buffer = Some(buffer);
-        h.player.buffer_load_gen = Some(published);
+        h.player.buffer_load_gen = Some(held_gen);
         h.player.duration_announced = announced;
+        h.player.stopped_gen = stopped;
         h.player.has_track = !released;
 
         if released {
             h.player.handle_play();
         } else {
-            h.player.is_exclusive_mode = false;
             h.player
                 .rearm_shared(Bypass::Exclusive, DeviceErrorKind::Locked);
         }
@@ -1175,9 +1188,27 @@ fn a_held_head_comes_back_without_a_new_load() {
         assert_eq!(
             replay_requested(&h.events),
             replayed,
-            "released {released}, announced {announced}"
+            "released {released}, exclusive {exclusive}, announced {announced}, stopped {stopped:?}, held {held_gen}"
         );
         h.player.stop_decode();
+    }
+}
+
+/// A device that refuses after a Pause never says `paused`: the media keys would keep pausing.
+#[test]
+fn a_pause_taken_while_the_device_opens_is_told() {
+    for (live, told) in [(false, 1), (true, 0)] {
+        let mut h = harness();
+        let _ends = engage_exclusive(&mut h);
+        h.player.exclusive.stream_id = Some(7);
+        h.player.backend_live = live;
+
+        h.player.handle_pause();
+
+        let events = h.events.lock().unwrap();
+        let paused =
+            |ev: &&PlayerEvent| matches!(ev, PlayerEvent::StateChange(PlaybackState::Paused, _));
+        assert_eq!(events.iter().filter(paused).count(), told, "live {live}");
     }
 }
 
@@ -1212,6 +1243,179 @@ async fn a_track_lost_before_its_first_report_does_not_open_where_another_stood(
     h.player.handle_play();
 
     assert_eq!(h.player.exclusive.last_pos, Some(0.0));
+}
+
+/// Exclusive or ASIO left while no device can open yet: nothing is tried, or said, before a Play.
+/// The track keeps its place, and each Play tries again. Ended, it would be lost to the listener.
+#[test]
+fn a_released_track_that_shared_output_refuses_waits_for_the_next_play() {
+    for via in [Bypass::Exclusive, Bypass::Asio] {
+        let mut h = harness();
+        let _slot = hold_a_landed_track(&mut h, true);
+        h.player.is_exclusive_mode = via == Bypass::Exclusive;
+        h.player.is_asio_mode = via == Bypass::Asio;
+        h.player.has_track = false;
+        h.player.is_playing = false;
+        h.player.slot_mut(via).last_pos = Some(26.0);
+
+        h.player.handle_set_audio_device(
+            NO_SUCH_DEVICE_A.to_string(),
+            crate::player::OutputMode::Shared,
+        );
+        assert!(h.events.lock().unwrap().is_empty(), "{:?}", h.events);
+        h.player.handle_play();
+        h.player.handle_play();
+
+        let events = h.events.lock().unwrap();
+        let ended = |ev: &PlayerEvent| matches!(ev, PlayerEvent::MediaError { .. });
+        assert!(!events.iter().any(ended), "{events:?}");
+        let tried = |ev: &&PlayerEvent| {
+            matches!(ev, PlayerEvent::DeviceError(DeviceErrorKind::Disconnected))
+        };
+        assert_eq!(events.iter().filter(tried).count(), 2, "{events:?}");
+        assert_eq!(h.player.effective_position(), 26.0, "{via:?}");
+    }
+}
+
+/// Shared output lost in play, with no other: TIDAL picks the default by itself, then the listener
+/// tries a Play. A `NotFound` told at the pick makes TIDAL stop the track.
+#[test]
+fn a_shared_track_left_with_no_output_speaks_at_the_play_alone() {
+    let mut h = harness();
+    let _slot = hold_a_dash_track(&mut h);
+    h.player.buffer_load_gen = Some(0);
+    h.player.set_played_position(33.0);
+    h.player.handle_device_lost();
+    h.events.lock().unwrap().clear();
+
+    h.player.handle_set_audio_device(
+        NO_SUCH_DEVICE_A.to_string(),
+        crate::player::OutputMode::Shared,
+    );
+    assert!(h.events.lock().unwrap().is_empty(), "{:?}", h.events);
+    h.player.handle_play();
+
+    let told = |ev: &&PlayerEvent| matches!(ev, PlayerEvent::DeviceError(_));
+    let lost =
+        |ev: &PlayerEvent| matches!(ev, PlayerEvent::DeviceError(DeviceErrorKind::Disconnected));
+    let events = h.events.lock().unwrap();
+    assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
+    assert!(events.iter().any(lost), "{events:?}");
+    drop(events);
+    assert_eq!(last_state(&h.events), Some(PlaybackState::Paused));
+    assert!(!h.player.is_playing);
+    assert_eq!(h.player.effective_position(), 33.0);
+}
+
+/// A Play with the device still away. TIDAL stops the track on `NotFound`, which is for a load; on
+/// a loss it keeps the track, and the next Play finds it in its place.
+#[test]
+fn a_device_gone_at_open_keeps_only_a_track_whose_length_was_told() {
+    let at_init = || ExclusiveEvent::EndpointFailed(EndpointFailure::GoneAtOpen("gone".into()));
+    // ALSA looks the card up again at each open.
+    let at_lookup = || ExclusiveEvent::DeviceNotFound("gone".into());
+    for (announced, gone, told) in [
+        (true, at_init(), DeviceErrorKind::Disconnected),
+        (true, at_lookup(), DeviceErrorKind::Disconnected),
+        (false, at_init(), DeviceErrorKind::NotFound),
+        (false, at_lookup(), DeviceErrorKind::NotFound),
+    ] {
+        let mut h = harness();
+        let _slot = hold_a_landed_track(&mut h, announced);
+        let (events, _commands) = engage_exclusive(&mut h);
+        h.player.exclusive.stream_id = Some(7);
+        h.player.exclusive.last_pos = Some(26.0);
+        events.send(gone).unwrap();
+
+        h.player.poll_exclusive_events();
+
+        let heard = h.events.lock().unwrap();
+        let errors: Vec<_> = heard
+            .iter()
+            .filter_map(|ev| match ev {
+                PlayerEvent::DeviceError(kind) => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, [told], "announced {announced}");
+        assert!(!h.player.is_playing);
+        let kept = matches!(
+            h.player.held(),
+            crate::player::thread::device::Held::Track(_)
+        );
+        assert_eq!(kept, announced);
+        assert_eq!(h.player.last_bypass_position(), Some(26.0));
+    }
+}
+
+/// TIDAL's button shows a Play from the click, and its player drops a `paused` that follows no
+/// `active`: the next click would pause. A newer load on its way would take that `active` for its own.
+#[test]
+fn a_play_no_output_takes_is_told_active_unless_live_or_replaced() {
+    for (exclusive, live, replaced) in [
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (false, false, false),
+    ] {
+        let mut h = harness();
+        let _slot = hold_a_landed_track(&mut h, true);
+        if exclusive {
+            let (events, _commands) = engage_exclusive(&mut h);
+            h.player.exclusive.stream_id = Some(7);
+            h.player.backend_live = live;
+            h.player.loading_gen = replaced.then_some(9);
+            let gone = EndpointFailure::GoneAtOpen("gone".into());
+            events.send(ExclusiveEvent::EndpointFailed(gone)).unwrap();
+            h.player.poll_exclusive_events();
+        } else {
+            h.player.has_track = false;
+            h.player.is_playing = false;
+            h.player.current_device_id = Some(NO_SUCH_DEVICE_A.to_string());
+            h.player.handle_play();
+        }
+
+        let stamps = state_stamps(&h.events);
+        let states: Vec<_> = stamps.into_iter().map(|(state, _)| state).collect();
+        let told: &[_] = if live || replaced {
+            &[PlaybackState::Paused]
+        } else {
+            &[PlaybackState::Active, PlaybackState::Paused]
+        };
+        assert_eq!(
+            states, told,
+            "exclusive {exclusive}, live {live}, replaced {replaced}"
+        );
+    }
+}
+
+/// The page's load awaits a length. A DASH track that exclusive refuses before sending one goes
+/// to shared, where the length is read from the bytes in memory. Refused there too, the device was
+/// not ready: the track is not marked as one exclusive cannot play.
+#[test]
+fn a_dash_track_exclusive_refuses_goes_to_shared_with_its_length() {
+    let _slot = CurrentTrackSlot::clear();
+    let mut h = harness();
+    let wav = wav_s16_mono(8_000, &[0; 4_000]);
+    h.player.current_buffer = Some(crate::player::buffer::RamBuffer::from_complete(wav));
+    h.player.is_exclusive_mode = true;
+    h.player.current_device_id = Some(NO_SUCH_DEVICE_A.to_string());
+    h.player.duration_announced = false;
+    h.player.exclusive.skip_track = h.player.current_track_id.clone();
+
+    let refusal = DeviceErrorKind::ExclusiveFormatUnsupported;
+    h.player.fall_back(Bypass::Exclusive, refusal);
+    assert_eq!(h.player.exclusive.skip_track, None);
+
+    let events = h.events.lock().unwrap();
+    let length = |ev: &PlayerEvent| matches!(ev, PlayerEvent::Duration(d, ..) if *d == 0.5);
+    assert!(events.iter().any(length), "{events:?}");
+    let ended = |ev: &PlayerEvent| matches!(ev, PlayerEvent::MediaError { .. });
+    assert!(!events.iter().any(ended), "{events:?}");
+    // The shared open, which this device refuses too.
+    let tried =
+        |ev: &PlayerEvent| matches!(ev, PlayerEvent::DeviceError(DeviceErrorKind::Disconnected));
+    assert!(events.iter().any(tried), "{events:?}");
 }
 
 /// The page still shows its mode after one refused track, and picks nothing again.

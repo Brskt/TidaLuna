@@ -135,8 +135,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// `announce` as in `pause_transport`.
     pub(in crate::player::thread) fn pause_bypass(&mut self, via: Bypass, announce: bool) {
         let told = self.send_transport(via, Transport::Pause);
-        if !told && via == Bypass::Asio && announce && self.is_playing {
-            // The driver still drains: no backend is left to say it.
+        if announce && self.is_playing && !(told && self.backend_live) {
+            // A draining driver, or a device that then refuses to open, never reports this pause.
             (self.callback)(PlayerEvent::StateChange(
                 PlaybackState::Paused,
                 self.current_seq,

@@ -145,7 +145,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // second time. Answered as a device gone at open, which settles the load.
                 ExclusiveEvent::DeviceNotFound(e) => {
                     crate::vprintln!("{TAG} Device not found: {e}");
-                    self.end_stream_on_lost_endpoint(LostEndpoint::GoneAtOpen);
+                    self.end_stream_on_lost_endpoint(self.gone_at_open());
                 }
                 ExclusiveEvent::ModeDisabled(e) => {
                     crate::vprintln!(
@@ -190,11 +190,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         );
                         self.end_stream_on_lost_endpoint(LostEndpoint::LostInPlay);
                     }
-                    // Gone before the stream opened: the shared open's NotFound, which
-                    // ends the track and stays terminal for the page.
                     EndpointFailure::GoneAtOpen(e) => {
                         crate::vprintln!("{TAG} exclusive endpoint gone at open: {e}");
-                        self.end_stream_on_lost_endpoint(LostEndpoint::GoneAtOpen);
+                        self.end_stream_on_lost_endpoint(self.gone_at_open());
                     }
                     EndpointFailure::Broken(e) => {
                         crate::verr!("{TAG} endpoint failed, re-arming shared: {e}");
@@ -204,7 +202,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             }
         }
 
-        if let Some((error, cause)) = decode_failure {
+        // A device that failed in the same poll has handed the track to shared, paused it or ended
+        // it: this verdict is dropped, and any later decoder judges the bytes again.
+        if let Some((error, cause)) = decode_failure
+            && self.is_exclusive_mode
+        {
             self.settle_bypass_decode_failure(error, cause);
         }
 
@@ -225,6 +227,16 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
+    /// The device went before the stream opened. A load ends there, on the shared open's NotFound;
+    /// a track that a Play brought back waits in its place, as after a loss.
+    fn gone_at_open(&self) -> LostEndpoint {
+        if self.has_track && self.duration_announced {
+            LostEndpoint::LostInPlay
+        } else {
+            LostEndpoint::GoneAtOpen
+        }
+    }
+
     /// The endpoint ended the stream and the render is gone. The page hears why after the pause
     /// the render owed it; the rest is settled once the mode is cleared.
     fn end_stream_on_lost_endpoint(&mut self, lost: LostEndpoint) {
@@ -232,13 +244,19 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // True while a load's stream never opened: only the render's Duration, sent at
         // adoption, clears it, and until then load() still awaits a length.
         let owes_length = !self.duration_announced;
-        if self.is_playing && !owes_length {
-            (self.callback)(PlayerEvent::StateChange(
-                PlaybackState::Paused,
-                self.current_seq,
-            ));
+        if self.is_playing {
+            if !owes_length {
+                if !self.backend_live {
+                    self.announce_untaken_play();
+                }
+                (self.callback)(PlayerEvent::StateChange(
+                    PlaybackState::Paused,
+                    self.current_seq,
+                ));
+            }
+            self.pause_transport(false);
         }
-        // Before the mode clears: the pause bookkeeping and the default reopen read it.
+        // Before the mode clears: the default reopen reads it.
         match lost {
             LostEndpoint::GoneAtOpen => self.report_gone_at_open(),
             LostEndpoint::LostInPlay => self.handle_device_lost(),
@@ -281,10 +299,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// A device gone at open is reported as the shared open reports it: NotFound once. Unlike
     /// a loss in play it lists no devices and arms no default reopen.
-    fn report_gone_at_open(&mut self) {
-        if self.is_playing {
-            self.handle_pause();
-        }
+    fn report_gone_at_open(&self) {
         (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::NotFound));
     }
 }
@@ -295,7 +310,7 @@ enum LostEndpoint {
     /// Before the stream opened: NotFound once, as the shared open reports it.
     GoneAtOpen,
     /// While the stream played: a device loss that drops the track and arms no default reopen.
-    /// A Play reloads it from its retained source; a DASH track has none.
+    /// A Play brings it back: from the bytes in memory, or else from its retained source.
     LostInPlay,
 }
 

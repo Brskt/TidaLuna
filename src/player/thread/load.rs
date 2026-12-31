@@ -358,7 +358,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             (self.callback)(PlayerEvent::Version(crate::player::NATIVE_PLAYER_VERSION));
         }
 
-        let device = match self.resolve_output_device(super::device::OpenBy::Request) {
+        let device = match self.resolve_output_device(super::device::OpenBy::Load) {
             Ok(d) => d,
             Err(kind) => {
                 self.end_failed_track(

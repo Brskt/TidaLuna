@@ -185,11 +185,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             None
         };
         let action = decide_play(current, self.loading_gen, retained.is_some());
-        // An idle release left the bytes: the device reopens on them, network or not.
+        // A release left the bytes: the output in use opens on them, network or not.
         #[cfg(not(target_os = "macos"))]
         if matches!(action, PlayAction::ReArm | PlayAction::Ignore)
             && !self.has_track
-            && self.play_released_buffer()
+            && (self.play_released_buffer() || self.play_held_in_shared())
         {
             return;
         }
@@ -248,7 +248,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.pending_resume_seek = None;
         crate::vprintln!("[PLAY]   start at {:.1}s", self.effective_position());
         // A device loss or a refused rebuild left no stream. Resuming is the retry point: the
-        // selected device reopens, or reports `devicenotfound` if it is still gone.
+        // selected device reopens, or its failure is told.
         if self.cpal_stream.is_none() {
             self.recover_audio_device();
         } else {
@@ -286,7 +286,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// Everything a pause does. `announce` says it to the page as a pause; a stop, which does
     /// the same, says `stopped` instead and nothing more, as the official engine does.
-    fn pause_transport(&mut self, announce: bool) {
+    pub(super) fn pause_transport(&mut self, announce: bool) {
         // A pause cancels any play deferred while the track was still loading;
         // otherwise handle_load would auto-play it against this pause intent.
         self.pending_play = None;

@@ -32,7 +32,7 @@ pub(super) struct ReopenFacts {
     pub(super) stream_open: bool,
     pub(super) output_is_default: bool,
     pub(super) has_track: bool,
-    /// A Play with no device announced Active then NotFound; the SDK answers with a STOP.
+    /// A Play opens its output itself.
     pub(super) is_playing: bool,
     /// A load opens its own stream.
     pub(super) load_in_flight: bool,
@@ -57,19 +57,35 @@ impl ReopenFacts {
 /// Who asked for an output to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OpenBy {
-    /// The page, or a rebuild it is owed an answer for.
-    Request,
+    /// A load, whose failure ends the track.
+    Load,
+    /// The held track, playing.
+    Held,
+    /// The held track, paused. TIDAL picks an output by itself when a device leaves the list, with
+    /// maybe none left, and answers an error with a STOP that loses the place.
+    PausedPick,
     /// `reopen_lost_default_output`, on a device event nobody asked about.
     AutoReopen,
 }
 
 impl OpenBy {
-    /// Whether a failed open reaches the listener. An automatic reopen stays armed and silent
-    /// instead: the next device event or Play retries, and nobody asked for it.
-    pub(super) fn reports_failure(self) -> bool {
-        match self {
-            Self::Request => true,
-            Self::AutoReopen => false,
+    /// A pick is heard at once only when something plays.
+    fn pick(is_playing: bool) -> Self {
+        if is_playing {
+            Self::Held
+        } else {
+            Self::PausedPick
+        }
+    }
+
+    /// What a failed open tells the listener. `None`: the next Play retries, or for an automatic
+    /// reopen the next device event.
+    pub(super) fn told(self, failure: DeviceErrorKind) -> Option<DeviceErrorKind> {
+        match (self, failure) {
+            (Self::PausedPick | Self::AutoReopen, _) => None,
+            // TIDAL answers a loss by keeping the track in its place, and `NotFound` with a STOP.
+            (Self::Held, DeviceErrorKind::NotFound) => Some(DeviceErrorKind::Disconnected),
+            (Self::Load | Self::Held, _) => Some(failure),
         }
     }
 }
@@ -77,10 +93,10 @@ impl OpenBy {
 /// A rebuild whose open failed after its teardown had already run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Refused {
-    /// Already reported, unless the open was automatic.
+    /// The failure itself. `OpenBy::told` decides what the page has heard of it, if anything.
     kind: DeviceErrorKind,
     /// The position heard before the teardown cleared a seek in flight, when no reported error
-    /// answers that seek: TIDAL meets a requested open's error with a STOP, which settles it.
+    /// answers that seek: TIDAL meets any but a loss with a STOP, which settles it.
     unanswered_seek: Option<f64>,
 }
 
@@ -247,6 +263,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// load. `false`: no reusable buffer is held.
     #[cfg(not(target_os = "macos"))]
     pub(super) fn play_released_buffer(&mut self) -> bool {
+        if self.engaged().is_none() {
+            return false;
+        }
         let SwitchRearm::Reuse(buffer) = self.switch_rearm(None) else {
             return false;
         };
@@ -275,6 +294,20 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         started
     }
 
+    /// A Play in shared on a track that a bypass output released: the bytes in memory play here,
+    /// with no new load. `false`: they cannot be reused.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn play_held_in_shared(&mut self) -> bool {
+        if !matches!(self.switch_rearm(None), SwitchRearm::Reuse(_)) {
+            return false;
+        }
+        self.is_playing = true;
+        self.governor.buffer_progress().set_playback_active(true);
+        let position = self.take_start_position();
+        self.reuse_in_shared(position.or(self.last_bypass_position()), false);
+        true
+    }
+
     /// Commits the track again: the release dropped that, and a same-track re-assert reads it. A
     /// refused start has already ended the track, and nothing is committed then.
     #[cfg(not(target_os = "macos"))]
@@ -289,16 +322,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
-    /// `SwitchRearm::Reuse` into shared output, a released track included: its pipeline is gone
-    /// and the rebuild installs it again, paused at its position. A released track whose rebuild is
-    /// refused ends, else the listener's Play would meet nothing to resume.
     #[cfg(not(target_os = "macos"))]
     fn reuse_in_shared(&mut self, position: Option<f64>, was_seeking: bool) {
         // Neither moves in shared output, and no load follows to clear them: a later Play would
         // start where the switch happened.
         self.exclusive.last_pos = None;
         self.asio.last_pos = None;
-        let released = !self.has_track;
         let seek_to = self
             .take_start_position()
             .or(position)
@@ -313,7 +342,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         // A bypass output never moved the shared counter, which a refused rebuild keeps.
         self.set_played_position(seek_to);
-        match self.rebuild_held_pipeline(seek_to, OpenBy::Request, was_seeking) {
+        let by = OpenBy::pick(self.is_playing);
+        match self.rebuild_held_pipeline(seek_to, by, was_seeking) {
             // No backend announces shared output. A starved reader is told by its recovery,
             // a seek by its settle.
             Ok(()) => {
@@ -325,11 +355,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     ));
                 }
             }
-            Err(refused) if released => self.end_failed_track(
-                "shared output refused a released track".into(),
-                MediaErrorCode::UnreadableFile,
-                Some(refused.kind),
-            ),
             // Nothing plays: told as a pause, and the listener's next Play rebuilds.
             Err(refused) => {
                 crate::vprintln!(
@@ -337,11 +362,35 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     refused.kind.as_str()
                 );
                 if self.is_playing {
+                    self.announce_untaken_play();
                     self.handle_pause();
                 }
+                // Released: a device picked next waits for the Play (`awaits_play`).
+                self.has_track = false;
+                self.set_committed_track(None);
+                // A device just plugged back refuses every format, in shared too: an earlier
+                // refusal said nothing about the track's format.
+                self.exclusive.skip_track = None;
+                self.asio.skip_track = None;
+                self.exclusive.last_pos = Some(seek_to);
                 self.answer_abandoned_seek(was_seeking.then_some(seek_to));
             }
         }
+    }
+
+    /// Said before the pause of a Play that no output took. TIDAL's button shows that Play from the
+    /// click, and its player drops a `paused` that follows no `active`: the button would stay on
+    /// pause, and the listener's next click would pause. Not while a newer load is on its way: the
+    /// page would take it for that track's start.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn announce_untaken_play(&self) {
+        if self.replaced_by_a_load() {
+            return;
+        }
+        (self.callback)(PlayerEvent::StateChange(
+            crate::player::PlaybackState::Active,
+            self.current_seq,
+        ));
     }
 
     /// The backend went before the track's length reached the page, which still awaits it. Such a
@@ -553,7 +602,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
 
         self.current_device_id = Some(id.clone());
-        self.rebuild_pipeline_at(self.effective_position(), OpenBy::Request);
+        self.rebuild_pipeline_at(self.effective_position(), OpenBy::pick(self.is_playing));
         crate::vprintln!("[AUDIO] Switched to device: {}", id);
     }
 
@@ -788,6 +837,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 "[AUDIO] rebuild refused ({}); Play retries",
                 refused.kind.as_str()
             );
+            if self.is_playing {
+                self.handle_pause();
+            }
             self.answer_abandoned_seek(refused.unanswered_seek);
         }
     }
@@ -818,7 +870,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     self.set_played_position(heard);
                     Refused {
                         kind,
-                        unanswered_seek: (was_seeking && !by.reports_failure()).then_some(heard),
+                        unanswered_seek: (was_seeking
+                            && matches!(by.told(kind), None | Some(DeviceErrorKind::Disconnected)))
+                        .then_some(heard),
                     }
                 }),
             None => Ok(()),
@@ -840,7 +894,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// Rebuild a torn-down pipeline on the selected device at the last-heard position.
     pub(super) fn recover_audio_device(&mut self) {
-        self.rebuild_pipeline_at(self.effective_position(), OpenBy::Request);
+        self.rebuild_pipeline_at(self.effective_position(), OpenBy::Held);
     }
 
     /// A loss is told before the list that shows it: from the list alone, TIDAL moves the music to
@@ -965,8 +1019,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             Ok(o) => o,
             Err(failure) => {
                 let kind = failure.device_error();
-                if by.reports_failure() {
-                    (self.callback)(PlayerEvent::DeviceError(kind));
+                if let Some(told) = by.told(kind) {
+                    (self.callback)(PlayerEvent::DeviceError(told));
                 }
                 return Err(kind);
             }
@@ -1014,8 +1068,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // Reported like the open's other failures, unless `by` keeps it silent; nothing is
             // installed, since a pipeline whose decoder does not exist would play nothing.
             let kind = DeviceErrorKind::Unknown;
-            if by.reports_failure() {
-                (self.callback)(PlayerEvent::DeviceError(kind));
+            if let Some(told) = by.told(kind) {
+                (self.callback)(PlayerEvent::DeviceError(told));
             }
             return Err(kind);
         };
@@ -1076,8 +1130,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 Ok(d)
             }
             None => {
-                if by.reports_failure() {
-                    (self.callback)(PlayerEvent::DeviceError(DeviceErrorKind::NotFound));
+                if let Some(told) = by.told(DeviceErrorKind::NotFound) {
+                    (self.callback)(PlayerEvent::DeviceError(told));
                 }
                 Err(DeviceErrorKind::NotFound)
             }
