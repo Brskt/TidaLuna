@@ -1,4 +1,4 @@
-//! The decode loop the exclusive-WASAPI and ASIO engines share: probe, initial seek, throttled
+//! The decode loop the exclusive and ASIO engines share: probe, initial seek, throttled
 //! decode, live seeks and the EOF park. Each backend's feeder supplies a [`FeedSink`] for its
 //! command channel and its sample format.
 

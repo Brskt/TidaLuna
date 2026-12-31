@@ -28,7 +28,7 @@ use crate::player::normalization::{Normalization, TrackGains};
 use crate::player::packet_failure::PacketFailure;
 
 /// Absolute frame index for a position in seconds, the `played_frames` baseline so
-/// reporting stays correct after a seek/resume. Mirrors `wasapi::render::position_frames`.
+/// reporting stays correct after a seek/resume. Mirrors `exclusive::render::position_frames`.
 fn position_frames(secs: f64, sample_rate: u32) -> u64 {
     if sample_rate > 0 && secs.is_finite() && secs > 0.0 {
         (secs * sample_rate as f64) as u64
@@ -87,7 +87,7 @@ struct ControlCtx {
     producer: Option<rtrb::Producer<i32>>,
     ring_capacity: usize,
     /// Decoded i32 not yet written to the ring (absorbs decode-ahead, like
-    /// wasapi's `pcm_data`).
+    /// the exclusive render's `pcm_data`).
     staging: VecDeque<i32>,
     /// Shared with the live `StreamCtx`: bumped to drain the ring on seek/track-change.
     flush_gen: Arc<AtomicU32>,
@@ -760,8 +760,8 @@ impl ControlCtx {
 
     /// Relay a startup death to the player. Deliberately NOT stream-scoped here, unlike
     /// its sibling: `self.stream_id` can only disagree, because this stream was never
-    /// adopted, and reusing that guard would drop every one of these. The player holds the id that
-    /// matters; it stamped `current_asio_stream_id` before the spawn, and scopes it there.
+    /// adopted, and reusing that guard would drop every one of these. The player judges the
+    /// report against its own stream id, stamped before it can poll this event.
     fn handle_startup_failed(
         &self,
         event_tx: &mpsc::Sender<AsioEvent>,
@@ -882,7 +882,7 @@ impl ControlCtx {
     }
 
     /// Once the pre-fill cushion is buffered, start the driver clock (deferred to keep the
-    /// first callbacks from underrunning: the ASIO analogue of wasapi's deferred Start).
+    /// first callbacks from underrunning, as the exclusive render defers its own).
     fn maybe_start(&mut self, event_tx: &mpsc::Sender<AsioEvent>) {
         if !self.pending_start || self.driver.is_none() {
             return;

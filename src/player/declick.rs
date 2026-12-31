@@ -1,4 +1,4 @@
-//! Shared de-click / resync primitives for the Windows audio backends (ASIO + WASAPI
+//! Shared de-click / resync primitives for the outputs that bypass the OS mixer (ASIO and
 //! exclusive). Both restart the device on a sample-rate change, which pops the DAC; these
 //! helpers fade the stream edges and size the post-restart silence that masks the hardware
 //! PLL relock. Platform-independent.

@@ -30,9 +30,7 @@ use std::sync::atomic::Ordering::Relaxed;
 #[cfg(target_os = "windows")]
 use super::asio::host::AsioHandle;
 #[cfg(target_os = "windows")]
-use super::wasapi;
-#[cfg(target_os = "windows")]
-use wasapi::ExclusiveHandle;
+use super::exclusive::ExclusiveHandle;
 
 /// How often the loop polls with nothing to do, and how long the played count must hold before
 /// the drain check calls the ring empty: longer than a device buffer of the size cpal is asked for.
@@ -134,7 +132,7 @@ pub(super) struct PlayerThread<F> {
     // GetMasterVolume() query, which can be a fresh 1.0.
     #[cfg(target_os = "windows")]
     last_volume: Arc<AtomicU32>,
-    // Digital gain for the exclusive WASAPI render (it bypasses the OS mixer).
+    // Digital gain for the exclusive render (it bypasses the OS mixer).
     #[cfg(target_os = "windows")]
     exclusive_gain: Arc<AtomicU32>,
     // The app owns a level: restored, set, moved on the mixer, or adopted at cold start. From
@@ -271,7 +269,7 @@ pub(super) struct PlayerThread<F> {
     event_owner: Arc<crate::player::OriginCell>,
     // The page's latest device asks, which `GetAudioDevices` and `SetAudioDevice` read.
     device_requests: Arc<crate::player::protocol::DeviceRequests>,
-    // WASAPI exclusive
+    // Exclusive output
     #[cfg(target_os = "windows")]
     exclusive_handle: Option<ExclusiveHandle>,
     #[cfg(target_os = "windows")]

@@ -15,7 +15,9 @@ use super::bypass::{Bypass, BypassStart};
 #[cfg(target_os = "windows")]
 use crate::player::asio::host::AsioHandle;
 #[cfg(target_os = "windows")]
-use crate::player::wasapi::ExclusiveHandle;
+use crate::player::exclusive::ExclusiveHandle;
+#[cfg(target_os = "windows")]
+use crate::player::wasapi::WasapiDevice as SystemDevice;
 #[cfg(any(target_os = "windows", test))]
 use crate::state::RetainedTrack;
 
@@ -556,7 +558,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if let Some(old) = self.exclusive_handle.take() {
             old.shutdown();
         }
-        let Some(handle) = ExclusiveHandle::spawn(
+        let Some(handle) = ExclusiveHandle::spawn::<SystemDevice>(
             id.clone(),
             self.exclusive_gain.clone(),
             self.normalization.clone(),

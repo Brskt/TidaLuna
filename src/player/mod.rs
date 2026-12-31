@@ -9,6 +9,10 @@ mod device_watch;
 // fake-sink tests needing no device.
 #[cfg(any(target_os = "windows", test))]
 mod decode_feed;
+// The exclusive engine, compiled under test on every host: its tests play through a fake device.
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+mod exclusive;
 pub(crate) mod ipc;
 mod length;
 // The DASH fixture also builds the downloads' remux input.
@@ -34,7 +38,7 @@ mod throttle;
 mod track_identity;
 mod volume;
 #[cfg(target_os = "windows")]
-pub(crate) mod wasapi;
+mod wasapi;
 
 use crate::audio::bandwidth::GovernorHandle;
 use load_state::mint_if;

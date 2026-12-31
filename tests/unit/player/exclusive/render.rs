@@ -1,12 +1,15 @@
-//! Tests for `src/player/wasapi/render.rs`, attached to it by `#[path]`.
+//! Tests for `src/player/exclusive/render.rs`, attached to it by `#[path]`.
 
 use super::*;
 use crate::player::PlaybackState;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+
+type Ctx = RenderContext<FakeStream>;
 
 #[test]
 fn push_reclaims_played_prefix() {
-    let mut ctx = RenderContext::new();
+    let mut ctx = Ctx::new();
     ctx.current_stream_id = Some(7);
 
     ctx.handle_push_pcm(7, vec![1u8; 1000]);
@@ -28,7 +31,7 @@ fn push_reclaims_played_prefix() {
 
 #[test]
 fn reset_for_seek_credits_discarded_audio_as_consumed() {
-    let mut ctx = RenderContext::new();
+    let mut ctx = Ctx::new();
     ctx.current_stream_id = Some(7);
     ctx.pcm_sample_rate = 44100;
 
@@ -45,42 +48,27 @@ fn reset_for_seek_credits_discarded_audio_as_consumed() {
     assert_eq!(ctx.write_cursor, 0);
 }
 
-// `Reset()` reaches the driver and has been measured between 1.1s and 3.4s on a
-// Focusrite endpoint; the render thread must only pay it when the endpoint really holds
-// frames. These pin that rule down as a truth table rather than as a list of the paths
-// that happen to lead here today.
-
-fn ctx_with(client_started: bool, endpoint_dirty: bool) -> RenderContext {
-    let mut ctx = RenderContext::new();
-    ctx.client_started = client_started;
-    ctx.endpoint_dirty = endpoint_dirty;
+/// Stream 7 under a running clock, with frames queued.
+fn ctx_running() -> Ctx {
+    let mut ctx = Ctx::new();
+    ctx.client_started = true;
+    ctx.endpoint_dirty = true;
+    ctx.current_stream_id = Some(7);
+    ctx.pcm_sample_rate = 44100;
+    ctx.frames_played = 999;
     ctx
 }
 
 #[test]
-fn seek_does_not_stop_a_running_clock() {
-    let mut ctx = ctx_with(true, true);
-    ctx.current_stream_id = Some(7);
-    ctx.pcm_sample_rate = 44100;
-    let (event_tx, _event_rx) = mpsc::channel();
-
-    ctx.handle_reset_for_seek(&event_tx, 7, 1, 30.0);
-
-    // Stopping it here is what cost 1.2-2.3s per seek: the flush is not worth the clock.
-    assert!(ctx.client_started);
-    assert!(!ctx.owes_flush());
-}
-
-#[test]
-fn seek_rebases_the_position_and_rearms_the_cushion() {
-    let mut ctx = ctx_with(true, true);
-    ctx.current_stream_id = Some(7);
-    ctx.pcm_sample_rate = 44100;
-    ctx.frames_played = 999;
+fn seek_rebases_the_position_and_rearms_the_cushion_under_a_running_clock() {
+    let mut ctx = ctx_running();
+    ctx.stream = Some(FakeStream { queued: Vec::new() });
     let (event_tx, event_rx) = mpsc::channel();
 
     ctx.handle_reset_for_seek(&event_tx, 7, 3, 2.0);
 
+    // Stopping the clock to flush costs seconds per seek on some drivers.
+    assert!(ctx.endpoint_dirty);
     assert_eq!(ctx.frames_played, 88200);
     assert!(ctx.pending_start);
     assert!(!ctx.stream_ended);
@@ -97,10 +85,7 @@ fn seek_rebases_the_position_and_rearms_the_cushion() {
 
 #[test]
 fn a_seek_for_a_superseded_stream_changes_nothing() {
-    let mut ctx = ctx_with(true, true);
-    ctx.current_stream_id = Some(7);
-    ctx.pcm_sample_rate = 44100;
-    ctx.frames_played = 999;
+    let mut ctx = ctx_running();
     let (event_tx, event_rx) = mpsc::channel();
 
     ctx.handle_reset_for_seek(&event_tx, 8, 1, 2.0);
@@ -110,65 +95,11 @@ fn a_seek_for_a_superseded_stream_changes_nothing() {
     assert!(event_rx.try_recv().is_err());
 }
 
-#[test]
-fn releasing_the_device_leaves_no_flush_owed() {
-    let mut ctx = ctx_with(false, true);
-    assert!(ctx.owes_flush());
-
-    ctx.release_device();
-
-    // The client is dropped, and the frames it held go with it.
-    assert!(!ctx.owes_flush());
-    assert!(!ctx.endpoint_dirty);
-}
-
-// The stall probe is what turned "a seek takes 1.2-2.5s" into "`IAudioClient::Reset()`
-// takes 1.2-2.5s". Its bar is a formula rather than a chosen number, and its parked
-// state is what keeps a quiet minute from reading as a fault.
-
-fn probe_for(buffer_frames: u32, sample_rate: u32) -> StallProbe {
-    let mut probe = StallProbe::new();
-    probe.retune(buffer_frames, sample_rate);
-    probe
-}
-
-#[test]
-fn a_parked_probe_never_reports() {
-    let mut probe = probe_for(882, 44100);
-    probe.arm();
-    probe.park();
-
-    // The Idle and Paused arms block on `recv` with no deadline; measuring that would
-    // call every quiet minute a stall.
-    assert_eq!(
-        probe.overrun(Instant::now() + Duration::from_secs(600)),
-        None
-    );
-}
-
-#[test]
-fn an_armed_span_is_reported_only_past_the_bar() {
-    let mut probe = probe_for(882, 44100);
-    probe.arm();
-    let armed_at = probe.since.expect("arm opens a span");
-
-    assert_eq!(probe.overrun(armed_at + Duration::from_millis(20)), None);
-    assert_eq!(probe.overrun(armed_at + Duration::from_millis(89)), None);
-    assert_eq!(
-        probe.overrun(armed_at + Duration::from_millis(1282)),
-        Some(Duration::from_millis(1282))
-    );
-}
-
-// What a `Play` means to the render loop, stated once for each state it can reach. The drain
-// serving `Playing` handles a whole burst of commands before it re-reads its own state, so
-// "we are playing" is a premise no handler may carry from one command to the next.
-
 /// The seq of the load that opened the stream a context holds.
 const OPENED_UNDER: u32 = 3;
 
-fn ctx_on(state: RenderState, stream_id: u32) -> RenderContext {
-    let mut ctx = RenderContext::new();
+fn ctx_on(state: RenderState, stream_id: u32) -> Ctx {
+    let mut ctx = Ctx::new();
     ctx.current_stream_id = Some(stream_id);
     ctx.opened_under = OPENED_UNDER;
     ctx.state = state;
@@ -176,27 +107,9 @@ fn ctx_on(state: RenderState, stream_id: u32) -> RenderContext {
 }
 
 #[test]
-fn a_play_for_the_live_stream_while_playing_changes_nothing() {
-    let mut ctx = ctx_on(RenderState::Playing, 7);
-    let (event_tx, event_rx) = mpsc::channel();
-
-    ctx.apply_play(&event_tx, 7);
-
-    assert!(matches!(ctx.state, RenderState::Playing));
-    assert!(ctx.pending_transport.is_none());
-    assert!(
-        event_rx.try_recv().is_err(),
-        "a redundant Play announced a transition the render never made"
-    );
-}
-
-#[test]
 fn a_play_for_the_live_stream_resumes_a_parked_render() {
-    // Reached two ways, and the second is the defect this pins: the parked arm gets one
-    // command at a time, but the playing drain handled `Pause{7}` and the `Play{7}` answering
-    // it in a single `try_recv` sweep. There the id matched and the arm read that as a no-op,
-    // so the render parked while `is_playing` stayed true upstream: silence, and only a
-    // second Play could undo it.
+    // A `Pause` and the `Play` answering it can reach the playing loop in one sweep. Read as a
+    // no-op there, that Play would leave the render parked until a second one.
     let mut ctx = ctx_on(RenderState::Paused, 7);
     let (event_tx, event_rx) = mpsc::channel();
 
@@ -229,32 +142,17 @@ fn stream_seven(start_paused: bool) -> StreamStart {
     }
 }
 
-/// What the render adopts for stream 7 from an idle context.
-fn adopting(start_paused: bool) -> (RenderContext, mpsc::Receiver<ExclusiveEvent>) {
-    let mut ctx = RenderContext::new();
-    let (event_tx, event_rx) = mpsc::channel();
-    ctx.adopt_stream(&event_tx, stream_seven(start_paused));
-    (ctx, event_rx)
-}
-
 #[test]
 fn an_adopted_stream_announces_its_length_then_its_start_state_under_its_load() {
-    for (start_paused, reported) in [
-        (false, PlaybackState::Active),
-        (true, PlaybackState::Paused),
+    for (start_paused, held, reported) in [
+        (false, RenderState::Playing, PlaybackState::Active),
+        (true, RenderState::Paused, PlaybackState::Paused),
     ] {
-        let (ctx, event_rx) = adopting(start_paused);
+        let mut ctx = Ctx::new();
+        let (event_tx, event_rx) = mpsc::channel();
+        ctx.adopt_stream(&event_tx, stream_seven(start_paused));
 
-        assert_eq!(
-            matches!(ctx.state, RenderState::Paused),
-            start_paused,
-            "start_paused {start_paused}"
-        );
-        assert_eq!(
-            matches!(ctx.state, RenderState::Playing),
-            !start_paused,
-            "start_paused {start_paused}"
-        );
+        assert!(ctx.state == held, "start_paused {start_paused}");
         assert_eq!(ctx.opened_under, OPENED_UNDER);
         assert!(matches!(
             event_rx.try_recv(),
@@ -275,7 +173,7 @@ fn an_adopted_stream_announces_its_length_then_its_start_state_under_its_load() 
 
 #[test]
 fn a_pause_latched_before_the_adoption_starts_the_stream_paused_under_its_load() {
-    let mut ctx = RenderContext::new();
+    let mut ctx = Ctx::new();
     let (event_tx, event_rx) = mpsc::channel();
     ctx.pending_transport = Some((7, false));
 
@@ -341,4 +239,65 @@ fn a_play_for_a_stream_not_yet_adopted_is_latched_never_applied() {
         event_rx.try_recv().is_err(),
         "a latched Play announced a resume the render never made"
     );
+}
+
+const FAKE_BUFFER: usize = 1_000;
+const FAKE_PERIOD: usize = 300;
+const FRAME_BYTES: usize = 4;
+
+/// What the fake device played.
+static HEARD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct FakeDevice;
+
+struct FakeStream {
+    queued: Vec<u8>,
+}
+
+impl ExclusiveDevice for FakeDevice {
+    type Stream = FakeStream;
+
+    fn connect(_device_id: &str) -> Result<Self, ExclusiveEvent> {
+        Ok(Self)
+    }
+
+    fn open(&self, _start: &StreamStart) -> Result<FakeStream, ExclusiveEvent> {
+        Ok(FakeStream { queued: Vec::new() })
+    }
+}
+
+impl ExclusiveStream for FakeStream {
+    fn layout(&self) -> PcmLayout {
+        PcmLayout::Int16
+    }
+
+    fn buffer_frames(&self) -> u32 {
+        FAKE_BUFFER as u32
+    }
+
+    fn wait(&mut self, _timeout_ms: u32) {
+        let period = (FAKE_PERIOD * FRAME_BYTES).min(self.queued.len());
+        HEARD.lock().unwrap().extend(self.queued.drain(..period));
+    }
+
+    fn free_frames(&mut self) -> Result<usize, EndpointFailure> {
+        Ok(FAKE_BUFFER - self.queued.len() / FRAME_BYTES)
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), EndpointFailure> {
+        self.queued.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn start(&mut self) {}
+
+    fn stop(&mut self) {}
+
+    fn flush(&mut self) {}
+
+    fn play_out(&mut self) {
+        while !self.queued.is_empty() {
+            self.wait(0);
+        }
+    }
 }

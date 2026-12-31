@@ -1,6 +1,6 @@
 //! Pure PCM conversion for the ASIO output backend.
 //!
-//! `write_dst_sample` mirrors `wasapi::endpoint::convert_pcm_frame`'s byte math for a 32-bit
+//! `write_dst_sample` mirrors `exclusive::pcm::convert_pcm_frame`'s byte math for a 32-bit
 //! source; ASIO output is bit-identical to the exclusive WASAPI path; the RT host deinterleaves
 //! inline into the per-channel buffers. Platform-independent, and unit-tested on any host.
 #![cfg_attr(not(target_os = "windows"), expect(dead_code))]

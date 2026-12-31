@@ -1,9 +1,10 @@
 use super::{Bypass, verdict_names_current_stream};
+use crate::player::exclusive::feeder::stream_reader_to_exclusive;
+use crate::player::exclusive::{EndpointFailure, ExclusiveEvent};
 use crate::player::packet_failure::PacketFailure;
 use crate::player::thread::PlayerThread;
-use crate::player::wasapi::{EndpointFailure, ExclusiveEvent};
 use crate::player::{
-    DeviceErrorKind, EXCLUSIVE_STREAM_SEQ, MediaErrorCode, PlaybackState, PlayerEvent, wasapi,
+    DeviceErrorKind, EXCLUSIVE_STREAM_SEQ, MediaErrorCode, PlaybackState, PlayerEvent,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
@@ -48,7 +49,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let spawned = thread::Builder::new()
             .name("exclusive-decoder".into())
             .spawn(move || {
-                if let Err(e) = wasapi::stream_flac_reader_to_wasapi(
+                if let Err(e) = stream_reader_to_exclusive(
                     reader,
                     stream_id,
                     opened_under,

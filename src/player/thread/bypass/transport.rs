@@ -1,9 +1,9 @@
 use super::{Bypass, BypassStart};
 use crate::player::asio::host::AsioCommand;
 use crate::player::buffer::RamBuffer;
+use crate::player::exclusive::ExclusiveCommand;
 use crate::player::seek_request::SeekRequest;
 use crate::player::thread::PlayerThread;
-use crate::player::wasapi::ExclusiveCommand;
 use crate::player::{PlaybackState, PlayerEvent};
 
 /// What the player tells the stream a bypass backend holds.

@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::audio::AudioCodecParameters;
 
-use super::{ExclusiveCommand, StreamStart};
+use super::{ExclusiveCommand, StreamStart, TAG};
 use crate::player::decode_feed::{self, Closed, Feed, FeedSink};
 
 fn append_interleaved_i32_as_pcm(samples: &[i32], bits_per_sample: u32, out: &mut Vec<u8>) {
@@ -34,9 +34,9 @@ fn append_interleaved_i32_as_pcm(samples: &[i32], bits_per_sample: u32, out: &mu
     }
 }
 
-/// The exclusive side of the shared decode loop: the endpoint opens in the source's integer
-/// depth, so each packet is packed to 16, 24 or 32-bit bytes and `consumed` counts bytes.
-struct WasapiFeed {
+/// The exclusive side of the shared decode loop: each packet is packed to 16, 24 or 32 bits
+/// by the source's depth, and `consumed` counts bytes.
+struct ExclusiveFeed {
     cmd_tx: mpsc::Sender<ExclusiveCommand>,
     stream_id: u32,
     opened_under: u32,
@@ -46,15 +46,15 @@ struct WasapiFeed {
     cancel: Arc<AtomicBool>,
     // The track's loudness factors, carried on the StartStream for the render to bind.
     gains: crate::player::normalization::TrackGains,
-    // The source's depth and the endpoint's, both set by `adopt_format` before any packet.
+    // The source's depth and the stream's, both set by `adopt_format` before any packet.
     bits_per_sample: u32,
     stored_bps: u32,
     sample_buf: Vec<i32>,
     diag_logged: bool,
 }
 
-impl FeedSink for WasapiFeed {
-    const TAG: &'static str = "[WASAPI]";
+impl FeedSink for ExclusiveFeed {
+    const TAG: &'static str = TAG;
 
     fn stream_id(&self) -> u32 {
         self.stream_id
@@ -92,7 +92,7 @@ impl FeedSink for WasapiFeed {
                 start_secs,
             } => {
                 crate::vprintln!(
-                    "[WASAPI-DBG] flac reader: probe OK ({sample_rate}Hz {channels}ch {}bit), sending StartStream",
+                    "{TAG} flac reader: probe OK ({sample_rate}Hz {channels}ch {}bit), sending StartStream",
                     self.stored_bps
                 );
                 ExclusiveCommand::StartStream(StreamStart {
@@ -135,7 +135,7 @@ impl FeedSink for WasapiFeed {
             let mn = self.sample_buf.iter().copied().min().unwrap_or(0);
             let mx = self.sample_buf.iter().copied().max().unwrap_or(0);
             crate::vprintln3!(
-                "[WASAPI-DIAG] decode src_bps={} i32 min={mn} max={mx} raw=[{:#010x} {:#010x} {:#010x} {:#010x}]",
+                "{TAG} diag: decode src_bps={} i32 min={mn} max={mx} raw=[{:#010x} {:#010x} {:#010x} {:#010x}]",
                 self.bits_per_sample,
                 self.sample_buf.first().copied().unwrap_or(0),
                 self.sample_buf.get(1).copied().unwrap_or(0),
@@ -160,7 +160,7 @@ impl FeedSink for WasapiFeed {
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(in crate::player) fn stream_flac_reader_to_wasapi(
+pub(in crate::player) fn stream_reader_to_exclusive(
     reader: crate::player::buffer::RamBuffer,
     stream_id: u32,
     opened_under: u32,
@@ -178,8 +178,8 @@ pub(in crate::player) fn stream_flac_reader_to_wasapi(
     let whole = reader.clone();
     let source = Box::new(reader);
 
-    crate::vprintln!("[WASAPI-DBG] flac reader: starting probe");
-    let sink = WasapiFeed {
+    crate::vprintln!("{TAG} flac reader: starting probe");
+    let sink = ExclusiveFeed {
         cmd_tx,
         stream_id,
         opened_under,

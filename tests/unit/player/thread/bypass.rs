@@ -9,9 +9,9 @@ use super::seek_ack_is_current;
 use super::verdict_names_current_stream;
 #[cfg(target_os = "windows")]
 use crate::player::asio::host::{AsioEvent, AsioHandle};
+use crate::player::exclusive::{ExclusiveCommand, ExclusiveEvent, ExclusiveHandle};
 use crate::player::thread::harness::{Harness, Spy, harness, last_state, load_req, load_req_of};
 use crate::player::thread::wav_fixture::wav_s16_mono;
-use crate::player::wasapi::{ExclusiveCommand, ExclusiveEvent, ExclusiveHandle};
 use crate::player::{DeviceErrorKind, PlaybackState, PlayerEvent, ResumePolicy};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};

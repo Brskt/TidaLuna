@@ -2,15 +2,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use wasapi::{AudioClient, AudioRenderClient, Handle, SampleType, WaveFormat};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
-};
-
-use super::endpoint::{convert_pcm_frame, init_exclusive_client, try_open_stream};
-use super::fault::{DeviceLoss, EndpointFailure};
-use super::{ExclusiveCommand, ExclusiveEvent, StreamStart};
+use super::device::{ExclusiveDevice, ExclusiveStream};
+use super::pcm::{PcmLayout, convert_pcm_frame};
+use super::{EndpointFailure, ExclusiveCommand, ExclusiveEvent, StreamStart, TAG};
 use crate::player::declick::{RESYNC_SILENCE_MS, silence_frames};
 use crate::player::normalization::{Normalization, TrackGains};
 use crate::player::packet_failure::PacketFailure;
@@ -40,16 +34,16 @@ fn position_frames(secs: f64, sample_rate: u32) -> u64 {
 }
 
 /// Event wait once the clock runs, and the ceiling for one legitimate render pass.
-const EVENT_WAIT_RUNNING_MS: u32 = 50;
-/// Event wait while priming: the endpoint event does not fire before the clock starts.
+pub(in crate::player) const EVENT_WAIT_RUNNING_MS: u32 = 50;
+/// Wait while priming, spent whole: a stopped clock drains nothing.
 const EVENT_WAIT_PRIMING_MS: u32 = 5;
 
 /// Wall-clock accounting for the render loop: a span outlasting one event wait plus two
-/// periods is a stall. An iteration count cannot find one, saying how often the loop turned
+/// buffers is a stall. An iteration count cannot find one, saying how often the loop turned
 /// and never where the time went.
 struct StallProbe {
-    /// Longest span treated as normal, re-derived from the negotiated period so that a
-    /// driver realigning the buffer moves the bar with it.
+    /// Longest span treated as normal, re-derived from the negotiated buffer: a driver
+    /// realigning it moves the bar too.
     threshold: Duration,
     /// Start of the open span, or `None` while the loop is parked on a `recv` whose wait
     /// is unbounded by design.
@@ -64,15 +58,15 @@ impl StallProbe {
         }
     }
 
-    /// One full event wait plus two periods: the longest the loop can legitimately spend
+    /// One full event wait plus two buffers: the longest the loop can legitimately spend
     /// between two laps is a wait that times out followed by a pass of work.
     fn retune(&mut self, buffer_frames: u32, sample_rate: u32) {
-        let period_ms = if sample_rate == 0 {
+        let buffer_ms = if sample_rate == 0 {
             0
         } else {
             u64::from(buffer_frames) * 1000 / u64::from(sample_rate)
         };
-        self.threshold = Duration::from_millis(u64::from(EVENT_WAIT_RUNNING_MS) + 2 * period_ms);
+        self.threshold = Duration::from_millis(u64::from(EVENT_WAIT_RUNNING_MS) + 2 * buffer_ms);
     }
 
     fn arm(&mut self) {
@@ -98,7 +92,7 @@ impl StallProbe {
         self.since = Some(now);
         if let Some(elapsed) = overrun {
             crate::vprintln!(
-                "[WASAPI] stall: {what} held the render thread {}ms (over {}ms)",
+                "{TAG} stall: {what} held the render thread {}ms (over {}ms)",
                 elapsed.as_millis(),
                 self.threshold.as_millis()
             );
@@ -107,27 +101,27 @@ impl StallProbe {
 }
 
 /// [`StallProbe`] attributes spans of the render loop; this attributes the individual
-/// endpoint transitions inside them, which sit in `&self` helpers reached from paths that
+/// endpoint transitions inside them, which sit in helpers reached from paths that
 /// hold no probe. The bar is the loop's own event-wait ceiling: past it, a driver call is
 /// already costing audio.
 ///
 /// `what` is `Display` rather than `&str` so a label composed per call arrives as
 /// `format_args!` and stays unformatted for the calls that clear the bar, which is most of them.
-pub(super) fn timed_endpoint<T>(what: impl std::fmt::Display, call: impl FnOnce() -> T) -> T {
+pub(in crate::player) fn timed_endpoint<T>(
+    what: impl std::fmt::Display,
+    call: impl FnOnce() -> T,
+) -> T {
     let started = Instant::now();
     let out = call();
     let elapsed = started.elapsed();
     if elapsed >= Duration::from_millis(u64::from(EVENT_WAIT_RUNNING_MS)) {
-        crate::vprintln!("[WASAPI] endpoint {what} took {}ms", elapsed.as_millis());
+        crate::vprintln!("{TAG} endpoint {what} took {}ms", elapsed.as_millis());
     }
     out
 }
 
-struct RenderContext {
-    audio_client: Option<AudioClient>,
-    render_client: Option<AudioRenderClient>,
-    h_event: Option<Handle>,
-    wave_fmt: Option<WaveFormat>,
+struct RenderContext<S> {
+    stream: Option<S>,
     buffer_size: u32,
     pcm_data: Vec<u8>,
     pcm_sample_rate: u32,
@@ -139,7 +133,7 @@ struct RenderContext {
     // The adopted stream's consumed counter (minted per decoder spawn):
     // credited as bytes are written to the device or discarded; the
     // decoder's sent-minus-consumed throttle stays honest even while this
-    // thread is stuck opening the exclusive client.
+    // thread is stuck opening the exclusive stream.
     consumed: Arc<AtomicU64>,
     current_stream_id: Option<u32>,
     // The load that opened the adopted stream, echoed on its transport states. Written with
@@ -158,11 +152,11 @@ struct RenderContext {
     seek_held: bool,
     last_time_report: Instant,
     state: RenderState,
-    // Playing but the audio client is not started yet: held until a PCM cushion
+    // Playing but the stream is not started yet: held until a PCM cushion
     // is buffered, keeping a seeked start from underrunning into silence (Playing loop).
     pending_start: bool,
-    // Whether the WASAPI clock is running. Distinct from pending_start: a fresh
-    // start defers start_stream until a buffer of real PCM is pre-filled, and a
+    // Whether the device clock is running. Distinct from pending_start: a fresh
+    // start defers the clock until a buffer of real PCM is pre-filled, and a
     // mid-stream underrun re-arms pending_start with the clock still running.
     client_started: bool,
     // Whether frames reached the endpoint since it was last emptied. Deducing this from
@@ -172,19 +166,16 @@ struct RenderContext {
     // Frames of post-format-change resync silence the render loop still owes the
     // endpoint before real PCM, to mask the DAC PLL relock at the new rate.
     post_start_silence_remaining: u32,
-    // One period of zeros and a reused conversion/padding target, sized per
+    // One buffer of zeros and a reused conversion target, sized per
     // format, leaving the render loop free of allocation.
     silence_buf: Vec<u8>,
     scratch: Vec<u8>,
 }
 
-impl RenderContext {
+impl<S: ExclusiveStream> RenderContext<S> {
     fn new() -> Self {
         Self {
-            audio_client: None,
-            render_client: None,
-            h_event: None,
-            wave_fmt: None,
+            stream: None,
             buffer_size: 0,
             pcm_data: Vec::new(),
             pcm_sample_rate: 0,
@@ -211,27 +202,25 @@ impl RenderContext {
         }
     }
 
-    /// Whether the endpoint owes a `Reset()`. A running clock drains it a period at a
+    /// Whether the endpoint owes a flush. A running clock drains it a period at a
     /// time; only a stopped one can hand the pre-Start write a full buffer and play
     /// queued pre-seek frames on restart, and only if something reached it at all.
     fn owes_flush(&self) -> bool {
         !self.client_started && self.endpoint_dirty
     }
 
-    fn stop_audio_client(&self) {
-        if let Some(ref ac) = self.audio_client {
-            let _ = timed_endpoint("stop (teardown)", || ac.stop_stream());
+    fn stop_stream(&mut self) {
+        if let Some(stream) = &mut self.stream {
+            timed_endpoint("stop (teardown)", || stream.stop());
         }
     }
 
-    /// Release the exclusive device on a real stop: drop the IAudioClient for other
-    /// apps to regain the endpoint, then park in Idle. The next StartStream reopens it
-    /// (handle_start_stream sees `audio_client == None` and opens a fresh client).
+    /// Release the exclusive device on a real stop: drop the stream, let other apps have the
+    /// device again, then park in Idle. The next StartStream reopens it
+    /// (handle_start_stream sees `stream == None` and opens a fresh one).
     fn release_device(&mut self) {
-        self.stop_audio_client();
-        self.render_client = None;
-        self.h_event = None;
-        self.audio_client = None;
+        self.stop_stream();
+        self.stream = None;
         // Discarded unplayed audio counts as consumed for the decoder's throttle.
         self.consumed.fetch_add(
             self.pcm_data.len().saturating_sub(self.write_cursor) as u64,
@@ -244,7 +233,7 @@ impl RenderContext {
         self.pending_transport = None;
         self.stream_ended = true;
         self.client_started = false;
-        // The client was dropped above, and the frames it held went with it.
+        // The stream was dropped above, and the frames it held went with it.
         self.endpoint_dirty = false;
         self.pending_start = false;
         self.post_start_silence_remaining = 0;
@@ -255,74 +244,67 @@ impl RenderContext {
     /// Postconditions on an admitted Ok: pcm_data cleared, cursors zeroed, stream_id set,
     /// audio resources replaced, state = Playing, Duration + Active events sent.
     /// On Err: the event the render thread exits with.
-    fn handle_start_stream(
+    fn handle_start_stream<D: ExclusiveDevice<Stream = S>>(
         &mut self,
-        device: &wasapi::Device,
+        device: &D,
         event_tx: &mpsc::Sender<ExclusiveEvent>,
         start: StreamStart,
     ) -> Result<(), ExclusiveEvent> {
         if !admits(&start) {
             crate::vprintln!(
-                "[WASAPI] render: StartStream of retired stream {} refused",
+                "{TAG} render: StartStream of retired stream {} refused",
                 start.stream_id
             );
             return Ok(());
         }
         let StreamStart {
-            stream_id,
             sample_rate,
             channels,
             bits_per_sample,
             ..
         } = start;
-        // Reuse the open client on an unchanged format (reopening pops the DAC).
-        // A format change needs a fresh one, but an exclusive client owns the device.
-        // Release the old one first (else the new initialize fails with
-        // AUDCLNT_E_DEVICE_IN_USE, 0x8889000A).
-        let same_format = self.audio_client.is_some()
+        // Reuse the open stream on an unchanged format (reopening pops the DAC).
+        // A format change needs a fresh one, but an exclusive stream owns the device.
+        // Release the old one first (else the new open finds the device in use).
+        let same_format = self.stream.is_some()
             && self.pcm_sample_rate == sample_rate
             && self.pcm_channels == channels
             && self.pcm_src_bps == bits_per_sample;
         if !same_format {
-            // A client was already playing iff this is an actual rate change (not the
+            // A stream was already open iff this is an actual format change (not the
             // first open or a reopen after release): only then is there a DAC relock to
             // mask with post-start silence.
-            let had_client = self.audio_client.is_some();
-            self.stop_audio_client();
-            self.render_client = None;
-            self.h_event = None;
-            self.audio_client = None;
+            let had_stream = self.stream.is_some();
+            self.stop_stream();
+            self.stream = None;
 
-            let (ac, rc, ev, wf, bs) =
-                try_open_stream(device, stream_id, sample_rate, channels, bits_per_sample)?;
+            let stream = device.open(&start)?;
 
             // Sized once per format, keeping the per-period path allocation-free.
-            let period_bytes =
-                bs as usize * (wf.get_bitspersample() as usize / 8) * channels as usize;
-            self.silence_buf = vec![0u8; period_bytes];
-            self.scratch = Vec::with_capacity(period_bytes);
+            let buffer_bytes = stream.buffer_frames() as usize
+                * stream.layout().bytes_per_sample()
+                * channels as usize;
+            self.silence_buf = vec![0u8; buffer_bytes];
+            self.scratch = Vec::with_capacity(buffer_bytes);
 
-            self.audio_client = Some(ac);
-            self.render_client = Some(rc);
-            self.h_event = Some(ev);
-            self.wave_fmt = Some(wf);
-            self.buffer_size = bs;
+            self.buffer_size = stream.buffer_frames();
+            self.stream = Some(stream);
             // A freshly initialized endpoint has never been written to.
             self.endpoint_dirty = false;
             // Mask the DAC PLL relock at the new rate with a resync silence (shared sizing
             // with the ASIO backend).
-            self.post_start_silence_remaining = if had_client {
+            self.post_start_silence_remaining = if had_stream {
                 silence_frames(sample_rate, RESYNC_SILENCE_MS) as u32
             } else {
                 0
             };
-        } else if let Some(ref ac) = self.audio_client {
-            // Reusing the open client: the clock stops either way, letting the start
+        } else if let Some(stream) = &mut self.stream {
+            // Reusing the open stream: the clock stops either way, letting the start
             // branch below re-prime it, but only frames actually queued are worth the
-            // Reset() that drops them.
-            let _ = timed_endpoint("stop (format reuse)", || ac.stop_stream());
+            // flush that drops them.
+            timed_endpoint("stop (format reuse)", || stream.stop());
             if self.endpoint_dirty {
-                let _ = timed_endpoint("reset (format reuse)", || ac.reset_stream());
+                timed_endpoint("reset (format reuse)", || stream.flush());
                 self.endpoint_dirty = false;
             }
             // Same-format reuse: continuous endpoint, no relock -> no resync silence
@@ -336,7 +318,7 @@ impl RenderContext {
 
     /// The adoption itself, apart from the device work `handle_start_stream` does before it:
     /// what the context holds of the stream, and the Duration and transport state it announces.
-    /// Opens no device: a paused start only stops the client already held, none in a test's.
+    /// Opens no device: a paused start only stops the stream already held.
     fn adopt_stream(&mut self, event_tx: &mpsc::Sender<ExclusiveEvent>, start: StreamStart) {
         let StreamStart {
             stream_id,
@@ -380,15 +362,15 @@ impl RenderContext {
             stream_id,
             secs: duration_secs,
         });
-        // Do NOT start the clock yet: per IAudioClient::Start the buffer must
-        // hold real PCM first, else the tiny exclusive buffer underruns at the
+        // Do NOT start the clock yet: the device buffer must hold real PCM
+        // first, else the tiny exclusive buffer underruns at the
         // silence->audio edge (saturation). The Playing loop pre-fills, then starts.
         self.client_started = false;
         if start_paused {
             // A paused load has an empty endpoint; arm the deferred start: Play
-            // pre-fills before starting, rather than start_stream() on empty.
+            // pre-fills before starting, rather than starting on empty.
             self.pending_start = true;
-            self.stop_audio_client();
+            self.stop_stream();
             self.state = RenderState::Paused;
             let _ = event_tx.send(ExclusiveEvent::StateChange {
                 opened_under,
@@ -428,7 +410,7 @@ impl RenderContext {
             // Latched, NOT resumed: only the matching adoption may apply it, and an id that
             // never matches leaves playback waiting on a user action.
             crate::vprintln!(
-                "[WASAPI] Play latched for stream {stream_id}, current is {:?}",
+                "{TAG} Play latched for stream {stream_id}, current is {:?}",
                 self.current_stream_id
             );
             self.pending_transport = Some((stream_id, true));
@@ -437,9 +419,9 @@ impl RenderContext {
         if self.state == RenderState::Playing {
             return;
         }
-        crate::vprintln!("[WASAPI] render resumed by Play (stream {stream_id})");
+        crate::vprintln!("{TAG} render resumed by Play (stream {stream_id})");
         // The pause armed `pending_start` and flushed a dirty endpoint: the playing loop
-        // re-primes a full period ahead of Start() rather than restarting over a stale tail.
+        // re-primes a full buffer ahead of the start rather than restarting over a stale tail.
         self.state = RenderState::Playing;
         let _ = event_tx.send(ExclusiveEvent::StateChange {
             opened_under: self.opened_under,
@@ -455,14 +437,14 @@ impl RenderContext {
             self.pending_transport = Some((stream_id, false));
         } else if self.state == RenderState::Playing {
             // The clock stops for real here, and `pending_start` makes
-            // resume re-prime a full period before Start(): a bare restart
+            // resume re-prime a full buffer before the start: a bare restart
             // over a stale tail saturates. A pause before the first write
             // has nothing queued, and only a tail that exists is worth a
-            // Reset().
-            if let Some(ref ac) = self.audio_client {
-                let _ = timed_endpoint("stop (pause)", || ac.stop_stream());
+            // flush.
+            if let Some(stream) = &mut self.stream {
+                timed_endpoint("stop (pause)", || stream.stop());
                 if self.endpoint_dirty {
-                    let _ = timed_endpoint("reset (pause)", || ac.reset_stream());
+                    timed_endpoint("reset (pause)", || stream.flush());
                     self.endpoint_dirty = false;
                 }
             }
@@ -472,7 +454,7 @@ impl RenderContext {
             // From here the loop blocks on `recv` and nothing downstream
             // reports again until a command wakes it. Only `release_device`
             // hands the device back, never a pause.
-            crate::vprintln!("[WASAPI] render paused, endpoint still held (stream {stream_id})");
+            crate::vprintln!("{TAG} render paused, endpoint still held (stream {stream_id})");
             let _ = event_tx.send(ExclusiveEvent::StateChange {
                 opened_under: self.opened_under,
                 state: crate::player::PlaybackState::Paused,
@@ -503,7 +485,7 @@ impl RenderContext {
             // Silently dropping this looks exactly like a render thread too busy to answer,
             // and the two have opposite causes.
             crate::vprintln!(
-                "[WASAPI] seek reset dropped: for stream {stream_id}, current is {:?}",
+                "{TAG} seek reset dropped: for stream {stream_id}, current is {:?}",
                 self.current_stream_id
             );
             return;
@@ -511,12 +493,12 @@ impl RenderContext {
         // Splits the gap between the decoder's `seek to` and the return to active: this
         // line is the render side receiving it, the cushion line below is real PCM
         // resuming. Without both, that interval is one unattributed block.
-        crate::vprintln!("[WASAPI] seek reset received at {start_secs:.1}s");
+        crate::vprintln!("{TAG} seek reset received at {start_secs:.1}s");
         if self.owes_flush()
-            && let Some(ref ac) = self.audio_client
+            && let Some(stream) = &mut self.stream
         {
-            let _ = timed_endpoint("stop (seek)", || ac.stop_stream());
-            let _ = timed_endpoint("reset (seek)", || ac.reset_stream());
+            timed_endpoint("stop (seek)", || stream.stop());
+            timed_endpoint("reset (seek)", || stream.flush());
             self.endpoint_dirty = false;
         }
         // Discarded unplayed audio counts as consumed for the decoder's throttle.
@@ -530,7 +512,7 @@ impl RenderContext {
         self.stream_ended = false;
         self.seek_held = false;
         // Re-arm the cushion: the loop feeds the endpoint silence until it fills. On the
-        // stopped-clock path it also holds Start() back, an unfilled exclusive buffer
+        // stopped-clock path it also holds the start back, an unfilled exclusive buffer
         // there being what made seeks saturate.
         self.pending_start = true;
         self.last_time_report = Instant::now();
@@ -625,53 +607,7 @@ impl RenderContext {
     }
 }
 
-/// RAII guard registering the render thread with the MMCSS "Pro Audio" task, which
-/// wakes it on the device period. The default timer granularity wakes too late and
-/// starves the endpoint, which glitches. Reverted on drop.
-struct ProAudioMmcss(HANDLE);
-
-impl ProAudioMmcss {
-    fn register() -> Option<Self> {
-        let mut task_index = 0u32;
-        // SAFETY: `task_index` is a valid out-pointer; the returned handle is
-        // owned by this guard and released in `Drop`.
-        match unsafe {
-            AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut task_index)
-        } {
-            Ok(handle) => Some(Self(handle)),
-            Err(e) => {
-                crate::vprintln!("[WASAPI] MMCSS 'Pro Audio' registration failed: {e}");
-                None
-            }
-        }
-    }
-}
-
-impl Drop for ProAudioMmcss {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a live handle returned by AvSetMmThreadCharacteristicsW.
-        unsafe {
-            let _ = AvRevertMmThreadCharacteristics(self.0);
-        }
-    }
-}
-
-/// A write that fails because the device is gone ends the stream. Any other failure drops one
-/// packet and is logged: no documented code of it is a lasting condition.
-fn write_packet(rc: &AudioRenderClient, data: &[u8]) -> Result<(), ExclusiveEvent> {
-    match rc.write_to_device(data, None) {
-        Ok(()) => Ok(()),
-        Err(e) => match DeviceLoss::of(&e) {
-            Some(loss) => Err(ExclusiveEvent::EndpointFailed(EndpointFailure::Lost(loss))),
-            None => {
-                crate::vprintln!("[WASAPI] write error: {e}");
-                Ok(())
-            }
-        },
-    }
-}
-
-pub(super) fn render_thread(
+pub(super) fn render_thread<D: ExclusiveDevice>(
     device_id: String,
     cmd_rx: mpsc::Receiver<ExclusiveCommand>,
     event_tx: mpsc::Sender<ExclusiveEvent>,
@@ -679,29 +615,20 @@ pub(super) fn render_thread(
     normalization: Normalization,
 ) {
     // The only send of an exit: a thread cannot leave with an Err that carries no event.
-    if let Err(exit) = render_thread_inner(device_id, cmd_rx, &event_tx, gain, normalization) {
+    if let Err(exit) = render_thread_inner::<D>(device_id, cmd_rx, &event_tx, gain, normalization) {
         let _ = event_tx.send(exit);
     }
 }
 
-fn render_thread_inner(
+fn render_thread_inner<D: ExclusiveDevice>(
     device_id: String,
     cmd_rx: mpsc::Receiver<ExclusiveCommand>,
     event_tx: &mpsc::Sender<ExclusiveEvent>,
     gain: Arc<AtomicU32>,
     normalization: Normalization,
 ) -> Result<(), ExclusiveEvent> {
-    let hr = wasapi::initialize_mta();
-    if hr.is_err() {
-        return Err(ExclusiveEvent::InitFailed(format!("COM init: {hr}")));
-    }
-
-    let (_enumerator, device) = init_exclusive_client(&device_id)?;
-    crate::vprintln!("[WASAPI-DBG] render: device '{device_id}' resolved, awaiting StartStream");
-
-    // MMCSS "Pro Audio": wake on the device period, not the coarse system timer. Held
-    // for the render loop (reverted on drop).
-    let _mmcss = ProAudioMmcss::register();
+    let device = D::connect(&device_id)?;
+    crate::vprintln!("{TAG} render: device '{device_id}' resolved, awaiting StartStream");
 
     let mut ctx = RenderContext::new();
     let mut diag_logged = false;
@@ -745,7 +672,7 @@ fn render_thread_inner(
                 match cmd {
                     Ok(ExclusiveCommand::StartStream(start)) => {
                         crate::vprintln!(
-                            "[WASAPI-DBG] render: StartStream received, opening exclusive client"
+                            "{TAG} render: StartStream received, opening exclusive stream"
                         );
                         ctx.handle_start_stream(&device, event_tx, start)?;
                     }
@@ -823,7 +750,7 @@ fn render_thread_inner(
                         } => ctx.handle_startup_failed(event_tx, stream_id, error, cause),
                         ExclusiveCommand::ReleaseDevice => ctx.release_device(),
                         ExclusiveCommand::Shutdown => {
-                            ctx.stop_audio_client();
+                            ctx.stop_stream();
                             return Ok(());
                         }
                     }
@@ -835,7 +762,7 @@ fn render_thread_inner(
                     // change leaves no trace at any of the checkpoints below.
                     if idle_it.is_multiple_of(100) {
                         crate::vprintln3!(
-                            "[WASAPI-DIAG] render parked it={idle_it} state={:?}",
+                            "{TAG} diag: render parked it={idle_it} state={:?}",
                             ctx.state
                         );
                     }
@@ -844,32 +771,27 @@ fn render_thread_inner(
                 }
                 idle_it = 0;
 
-                // Before the clock starts the event never fires; poll briefly to
-                // build the cushion. Once running it fires each period (capped).
-                if let Some(ref ev) = ctx.h_event {
+                // Before the clock starts the device asks for nothing; poll briefly to
+                // build the cushion. Once running it asks each period (capped).
+                if let Some(stream) = &mut ctx.stream {
                     let timeout_ms = if ctx.client_started {
                         EVENT_WAIT_RUNNING_MS
                     } else {
                         EVENT_WAIT_PRIMING_MS
                     };
-                    let _ = ev.wait_for_event(timeout_ms);
+                    stream.wait(timeout_ms);
                 }
 
                 let mut start_clock_now = false;
-                if let (Some(ac), Some(rc), Some(wf)) =
-                    (&ctx.audio_client, &ctx.render_client, &ctx.wave_fmt)
-                {
-                    let available = match ac.get_available_space_in_frames() {
-                        Ok(n) => n as usize,
-                        Err(e) => {
-                            // None of this call's documented codes is transient: the client
-                            // cannot size a buffer.
-                            let failure = EndpointFailure::of(e);
-                            // A client that is still live is stopped as every other exit does.
+                if let Some(stream) = &mut ctx.stream {
+                    let available = match stream.free_frames() {
+                        Ok(n) => n,
+                        Err(failure) => {
+                            // A broken stream may still be live: stop it before leaving.
                             if matches!(failure, EndpointFailure::Broken(_)) {
-                                ctx.stop_audio_client();
+                                ctx.stop_stream();
                             }
-                            return Err(ExclusiveEvent::EndpointFailed(failure));
+                            return Err(failure.into());
                         }
                     };
 
@@ -878,7 +800,7 @@ fn render_thread_inner(
                         // stopped nothing drains the endpoint, and this can persist.
                         if zero_it.is_multiple_of(100) {
                             crate::vprintln3!(
-                                "[WASAPI-DIAG] endpoint full it={zero_it} clock_started={}",
+                                "{TAG} diag: endpoint full it={zero_it} clock_started={}",
                                 ctx.client_started
                             );
                         }
@@ -889,23 +811,23 @@ fn render_thread_inner(
 
                     let src_bytes_per_sample = (ctx.pcm_src_bps / 8) as usize;
                     let src_bytes_per_frame = src_bytes_per_sample * ctx.pcm_channels as usize;
-                    let dst_bytes_per_sample = wf.get_bitspersample() as usize / 8;
-                    let dst_bytes_per_frame = dst_bytes_per_sample * ctx.pcm_channels as usize;
+                    let layout = stream.layout();
+                    let dst_bytes_per_frame = layout.bytes_per_sample() * ctx.pcm_channels as usize;
 
                     // Post-format-change resync silence: hold the endpoint at zero while the
                     // DAC PLL relocks at the new rate. Emits silence without consuming pcm_data,
                     // delaying the track head rather than dropping it.
                     if ctx.post_start_silence_remaining > 0 {
-                        write_packet(rc, &ctx.silence_buf[..available * dst_bytes_per_frame])?;
+                        stream.write(&ctx.silence_buf[..available * dst_bytes_per_frame])?;
                         ctx.endpoint_dirty = true;
                         ctx.post_start_silence_remaining = ctx
                             .post_start_silence_remaining
                             .saturating_sub(available as u32);
                         if !ctx.client_started {
                             // Pre-roll is in the endpoint; starting the clock plays it out and
-                            // frees space for the next silence buffer (exclusive event mode
-                            // needs a buffer written before Start()).
-                            let _ = timed_endpoint("start (resync silence)", || ac.start_stream());
+                            // frees space for the next silence buffer (a device needs one
+                            // written before it starts).
+                            timed_endpoint("start (resync silence)", || stream.start());
                             ctx.client_started = true;
                         }
                         continue;
@@ -914,7 +836,7 @@ fn render_thread_inner(
                     // Nothing plays or completes before the answer. A stopped clock is silent.
                     if ctx.seek_held {
                         if ctx.client_started {
-                            write_packet(rc, &ctx.silence_buf[..available * dst_bytes_per_frame])?;
+                            stream.write(&ctx.silence_buf[..available * dst_bytes_per_frame])?;
                             ctx.endpoint_dirty = true;
                         }
                         continue;
@@ -927,7 +849,7 @@ fn render_thread_inner(
 
                     // Cushion: hold the deferred start until half a second is buffered (or
                     // the stream ends). A fresh start just accumulates; a mid-stream
-                    // underrun feeds the still-running client silence below.
+                    // underrun feeds the still-running stream silence below.
                     let buffering = ctx.pending_start
                         && !ctx.stream_ended
                         && remaining_frames < ctx.pcm_sample_rate as usize / 2;
@@ -936,7 +858,7 @@ fn render_thread_inner(
                         // Which of the two refills this was: a seek that kept the clock
                         // running never starts anything.
                         crate::vprintln!(
-                            "[WASAPI] cushion filled after {buf_it} passes: {remaining_frames} frames ({:.0}ms), {}{}",
+                            "{TAG} cushion filled after {buf_it} passes: {remaining_frames} frames ({:.0}ms), {}{}",
                             remaining_frames as f64 * 1000.0 / ctx.pcm_sample_rate.max(1) as f64,
                             if ctx.client_started {
                                 "clock already running"
@@ -959,7 +881,7 @@ fn render_thread_inner(
                             diag_max_gap = diag_max_gap.max(gap);
                             // Late = >1.5x the 20ms device period (a wake that
                             // risks an endpoint underrun). Scale this with the
-                            // period in negotiate_format if it changes.
+                            // device period if it changes.
                             if gap > 30 {
                                 diag_late += 1;
                             }
@@ -979,7 +901,7 @@ fn render_thread_inner(
                         if diag_it >= 150 {
                             diag_done = true;
                             crate::vprintln3!(
-                                "[WASAPI-DIAG] startup {diag_it}it: silence={diag_s} underrun_empty={diag_u} underrun_partial={diag_p} full={diag_f} max_gap={diag_max_gap}ms late(>30ms)={diag_late} min_rem_frames={diag_min_rem}"
+                                "{TAG} diag: startup {diag_it}it: silence={diag_s} underrun_empty={diag_u} underrun_partial={diag_p} full={diag_f} max_gap={diag_max_gap}ms late(>30ms)={diag_late} min_rem_frames={diag_min_rem}"
                             );
                         }
                     }
@@ -991,7 +913,7 @@ fn render_thread_inner(
                         // each one would bury the capture it is meant to explain.
                         if buf_it.is_multiple_of(20) {
                             crate::vprintln3!(
-                                "[WASAPI-DIAG] buffering it={buf_it} remaining={remaining_frames} frames"
+                                "{TAG} diag: buffering it={buf_it} remaining={remaining_frames} frames"
                             );
                         }
                         buf_it += 1;
@@ -1009,11 +931,11 @@ fn render_thread_inner(
                                 // sets `Idle`, so this is a broken invariant rather than a case
                                 // to fold: an unnamed completion would be charged to whichever
                                 // stream is current when it lands.
-                                None => crate::verr!(
-                                    "[WASAPI] completion while Playing with no stream id"
-                                ),
+                                None => {
+                                    crate::verr!("{TAG} completion while Playing with no stream id")
+                                }
                             }
-                            ctx.stop_audio_client();
+                            ctx.stop_stream();
                             ctx.current_stream_id = None;
                             ctx.stream_ended = true;
                             ctx.state = RenderState::Idle;
@@ -1028,7 +950,7 @@ fn render_thread_inner(
                         if remaining_frames == 0 && !ctx.stream_ended {
                             ctx.pending_start = true;
                         }
-                        write_packet(rc, &ctx.silence_buf[..available * dst_bytes_per_frame])?;
+                        stream.write(&ctx.silence_buf[..available * dst_bytes_per_frame])?;
                         ctx.endpoint_dirty = true;
                         // The running-clock refill counts too: without this the cushion line
                         // reports a count only the stopped-clock path ever measured.
@@ -1049,15 +971,12 @@ fn render_thread_inner(
                             // Same broken invariant as the drained-early branch above: loud,
                             // never folded onto whichever stream happens to be current.
                             None => {
-                                crate::verr!("[WASAPI] completion while Playing with no stream id")
+                                crate::verr!("{TAG} completion while Playing with no stream id")
                             }
                         }
 
-                        // This wake starts the last PCM: one more, and Stop() no longer cuts it.
-                        if let Some(ref ev) = ctx.h_event {
-                            let _ = ev.wait_for_event(EVENT_WAIT_RUNNING_MS);
-                        }
-                        ctx.stop_audio_client();
+                        stream.play_out();
+                        ctx.stop_stream();
                         ctx.client_started = false;
                         ctx.current_stream_id = None;
                         ctx.stream_ended = true;
@@ -1070,45 +989,22 @@ fn render_thread_inner(
                     let src_chunk =
                         &ctx.pcm_data[ctx.write_cursor..ctx.write_cursor + src_chunk_size];
 
-                    let dst_store = wf.get_bitspersample() as u32;
-                    let dst_valid = wf.get_validbitspersample() as u32;
-                    let dst_type = wf.get_subformat().unwrap_or(SampleType::Int);
                     // Live digital gain (exclusive bypasses the OS mixer), times the adopted
                     // track's loudness factor. At 1.0 the passthrough fast path stays bit-perfect.
                     let g = f32::from_bits(gain.load(Relaxed))
                         * ctx.track_gains.factor(normalization.mode());
 
-                    let full_bytes = available * dst_bytes_per_frame;
-                    let passthrough = ctx.pcm_src_bps == dst_store
-                        && matches!(dst_type, SampleType::Int)
-                        && g >= 1.0;
-                    let write_slice: &[u8] = if passthrough && src_chunk.len() == full_bytes {
+                    let write_slice: &[u8] = if layout.is_source(ctx.pcm_src_bps) && g >= 1.0 {
                         src_chunk
                     } else {
-                        if passthrough {
-                            ctx.scratch.clear();
-                            ctx.scratch.extend_from_slice(src_chunk);
-                        } else {
-                            convert_pcm_frame(
-                                src_chunk,
-                                ctx.pcm_src_bps,
-                                dst_store,
-                                &dst_type,
-                                g,
-                                &mut ctx.scratch,
-                            );
-                        }
-                        // Exclusive event mode requires full-buffer packets: zero-pad
-                        // a short tail (track end) in place, else the write returns
-                        // AUDCLNT_E_BUFFER_SIZE_ERROR and drops the last frames.
-                        ctx.scratch.resize(full_bytes, 0);
+                        convert_pcm_frame(src_chunk, ctx.pcm_src_bps, layout, g, &mut ctx.scratch);
                         &ctx.scratch
                     };
 
                     if !diag_logged {
                         diag_logged = true;
                         let (mut mn, mut mx) = (i16::MAX, i16::MIN);
-                        if dst_store == 16 {
+                        if layout == PcmLayout::Int16 {
                             for s in write_slice.as_chunks::<2>().0 {
                                 let v = i16::from_le_bytes(*s);
                                 mn = mn.min(v);
@@ -1121,11 +1017,8 @@ fn render_thread_inner(
                             .map(|b| format!("{b:02x}"))
                             .collect();
                         crate::vprintln3!(
-                            "[WASAPI-DIAG] write src_bps={} dst_store={} dst_valid={} int={} gain={:.3} i16[{mn} {mx}] bytes=[{}]",
+                            "{TAG} diag: write src_bps={} dst={layout:?} gain={:.3} i16[{mn} {mx}] bytes=[{}]",
                             ctx.pcm_src_bps,
-                            dst_store,
-                            dst_valid,
-                            matches!(dst_type, SampleType::Int),
                             g,
                             head.join(" "),
                         );
@@ -1135,21 +1028,19 @@ fn render_thread_inner(
                     // reaches the driver: charged to a whole pass it would be one more
                     // unattributed span.
                     stall.lap("pass up to write");
-                    write_packet(rc, write_slice)?;
+                    stream.write(write_slice)?;
                     // Set even on a dropped packet: whether frames landed is unknown, and a missed
-                    // Reset() plays a stale tail where a needless one only costs time.
+                    // flush plays a stale tail where a needless one only costs time.
                     ctx.endpoint_dirty = true;
-                    stall.lap("write_to_device");
+                    stall.lap("write");
 
-                    // Advance by the real frames only; the silence padding is not
-                    // part of the decoded stream or the playback position.
                     ctx.write_cursor += src_chunk_size;
                     ctx.frames_played += frames_to_write as u64;
                     ctx.consumed.fetch_add(src_chunk_size as u64, Relaxed);
 
                     if !ctx.client_started {
                         // First real buffer is now loaded -> start the clock once
-                        // the audio-client borrow is released (after this if-let).
+                        // the stream borrow is released (after this if-let).
                         start_clock_now = true;
                     }
 
@@ -1165,8 +1056,8 @@ fn render_thread_inner(
                 if start_clock_now {
                     // The endpoint is pre-filled. Start the clock, then reset the diag
                     // timer, keeping the first gap on steady-state, not the cushion poll.
-                    if let Some(ref ac) = ctx.audio_client {
-                        let _ = timed_endpoint("start (clock)", || ac.start_stream());
+                    if let Some(stream) = &mut ctx.stream {
+                        timed_endpoint("start (clock)", || stream.start());
                     }
                     stall.lap("pass after write");
                     ctx.client_started = true;
@@ -1225,7 +1116,7 @@ fn render_thread_inner(
                     }) => ctx.handle_startup_failed(event_tx, stream_id, error, cause),
                     Ok(ExclusiveCommand::ReleaseDevice) => ctx.release_device(),
                     Ok(ExclusiveCommand::Shutdown) | Err(_) => {
-                        ctx.stop_audio_client();
+                        ctx.stop_stream();
                         return Ok(());
                     }
                 }
@@ -1238,5 +1129,5 @@ fn render_thread_inner(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/player/wasapi/render.rs"]
+#[path = "../../../tests/unit/player/exclusive/render.rs"]
 mod tests;

@@ -4,6 +4,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::core::HRESULT;
 
+use crate::player::exclusive::EndpointFailure;
+
 /// The HRESULT behind a wasapi error, for the variants that carry one. The only place that
 /// reads a code: nothing downstream re-parses the Display text.
 pub(super) fn hresult(e: &WasapiError) -> Option<HRESULT> {
@@ -16,7 +18,7 @@ pub(super) fn hresult(e: &WasapiError) -> Option<HRESULT> {
 /// The client died while a stream plays: every later call on it fails the same way and only a new
 /// client recovers. The endpoint may still exist, reconfigured to a rate the open format misses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::player) enum DeviceLoss {
+pub(super) enum DeviceLoss {
     /// AUDCLNT_E_DEVICE_INVALIDATED: unplugged, disabled or reconfigured.
     Invalidated,
     /// AUDCLNT_E_RESOURCES_INVALIDATED: the exclusive stream was disconnected.
@@ -36,21 +38,16 @@ impl DeviceLoss {
     }
 }
 
-/// How a failed call on the open endpoint ends the stream. It travels inside the event the
-/// render thread exits with; no exit can leave without saying why.
-pub(in crate::player) enum EndpointFailure {
-    /// The device went while the stream played.
-    Lost(DeviceLoss),
-    /// The device was gone when the stream was being opened: its text, for the log.
-    GoneAtOpen(String),
-    /// Any other error of the call that sizes the buffer: none is documented as transient.
-    Broken(String),
+impl From<DeviceLoss> for EndpointFailure {
+    fn from(loss: DeviceLoss) -> Self {
+        Self::Lost(format!("{loss:?}"))
+    }
 }
 
-impl EndpointFailure {
-    pub(super) fn of(e: WasapiError) -> Self {
+impl From<WasapiError> for EndpointFailure {
+    fn from(e: WasapiError) -> Self {
         match DeviceLoss::of(&e) {
-            Some(loss) => Self::Lost(loss),
+            Some(loss) => loss.into(),
             None => Self::Broken(e.to_string()),
         }
     }

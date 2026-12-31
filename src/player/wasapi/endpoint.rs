@@ -1,25 +1,26 @@
 use cpal::traits::DeviceTrait;
 
-use crate::player::asio::convert::apply_gain;
 use wasapi::{
-    AudioClient, AudioRenderClient, DeviceEnumerator, DeviceState, Direction, Handle, SampleType,
-    StreamMode, WasapiError, WaveFormat, calculate_period_100ns,
+    AudioClient, DeviceEnumerator, DeviceState, Direction, SampleType, StreamMode, WasapiError,
+    WaveFormat, calculate_period_100ns,
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_E_ENDPOINT_CREATE_FAILED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
 };
 
-use super::ExclusiveEvent;
-use super::fault::{EndpointFailure, hresult};
-use super::render::timed_endpoint;
+use super::device::WasapiStream;
+use super::fault::hresult;
+use crate::player::exclusive::pcm::PcmLayout;
+use crate::player::exclusive::render::timed_endpoint;
+use crate::player::exclusive::{EndpointFailure, ExclusiveEvent, StreamStart};
 use crate::player::thread::output::{find_output_device, is_default_selector};
 
 fn negotiate_format(
     sample_rate: u32,
     channels: u32,
     source_bps: u32,
-) -> Vec<(WaveFormat, i64, String)> {
+) -> Vec<(WaveFormat, PcmLayout, String)> {
     let sr = sample_rate as usize;
     let ch = channels as usize;
     let bps = source_bps as usize;
@@ -33,37 +34,39 @@ fn negotiate_format(
     // Priority 1: 32-bit container with source valid bits (integer)
     candidates.push((
         WaveFormat::new(32, bps.min(32), SampleType::Int, sr, ch, channel_mask),
+        PcmLayout::Int32,
         format!("32c/{}v Int", bps.min(32)),
     ));
     // Priority 2: 24-bit packed, the only container some drivers accept at 24 bits
     candidates.push((
         WaveFormat::new(24, 24, SampleType::Int, sr, ch, channel_mask),
+        PcmLayout::Int24,
         "24c/24v Int".to_string(),
     ));
     // Priority 3: 32-bit float, which holds 24 bits whole
     candidates.push((
         WaveFormat::new(32, 32, SampleType::Float, sr, ch, channel_mask),
+        PcmLayout::Float32,
         "32c/32v Float".to_string(),
     ));
     // Priority 4: 16-bit. Last because it truncates a deeper source and the digital gain
     candidates.push((
         WaveFormat::new(16, 16, SampleType::Int, sr, ch, channel_mask),
+        PcmLayout::Int16,
         "16c/16v Int".to_string(),
     ));
 
-    // 20ms exclusive period: the 10ms minimum leaves no scheduling slack (one
-    // late wake underruns), and music tolerates the extra latency. The
-    // BUFFER_SIZE_NOT_ALIGNED retry below realigns if the driver needs it.
-    const EXCLUSIVE_PERIOD_MS: i64 = 20;
-    let period = calculate_period_100ns(
-        sr as i64 * EXCLUSIVE_PERIOD_MS / 1000, // frames per period
-        sr as i64,
-    );
-
     candidates
-        .into_iter()
-        .map(|(fmt, label)| (fmt, period, label))
-        .collect()
+}
+
+/// 20ms exclusive period: the 10ms minimum leaves no scheduling slack (one
+/// late wake underruns), and music tolerates the extra latency. The
+/// BUFFER_SIZE_NOT_ALIGNED retry below realigns if the driver needs it.
+fn exclusive_period(sample_rate: u32) -> i64 {
+    const EXCLUSIVE_PERIOD_MS: i64 = 20;
+    let sr = i64::from(sample_rate);
+    let frames_per_period = sr * EXCLUSIVE_PERIOD_MS / 1000;
+    calculate_period_100ns(frames_per_period, sr)
 }
 
 pub(super) fn init_exclusive_client(
@@ -216,18 +219,15 @@ fn abort(failure: OpenFailure, label: &str, untried: usize) -> OpenFailure {
     failure
 }
 
-/// What an open hands the render: the client, its render handle, the buffer event, the format
-/// the driver accepted and the buffer size in frames.
-pub(super) type Opened = (AudioClient, AudioRenderClient, Handle, WaveFormat, u32);
-
 fn finish_open(
     device: &wasapi::Device,
     audio_client: AudioClient,
     wave_fmt: &WaveFormat,
+    layout: PcmLayout,
     label: &str,
     sample_rate: u32,
     channels: u32,
-) -> Result<Opened, OpenFailure> {
+) -> Result<WasapiStream, OpenFailure> {
     let h_event = audio_client
         .set_get_eventhandle()
         .map_err(|e| failed_at(device, "eventhandle", e))?;
@@ -244,12 +244,13 @@ fn finish_open(
         wave_fmt.get_validbitspersample(),
         buffer_size
     );
-    Ok((
+    Ok(WasapiStream::new(
         audio_client,
         render_client,
         h_event,
-        wave_fmt.clone(),
+        layout,
         buffer_size,
+        channels,
     ))
 }
 
@@ -305,8 +306,9 @@ fn open_exclusive_stream(
     sample_rate: u32,
     channels: u32,
     source_bps: u32,
-) -> Result<Opened, OpenFailure> {
+) -> Result<WasapiStream, OpenFailure> {
     let candidates = negotiate_format(sample_rate, channels, source_bps);
+    let period_hns = exclusive_period(sample_rate);
     crate::vprintln!(
         "[WASAPI] Exclusive negotiate: {}Hz {}ch source {}bit, {} candidates",
         sample_rate,
@@ -315,7 +317,7 @@ fn open_exclusive_stream(
         candidates.len()
     );
 
-    for (idx, (wave_fmt, period, label)) in candidates.iter().enumerate() {
+    for (idx, (wave_fmt, layout, label)) in candidates.iter().enumerate() {
         let untried = candidates.len() - idx - 1;
         // One line per attempt rather than the list up front: the timestamps show how long
         // each candidate held the driver, which a single list cannot.
@@ -333,15 +335,21 @@ fn open_exclusive_stream(
             audio_client.initialize_client(
                 wave_fmt,
                 Direction::Render,
-                StreamMode::EventsExclusive {
-                    period_hns: *period,
-                },
+                StreamMode::EventsExclusive { period_hns },
                 None,
             )
         });
         let refused = match initialized {
             Ok(()) => {
-                return finish_open(device, audio_client, wave_fmt, label, sample_rate, channels);
+                return finish_open(
+                    device,
+                    audio_client,
+                    wave_fmt,
+                    *layout,
+                    label,
+                    sample_rate,
+                    channels,
+                );
             }
             Err(e) => match judge_init(e) {
                 InitVerdict::Abort(failure) => return Err(abort(failure, label, untried)),
@@ -363,6 +371,7 @@ fn open_exclusive_stream(
                                 device,
                                 client,
                                 wave_fmt,
+                                *layout,
                                 &format!("aligned, {label}"),
                                 sample_rate,
                                 channels,
@@ -382,116 +391,21 @@ fn open_exclusive_stream(
     Err(OpenFailure::NoFormat)
 }
 
-/// Convert source PCM bytes to the format expected by the WASAPI device.
-/// Source is always integer PCM at `src_bps` bits, output is at `dst_store_bits`.
-pub(super) fn convert_pcm_frame(
-    src: &[u8],
-    src_bps: u32,
-    dst_store_bits: u32,
-    dst_sample_type: &SampleType,
-    gain: f32,
-    out: &mut Vec<u8>,
-) {
-    let src_bytes_per_sample = (src_bps / 8) as usize;
-    let dst_bytes_per_sample = (dst_store_bits / 8) as usize;
-    out.clear();
-    out.reserve(src.len() / src_bytes_per_sample * dst_bytes_per_sample);
-
-    for sample_bytes in src.chunks_exact(src_bytes_per_sample) {
-        // Read source sample as i32 (sign-extended)
-        let sample_i32: i32 = match src_bps {
-            16 => {
-                let val = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
-                val as i32
-            }
-            24 => {
-                let val = (sample_bytes[0] as i32)
-                    | ((sample_bytes[1] as i32) << 8)
-                    | ((sample_bytes[2] as i32) << 16);
-                // Sign extend from 24 bits
-                if val & 0x800000 != 0 {
-                    val | !0xFFFFFF
-                } else {
-                    val
-                }
-            }
-            32 => i32::from_le_bytes([
-                sample_bytes[0],
-                sample_bytes[1],
-                sample_bytes[2],
-                sample_bytes[3],
-            ]),
-            _ => 0,
-        };
-
-        // Digital gain (<1.0 attenuates; 1.0 leaves the sample untouched).
-        let sample_i32 = apply_gain(sample_i32, gain);
-
-        write_sample(sample_i32, src_bps, dst_store_bits, dst_sample_type, out);
-    }
-}
-
-fn write_sample(
-    sample_i32: i32,
-    src_bps: u32,
-    dst_store_bits: u32,
-    dst_sample_type: &SampleType,
-    out: &mut Vec<u8>,
-) {
-    match dst_sample_type {
-        SampleType::Float => {
-            // Convert to f32 normalized [-1.0, 1.0]
-            let max_val = (1i64 << (src_bps - 1)) as f32;
-            let f = (sample_i32 as f32) / max_val;
-            out.extend_from_slice(&f.to_le_bytes());
-        }
-        SampleType::Int => match dst_store_bits {
-            16 => {
-                let val = match src_bps {
-                    16 => sample_i32 as i16,
-                    24 => (sample_i32 >> 8) as i16,
-                    32 => (sample_i32 >> 16) as i16,
-                    _ => 0,
-                };
-                out.extend_from_slice(&val.to_le_bytes());
-            }
-            24 => {
-                let val = match src_bps {
-                    16 => sample_i32 << 8,
-                    24 => sample_i32,
-                    32 => sample_i32 >> 8,
-                    _ => 0,
-                };
-                out.push((val & 0xFF) as u8);
-                out.push(((val >> 8) & 0xFF) as u8);
-                out.push(((val >> 16) & 0xFF) as u8);
-            }
-            32 => {
-                let val = match src_bps {
-                    16 => sample_i32 << 16,
-                    24 => sample_i32 << 8,
-                    32 => sample_i32,
-                    _ => 0,
-                };
-                out.extend_from_slice(&val.to_le_bytes());
-            }
-            _ => {}
-        },
-    }
-}
-
 /// Open a new exclusive stream. On failure returns the one event that says why; the render
 /// thread exits with it. The caller has already dropped whatever client it held.
 pub(super) fn try_open_stream(
     device: &wasapi::Device,
-    stream_id: u32,
-    sample_rate: u32,
-    channels: u32,
-    bits_per_sample: u32,
-) -> Result<Opened, ExclusiveEvent> {
-    open_exclusive_stream(device, sample_rate, channels, bits_per_sample).map_err(|failure| {
+    start: &StreamStart,
+) -> Result<WasapiStream, ExclusiveEvent> {
+    open_exclusive_stream(
+        device,
+        start.sample_rate,
+        start.channels,
+        start.bits_per_sample,
+    )
+    .map_err(|failure| {
         crate::vprintln!("[WASAPI] Failed to open stream: {failure}");
-        failure.into_event(stream_id)
+        failure.into_event(start.stream_id)
     })
 }
 

@@ -321,7 +321,7 @@ unsafe extern "system" fn stream_buffer_switch(
 
 // The player-integrated AsioHandle.
 //
-// Mirrors `wasapi::ExclusiveHandle`. A control thread owns the `AsioDriver` and
+// Mirrors `exclusive::ExclusiveHandle`. A control thread owns the `AsioDriver` and
 // the `rtrb::Producer<i32>`; the driver's RT `stream_buffer_switch` owns the
 // `Consumer` via `STREAM_CTX`. Decode threads feed audio as `AsioCommand::PushPcm`
 // (a cloneable mpsc) because rtrb is SPSC - the control thread is the sole writer.
