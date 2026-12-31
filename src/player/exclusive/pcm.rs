@@ -29,8 +29,8 @@ impl PcmLayout {
     }
 }
 
-/// Convert source PCM bytes to the layout the device takes.
-/// Source is always integer PCM at `src_bps` bits.
+/// Convert source PCM of `src_bps` bits to the layout the device takes. The gain applies on the
+/// full 32 bits: a wider device keeps what the gain moves below the source's last bit.
 pub(super) fn convert_pcm_frame(
     src: &[u8],
     src_bps: u32,
@@ -38,80 +38,20 @@ pub(super) fn convert_pcm_frame(
     gain: f32,
     out: &mut Vec<u8>,
 ) {
-    let src_bytes_per_sample = (src_bps / 8) as usize;
+    let src_bytes = (src_bps / 8) as usize;
     out.clear();
-    out.reserve(src.len() / src_bytes_per_sample * dst.bytes_per_sample());
+    out.reserve(src.len() / src_bytes * dst.bytes_per_sample());
 
-    for sample_bytes in src.chunks_exact(src_bytes_per_sample) {
-        // Read source sample as i32 (sign-extended)
-        let sample_i32: i32 = match src_bps {
-            16 => {
-                let val = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
-                val as i32
+    for sample in src.chunks_exact(src_bytes) {
+        let mut word = [0; 4];
+        word[4 - src_bytes..].copy_from_slice(sample);
+        let sample = apply_gain(i32::from_le_bytes(word), gain);
+        match dst {
+            PcmLayout::Float32 => {
+                out.extend_from_slice(&(sample as f32 / 2_147_483_648.0).to_le_bytes());
             }
-            24 => {
-                let val = (sample_bytes[0] as i32)
-                    | ((sample_bytes[1] as i32) << 8)
-                    | ((sample_bytes[2] as i32) << 16);
-                // Sign extend from 24 bits
-                if val & 0x800000 != 0 {
-                    val | !0xFFFFFF
-                } else {
-                    val
-                }
-            }
-            32 => i32::from_le_bytes([
-                sample_bytes[0],
-                sample_bytes[1],
-                sample_bytes[2],
-                sample_bytes[3],
-            ]),
-            _ => 0,
-        };
-
-        // Digital gain (<1.0 attenuates; 1.0 leaves the sample untouched).
-        let sample_i32 = apply_gain(sample_i32, gain);
-
-        write_sample(sample_i32, src_bps, dst, out);
-    }
-}
-
-fn write_sample(sample_i32: i32, src_bps: u32, dst: PcmLayout, out: &mut Vec<u8>) {
-    match dst {
-        PcmLayout::Float32 => {
-            // Convert to f32 normalized [-1.0, 1.0]
-            let max_val = (1i64 << (src_bps - 1)) as f32;
-            let f = (sample_i32 as f32) / max_val;
-            out.extend_from_slice(&f.to_le_bytes());
-        }
-        PcmLayout::Int16 => {
-            let val = match src_bps {
-                16 => sample_i32 as i16,
-                24 => (sample_i32 >> 8) as i16,
-                32 => (sample_i32 >> 16) as i16,
-                _ => 0,
-            };
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-        PcmLayout::Int24 => {
-            let val = match src_bps {
-                16 => sample_i32 << 8,
-                24 => sample_i32,
-                32 => sample_i32 >> 8,
-                _ => 0,
-            };
-            out.push((val & 0xFF) as u8);
-            out.push(((val >> 8) & 0xFF) as u8);
-            out.push(((val >> 16) & 0xFF) as u8);
-        }
-        PcmLayout::Int32 => {
-            let val = match src_bps {
-                16 => sample_i32 << 16,
-                24 => sample_i32 << 8,
-                32 => sample_i32,
-                _ => 0,
-            };
-            out.extend_from_slice(&val.to_le_bytes());
+            // The upper bytes of the word.
+            _ => out.extend_from_slice(&sample.to_le_bytes()[4 - dst.bytes_per_sample()..]),
         }
     }
 }
