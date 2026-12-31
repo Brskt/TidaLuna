@@ -187,14 +187,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         position: Option<f64>,
         was_playing: bool,
     ) {
+        // The load in flight is `retained`'s own: it lands on the new output, with its own Play.
+        if self.replaced_by_a_load() && self.loading_gen == Some(retained.load_gen) {
+            return self.await_load_after_switch();
+        }
         self.vacate_switched_track();
         self.loading_gen = None;
         self.pending_play = None;
         // The caller measured the held track; `retained` may be a load still in flight.
         let position = self.resume_position(position, Some(&retained.track));
         (self.callback)(PlayerEvent::ReplayRequest {
+            expected_gen: self.replayed_gen(&retained, was_playing),
             track: retained.track,
-            expected_gen: retained.load_gen,
             position,
             play: was_playing,
         });
@@ -215,8 +219,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     #[cfg(not(target_os = "macos"))]
     pub(super) fn switch_rearm(&self, retained: Option<RetainedTrack>) -> SwitchRearm {
         match SwitchRearm::for_held(self.held(), retained.clone()) {
-            // Only a load announces a length the page still awaits.
-            SwitchRearm::Reuse(buffer) if !self.duration_announced && !buffer.is_complete() => {
+            // With its length still awaited, only a whole buffer is reused: `announce_held_length`
+            // reads that one without waiting. A track that a newer load replaced before it was
+            // heard is not reused at all.
+            SwitchRearm::Reuse(buffer)
+                if !self.duration_announced
+                    && (!buffer.is_complete() || self.replaced_by_a_load()) =>
+            {
                 SwitchRearm::choose(None, retained)
             }
             other => other,
@@ -626,8 +635,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // A reusable buffer feeds the decoder directly: no re-download, network or not. No new
             // load: clear the load bookkeeping.
             SwitchRearm::Reuse(buffer) => {
-                self.loading_gen = None;
-                self.pending_play = None;
+                self.clear_own_load();
                 self.seeking = false;
                 self.seek_target = None;
                 // The seek queued while the old device was released is still pending,

@@ -694,7 +694,8 @@ fn a_switch_on_a_streaming_track_replays_its_retained_source() {
     let _track = ReplayableTrack::set("https://example.invalid/track-1.flac");
     let (streaming, _writer) = crate::player::buffer::RamBuffer::new_for_test(1_000);
     h.player.current_buffer = Some(streaming);
-    h.player.loading_gen = Some(41);
+    h.player.buffer_load_gen = Some(crate::player::current_gen());
+    h.player.loading_gen = h.player.buffer_load_gen;
 
     h.player.handle_set_audio_device(
         NO_SUCH_DEVICE_A.to_string(),
@@ -1175,5 +1176,65 @@ fn a_held_head_comes_back_without_a_new_load() {
             "released {released}, announced {announced}"
         );
         h.player.stop_decode();
+    }
+}
+
+/// The newer load, asked for again, would lose its Play.
+#[test]
+fn a_switch_leaves_the_load_of_the_retained_track_in_flight() {
+    let mut h = harness();
+    let _track = ReplayableTrack::set("https://example.invalid/track-1.flac");
+    let (streaming, _writer) = crate::player::buffer::RamBuffer::new_for_test(1_000);
+    h.player.current_buffer = Some(streaming);
+    let newer = crate::player::thread::retained_track().unwrap().load_gen;
+    h.player.buffer_load_gen = Some(newer.wrapping_sub(1));
+    h.player.loading_gen = Some(newer);
+
+    h.player.handle_set_audio_device(
+        NO_SUCH_DEVICE_A.to_string(),
+        crate::player::OutputMode::Exclusive,
+    );
+
+    assert!(!replay_requested(&h.events));
+    assert_eq!(h.player.loading_gen, Some(newer));
+}
+
+/// The SDK must not take a replaced track's length for that of the load it awaits.
+#[test]
+fn the_length_of_a_replaced_track_is_told_as_held() {
+    let mut h = harness();
+    h.player.buffer_load_gen = Some(1);
+    h.player.loading_gen = Some(9);
+
+    h.player.announce_length(12.0);
+
+    let events = h.events.lock().unwrap();
+    assert!(
+        matches!(events.as_slice(), [PlayerEvent::HeldDuration(d, ..)] if *d == 12.0),
+        "{events:?}"
+    );
+}
+
+/// The page must not take a replaced track's failure for the newer load's.
+#[test]
+fn the_decode_failure_of_a_replaced_track_is_not_told() {
+    use crate::player::packet_failure::PacketFailure;
+    for cause in [PacketFailure::Source, PacketFailure::Network] {
+        let mut h = harness();
+        h.player.is_exclusive_mode = true;
+        h.player.duration_announced = true;
+        h.player.loading_gen = Some(9);
+
+        h.player
+            .settle_bypass_decode_failure("broken".to_string(), cause);
+
+        let events = h.events.lock().unwrap();
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                PlayerEvent::MediaError { .. } | PlayerEvent::NetworkLost { .. }
+            )),
+            "{events:?}"
+        );
     }
 }

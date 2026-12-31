@@ -245,8 +245,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         self.is_exclusive_mode = false;
         self.settle_seek_on_release();
+        let replaced = self.replaced_by_a_load();
         let (had_track, _) = self.release_failed_track(Bypass::Exclusive);
-        if owes_length && had_track {
+        if owes_length && had_track && !replaced {
             self.end_failed_track(
                 "the exclusive output was lost before the stream opened".into(),
                 MediaErrorCode::UnreadableFile,

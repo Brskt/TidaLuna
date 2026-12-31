@@ -281,6 +281,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// the backend, arming its release, clearing the seek pin) is owed either way.
     pub(super) fn settle_bypass_decode_failure(&mut self, error: String, cause: PacketFailure) {
         self.silence_bypass_and_arm_release();
+        // The page is waiting on a newer load, and would take this failure for that one's. That
+        // load also stops this track's download, which can be seen here before the load itself is.
+        let replaced = self.replaced_by_a_load()
+            || self
+                .current_buffer
+                .as_ref()
+                .is_some_and(|buffer| buffer.is_cancelled());
         // Cached bytes that will not decode must not stay indexed: every later play would fail
         // the same way, and the load path just refreshed their LRU position. Handed over rather
         // than done here, this being the control thread, which cannot wait on a cache lock held
@@ -295,6 +302,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             crate::player::cache::AudioCache::drop_entry_detached(tid, seen);
         }
         match cause {
+            _ if replaced => {}
             // No `MediaError`: TIDAL reads one as an unreadable file, and a track whose bytes
             // stopped arriving is not. The text is already logged by the caller; what crosses
             // to the page is the bare fact, as on the shared path.

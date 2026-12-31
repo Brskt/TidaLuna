@@ -50,6 +50,15 @@ impl PlayerBridgeEvent {
         }
     }
 
+    /// The length of the track Rust still holds, which the renderer keeps from the SDK
+    /// (`HeldDuration`).
+    pub fn held_duration(value: f64, seq: u32, product: Option<String>) -> Self {
+        Self {
+            t: "heldduration",
+            ..Self::duration(value, seq, product)
+        }
+    }
+
     /// `owner` is whoever held the player when the player thread emitted the state, which is
     /// what the renderer's queue has to know before acting on it.
     pub fn state(value: &'static str, seq: u32, owner: crate::player::LoadOrigin) -> Self {

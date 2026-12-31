@@ -292,7 +292,7 @@ fn route(event: &PlayerEvent, from: impl Fn(u32) -> EventStamp) -> Route {
         // to announces itself with its own `StateChange`.
         PlayerEvent::ReplayRequest { .. } => None,
         // Meant for this host's page alone.
-        PlayerEvent::PlayUnanswered => None,
+        PlayerEvent::PlayUnanswered | PlayerEvent::HeldDuration(..) => None,
         PlayerEvent::PlayAbandoned { load_gen } => Some(BridgeEvent::PlayAbandoned {
             load_gen: *load_gen,
         }),

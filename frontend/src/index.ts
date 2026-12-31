@@ -95,9 +95,9 @@ const PASSTHROUGH_EVENTS = new Set([
     "deviceexclusiveformatunsupported",
     "deviceasiobackenddied", "deviceexclusivebackenddied",
 ]);
-// Names Rust emits that this bridge drops on purpose. Listing them is what lets the arm at the
+// Names Rust emits that this bridge handles by itself. Listing them is what lets the arm at the
 // end of the dispatch treat every other unknown name as drift rather than as noise.
-const IGNORED_EVENTS = new Set(["volume"]);
+const IGNORED_EVENTS = new Set(["volume", "heldduration"]);
 // Monotonic, like the stamp it is compared with: a wall clock stepped back would hold the
 // throttle shut for the whole step. -Infinity because `performance.now()` is near 0 at start.
 let _lastTimeDispatch = -Infinity;
@@ -214,11 +214,12 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
                     store.dispatch({ type: "playbackControls/TIME_UPDATE", payload: event.v });
                 } catch (_) {}
             }
-        } else if (type === "duration") {
+        } else if (type === "duration" || type === "heldduration") {
             const product = typeof event.product === "string" ? event.product : undefined;
             // Rust announces this for every load, even one with no length (src/player/thread/load.rs):
             // it is how the page learns which track Rust holds. States carry no track; `PlayState`
             // reads it when `active` arrives, to know whose time the segment it opens is.
+            // `heldduration` does not reach the SDK, which awaits the length of a newer load.
             (window as any).__LUNAR_RUST_PRODUCT_ID__ = product;
             proxySetDuration(event.v, product);
             if (event.v > 0) {

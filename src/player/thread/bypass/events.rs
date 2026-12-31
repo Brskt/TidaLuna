@@ -155,12 +155,17 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     pub(in crate::player::thread) fn announce_length(&mut self, secs: f64) {
         self.current_duration = secs;
-        (self.callback)(PlayerEvent::Duration(
+        self.duration_announced = true;
+        let event = if self.replaced_by_a_load() {
+            PlayerEvent::HeldDuration
+        } else {
+            PlayerEvent::Duration
+        };
+        (self.callback)(event(
             secs,
             self.current_seq,
             self.current_product_id.clone(),
         ));
-        self.duration_announced = true;
     }
 
     /// The stream id is the only scope of a startup failure report: a backend relays one whatever
@@ -229,13 +234,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // The switch leaves ASIO itself, once the driver has drained.
                 Bypass::Asio => self.is_asio_mode = true,
             }
-            self.loading_gen = None;
-            self.pending_play = None;
+            self.clear_own_load();
             let device = self.current_device_id.clone();
             self.bypass_to_shared(via, device.unwrap_or_else(|| "default".into()));
             return;
         }
+        // The newer load plays in shared by itself: loaded again, it would lose its own Play.
+        let replaced = self.replaced_by_a_load();
         let (had_track, was_playing) = self.release_failed_track(via);
+        if replaced {
+            self.set_committed_track(None);
+            return;
+        }
 
         // Prefer the live position (floor-free); fall back to resume_store.
         let retained = super::super::retained_track();
@@ -243,8 +253,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let position = self.resume_position(live, retained.as_ref().map(|r| &r.track));
         if let Some(retained) = retained {
             (self.callback)(PlayerEvent::ReplayRequest {
+                expected_gen: self.replayed_gen(&retained, was_playing),
                 track: retained.track,
-                expected_gen: retained.load_gen,
                 position,
                 play: was_playing,
             });
@@ -266,6 +276,33 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
+    /// The load a replay of `retained` stands for. A stop since then took a newer generation, which
+    /// only a Play after it may go past.
+    pub(in crate::player::thread) fn replayed_gen(
+        &self,
+        retained: &crate::state::RetainedTrack,
+        playing: bool,
+    ) -> u32 {
+        self.stopped_gen
+            .filter(|_| playing)
+            .unwrap_or(retained.load_gen)
+    }
+
+    /// A load newer than the held track is on its way: the page awaits its length, not this one's.
+    pub(in crate::player::thread) fn replaced_by_a_load(&self) -> bool {
+        self.loading_gen
+            .is_some_and(|load| self.buffer_load_gen != Some(load))
+    }
+
+    /// Ends the wait for the held track's load and drops its deferred Play. Both stay when a newer
+    /// load is on its way: they are that load's.
+    pub(in crate::player::thread) fn clear_own_load(&mut self) {
+        if !self.replaced_by_a_load() {
+            self.loading_gen = None;
+            self.pending_play = None;
+        }
+    }
+
     /// Drops the transport state of a refused stream; returns whether a track was held and
     /// whether it was playing.
     pub(super) fn release_failed_track(&mut self, via: Bypass) -> (bool, bool) {
@@ -273,8 +310,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let was_playing = self.is_playing;
         self.has_track = false;
         self.is_playing = false;
-        self.loading_gen = None;
-        self.pending_play = None;
+        self.clear_own_load();
         self.seeking = false;
         self.seek_target = None;
         // No render thread is left behind an exclusive refusal to own the stream. No ASIO refusal

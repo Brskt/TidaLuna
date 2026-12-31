@@ -258,6 +258,11 @@ pub(crate) fn handle_player_event(event: PlayerEvent, owner: crate::player::Load
                     .pending_player_events
                     .push(PlayerBridgeEvent::duration(duration, seq, product));
             }
+            PlayerEvent::HeldDuration(duration, seq, product) => {
+                state
+                    .pending_player_events
+                    .push(PlayerBridgeEvent::held_duration(duration, seq, product));
+            }
             PlayerEvent::AudioDevices(devices) => {
                 state
                     .pending_player_events
