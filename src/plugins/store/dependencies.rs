@@ -206,3 +206,7 @@ pub(crate) fn check_dependencies_satisfied(conn: &Connection, manifest: &str) ->
         Err(Unmet::Missing(missing))
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/plugins/store/dependencies.rs"]
+mod tests;
