@@ -1,6 +1,7 @@
-//! Tests for `src/audio/bandwidth.rs`, attached to it by `#[path]`.
+//! Tests for `src/audio/bandwidth/governor.rs`, attached to it by `#[path]`.
 
 use super::*;
+use crate::audio::bandwidth::fixture::queued_preload;
 
 /// The boost's entry path. Its trigger was lost in a buffer rewrite, leaving the flag readable
 /// and unsettable: the governor then only ever reached the boosted rate through the starvation
@@ -29,20 +30,6 @@ fn arming_the_seek_boost_raises_the_playback_rate() {
     );
 }
 
-/// A preload queued behind a shut gate, sized so the caller can be told apart from the
-/// budget. `bytes` and `remaining` start equal, the way `acquire` builds one.
-fn queued_preload(bytes: u32) -> (VecDeque<TokenRequest>, oneshot::Receiver<()>) {
-    let (reply, rx) = oneshot::channel();
-    let mut queue = VecDeque::new();
-    queue.push_back(TokenRequest {
-        class: TrafficClass::Preload,
-        bytes,
-        remaining: bytes,
-        reply,
-    });
-    (queue, rx)
-}
-
 /// The state a track is in while its own download is paced at real time: playing, a second
 /// of audio ahead, which is under the gate's shut threshold.
 fn playing_with_a_collapsed_lead(bitrate: u64, total_len: u64) -> BufferProgress {
@@ -56,30 +43,6 @@ fn playing_with_a_collapsed_lead(bitrate: u64, total_len: u64) -> BufferProgress
     bp
 }
 
-/// A reply only goes out at `remaining == 0`; a request the budget cuts in half leaves its
-/// caller parked on bytes it was already charged for, holding the head of the queue (the
-/// only position either server looks at). The budget therefore decides WHICH requests
-/// start, and a started one is finished whatever it costs.
-#[test]
-fn a_request_the_budget_cannot_fit_is_finished_rather_than_left_part_paid() {
-    let (mut queue, mut rx) = queued_preload(100_000);
-    let mut bucket = TokenBucket::new(1_000_000.0, 1_000_000.0);
-    let mut served = 0u64;
-
-    let granted = serve_queue(&mut queue, &mut bucket, &mut served, Some(40_000));
-
-    assert_eq!(
-        granted, 100_000,
-        "the budget is overshot by the tail of one request, never by more"
-    );
-    assert!(queue.is_empty(), "nothing is left holding the head");
-    assert!(
-        rx.try_recv().is_ok(),
-        "the downloader gets the bytes it was charged for"
-    );
-    assert_eq!(served, 100_000, "and they are counted once, on completion");
-}
-
 /// The budget decides which requests may START; it must never strand one that already did.
 ///
 /// A reply only goes out at `remaining == 0`, and both servers look only at the front of the
@@ -88,7 +51,7 @@ fn a_request_the_budget_cannot_fit_is_finished_rather_than_left_part_paid() {
 /// decision where it could not see a started request, and the only pass able to finish one
 /// stopped running exactly when it was needed.
 ///
-/// Built on the real constants deliberately. The tests above hand themselves a bucket thirty
+/// Built on the real constants deliberately. The `queue.rs` tests hand themselves a bucket thirty
 /// times `PRELOAD_BURST`, or ask for less than one burst: every request completes inside a
 /// single call, and the multi-tick path, the only place this defect lives, never runs.
 #[test]
@@ -132,36 +95,6 @@ fn a_request_started_before_the_budget_ran_out_is_finished_on_a_later_tick() {
         governor.preload_queue.is_empty(),
         "and the queue is free for whatever comes next"
     );
-}
-
-/// The overshoot is bounded by one request: once the budget is spent, the next request
-/// waits rather than starting.
-#[test]
-fn a_request_that_has_not_started_waits_for_the_budget() {
-    let (mut queue, mut rx) = queued_preload(16_000);
-    let mut bucket = TokenBucket::new(1_000_000.0, 1_000_000.0);
-    let mut served = 0u64;
-
-    let granted = serve_queue(&mut queue, &mut bucket, &mut served, Some(0));
-
-    assert_eq!(granted, 0, "no budget, no start");
-    assert_eq!(queue.len(), 1, "it keeps its place for the next track");
-    assert!(rx.try_recv().is_err());
-}
-
-/// A body can end on an empty data frame, and its download then asks for zero bytes. Its
-/// caller waits on the reply with no timeout: a pass that left such a request unanswered
-/// parked the download and every preload queued behind it, with no error anywhere.
-#[test]
-fn a_request_for_no_bytes_is_answered() {
-    let (mut queue, mut rx) = queued_preload(0);
-    let mut bucket = TokenBucket::new(1_000_000.0, 1_000_000.0);
-    let mut served = 0u64;
-
-    serve_queue(&mut queue, &mut bucket, &mut served, Some(40_000));
-
-    assert!(rx.try_recv().is_ok(), "the download is released");
-    assert!(queue.is_empty(), "and the head of the queue is free");
 }
 
 /// The allowance is per track, and a promotion begins one: `promote_crossfade` overwrites
