@@ -10,6 +10,8 @@ pub(crate) mod desktop_entry;
 pub(crate) mod durable_fs;
 pub(crate) mod install_guard;
 pub(crate) mod js_actions;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_launch;
 pub(crate) mod media_controls;
 pub(crate) mod opener;
 #[cfg(target_os = "linux")]
@@ -32,6 +34,8 @@ pub(crate) mod url_event;
 pub(crate) mod url_scheme;
 #[cfg(target_os = "windows")]
 pub(crate) mod volume_sync;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows_launch;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11_class;
 

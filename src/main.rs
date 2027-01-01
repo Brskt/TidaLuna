@@ -38,125 +38,6 @@ use player::{Player, PlayerEvent};
 use std::sync::{Arc, Mutex};
 use ui::flush::PlayerEventTask;
 
-/// Populate DISPLAY when launched from a shell without a graphical session env;
-/// the X11 ozone backend needs it to reach the X server (XWayland under a
-/// Wayland session, or a native X server).
-#[cfg(target_os = "linux")]
-fn ensure_x11_env() {
-    if std::env::var_os("DISPLAY").is_none() {
-        // SAFETY: one thread runs here: `main` has started none, and `/proc/self/task` shows that
-        // the linked libraries' constructors leave none.
-        unsafe {
-            std::env::set_var("DISPLAY", ":0");
-        }
-    }
-}
-
-/// Refuses the launch on a `chrome-sandbox` that is present but usable as neither sandbox.
-#[cfg(target_os = "linux")]
-fn check_chrome_sandbox(exe_dir: Option<&std::path::Path>) {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
-
-    // Resolution order:
-    //   1. CHROME_DEVEL_SANDBOX env (set by /usr/bin/tidalunar.real launcher
-    //      under packaged install, points at /opt/tidalunar/bin/cef/chrome-sandbox).
-    //   2. exe_dir-relative bin/cef/chrome-sandbox (covers unpackaged dev runs
-    //      and the .tar.gz, which ships the helper without the setuid bit).
-    let sandbox_path: Option<PathBuf> = std::env::var_os("CHROME_DEVEL_SANDBOX")
-        .map(PathBuf::from)
-        .or_else(|| exe_dir.map(|d| d.join("bin").join("cef").join("chrome-sandbox")));
-
-    if let Some(path) = sandbox_path {
-        match std::fs::metadata(&path) {
-            Ok(meta) => {
-                let mode = meta.mode();
-                let is_setuid_root = meta.uid() == 0 && (mode & 0o4000) != 0;
-                let is_executable = (mode & 0o111) != 0;
-                // Both are valid:
-                //   - setuid root -> legacy SUID sandbox (postinst chmod 4755
-                //     when unprivileged userns is unavailable)
-                //   - normal executable, not setuid -> namespace sandbox
-                //     (Chromium picks userns automatically when chrome-sandbox
-                //     is present but not setuid root)
-                // Fail fast when the file is there and is neither: an administrative
-                // misconfiguration, loud rather than a silent fallback to no sandbox.
-                // Fatal: must be loud at LOGS=0, and still traced on a desktop
-                // launch where nothing is attached to stderr.
-                if !is_setuid_root && !is_executable {
-                    refuse_to_start(&format!(
-                        "chrome-sandbox at {} is neither setuid-root nor a normal \
-                        executable. Reinstall the .deb or fix the binary's permissions.",
-                        path.display()
-                    ));
-                }
-            }
-            Err(_) => {
-                // Any failure to read it, absence most often, is left to Chromium: it falls back
-                // to the namespace sandbox when userns is available, or says why it cannot
-                // (Ubuntu 24.04+ apparmor, no .deb profile).
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn attach_or_alloc_console() {
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole};
-    // SAFETY: neither call takes a pointer.
-    unsafe {
-        // Reuse the launching terminal; AllocConsole only when there's no parent.
-        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-            AllocConsole();
-        }
-    }
-}
-
-/// Names the process `com.tidalunar.app` for the shell, and registers `TidaLunar` as that id's
-/// display name.
-#[cfg(target_os = "windows")]
-fn register_app_user_model_id() {
-    // SAFETY: each string is UTF-16 ending in a NUL and outlives its call, the length passed is
-    // `value`'s in bytes, and `hkey` is used only once the create call has filled it.
-    unsafe {
-        use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-        let app_id: Vec<u16> = "com.tidalunar.app\0".encode_utf16().collect();
-        SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
-
-        use windows_sys::Win32::System::Registry::{
-            HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCreateKeyExW, RegSetValueExW,
-        };
-        let subkey: Vec<u16> = "Software\\Classes\\AppUserModelId\\com.tidalunar.app\0"
-            .encode_utf16()
-            .collect();
-        let mut hkey = core::ptr::null_mut();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            core::ptr::null(),
-            0,
-            KEY_WRITE,
-            core::ptr::null(),
-            &mut hkey,
-            core::ptr::null_mut(),
-        ) == 0
-        {
-            let name: Vec<u16> = "DisplayName\0".encode_utf16().collect();
-            let value: Vec<u16> = "TidaLunar\0".encode_utf16().collect();
-            let _ = RegSetValueExW(
-                hkey,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                value.as_ptr().cast(),
-                (value.len() * 2) as u32,
-            );
-            windows_sys::Win32::System::Registry::RegCloseKey(hkey);
-        }
-    }
-}
-
 /// Guards the app's own folders against plugin writes, except the native plugins' data dirs: the
 /// install folder when it is known, and the data dir always.
 fn install_protected(install_root: Option<&std::path::Path>, recovered: &updater::Recovered) {
@@ -201,11 +82,11 @@ fn main() {
     #[cfg(target_os = "windows")]
     if logging::log_level() >= 1 && !platform::process_args::is_helper_process(std::env::args_os())
     {
-        attach_or_alloc_console();
+        platform::windows_launch::attach_or_alloc_console();
     }
 
     #[cfg(target_os = "windows")]
-    register_app_user_model_id();
+    platform::windows_launch::register_app_user_model_id();
 
     // Windows and Linux read their bundled CEF payloads relative to the running
     // executable. macOS carries them inside the .app and resolves them
@@ -231,7 +112,7 @@ fn main() {
     }
 
     #[cfg(target_os = "linux")]
-    ensure_x11_env();
+    platform::linux_launch::ensure_x11_env();
 
     // Adopts the sandbox context in a subprocess, then fills the CEF dispatch
     // table while it is still empty: api_hash just below is the first entry point
@@ -264,7 +145,7 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     if is_browser {
-        check_chrome_sandbox(exe_dir.as_deref());
+        platform::linux_launch::check_chrome_sandbox(exe_dir.as_deref());
     }
 
     // `open_command`'s `--` sits in HKCU, where any process of this user can
@@ -354,7 +235,7 @@ fn main() {
     crate::logging::set_log_level(boot.log_level);
     #[cfg(target_os = "windows")]
     if boot.console && crate::logging::log_level() >= 1 && crate::logging::env_log_level() < 1 {
-        attach_or_alloc_console();
+        platform::windows_launch::attach_or_alloc_console();
     }
 
     // After the log level, for its lines to reach the log; `Recovered` says what waits on it.
