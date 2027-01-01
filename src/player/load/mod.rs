@@ -102,6 +102,14 @@ impl LoadStart {
             auto_play,
         }
     }
+
+    /// The page's, for a DASH track it loads itself.
+    pub(crate) fn page(auto_play: bool) -> Self {
+        Self {
+            auto_play,
+            ..LoadOrigin::Local.into()
+        }
+    }
 }
 
 impl From<LoadOrigin> for LoadStart {

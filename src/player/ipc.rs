@@ -30,6 +30,8 @@ pub(crate) enum PlayerIpc {
         format: String,
         product_id: Option<String>,
         gains: TrackGains,
+        /// The listener wants music: a track TIDAL restores at launch is loaded paused.
+        want_play: bool,
     },
     Preload {
         source: StreamSource,
@@ -324,6 +326,7 @@ pub(crate) fn parse_player_ipc(
                     format: format.to_string(),
                     product_id: optional_id(args.get(3)),
                     gains: TrackGains::from_wire(args.get(4), args.get(5)),
+                    want_play: args.get(6).and_then(|v| v.as_bool()).unwrap_or(false),
                 }),
                 _ => Err(PlayerIpcParseError::InvalidArgs("player.load_dash")),
             }

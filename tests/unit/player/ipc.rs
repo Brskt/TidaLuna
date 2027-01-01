@@ -152,6 +152,7 @@ fn a_dash_load_carries_its_track_and_is_refused_without_a_segment_or_an_init_url
                 format: "aac".to_string(),
                 product_id: Some("777".to_string()),
                 gains: TrackGains::UNITY,
+                want_play: false,
             }),
         ),
         (
@@ -280,6 +281,7 @@ fn load_dash() -> PlayerIpc {
         format: "mp4a".to_string(),
         product_id: Some("2".to_string()),
         gains: TrackGains::UNITY,
+        want_play: true,
     }
 }
 

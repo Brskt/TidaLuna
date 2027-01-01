@@ -176,7 +176,7 @@ export const createPlaybackController = (onUnanswered: () => void = () => {}) =>
         replaySelfLoad(productId?: string) {
             if (!lastItem || (productId !== undefined && String(lastItem.productId ?? lastItem.id ?? "") !== productId)) return;
             lastTransitionId = "";
-            this.setCurrentMediaItem(lastItem);
+            this.setCurrentMediaItem(lastItem, { replay: true });
         },
         announcement: () => announcements,
         // Rust had nothing to play after a stop: it retains no source for a DASH track.
@@ -221,9 +221,10 @@ export const createPlaybackController = (onUnanswered: () => void = () => {}) =>
         // refuses a self-load of it during the cast, stopping this page's transport under a banner.
         // `stream` is what that loader resolved, the only source of the format the track plays at:
         // this page's own quality setting says nothing about a stream it did not request.
+        // `replay` makes a DASH track start once loaded, whatever play state the store holds.
         setCurrentMediaItem: (
             item: any,
-            { alreadyPlaying = false, stream = null }: { alreadyPlaying?: boolean; stream?: ReceiverStream | null } = {},
+            { alreadyPlaying = false, stream = null, replay = false }: { alreadyPlaying?: boolean; stream?: ReceiverStream | null; replay?: boolean } = {},
         ) => {
             if (item && typeof item === "object") {
                 if (item.type !== "video") lastItem = item;
@@ -293,7 +294,10 @@ export const createPlaybackController = (onUnanswered: () => void = () => {}) =>
                                         // Self-load bypasses the SDK load delegate; drop any pending
                                         // select-play intent, keeping it out of a later FLAC load.
                                         (window.NativePlayerComponent as any)?.clearPlayOnLoad?.();
-                                        sendIpc("player.load_dash", manifest.initUrl, JSON.stringify(manifest.segmentUrls), codec, productId, ...selfLoadFactors(productId, pbi));
+                                        // A track restored at launch waits for the listener's Play. One picked
+                                        // while paused is played by the SDK, once its load is answered.
+                                        const wantPlay = replay || store.getState().playbackControls?.desiredPlaybackState === "PLAYING";
+                                        sendIpc("player.load_dash", manifest.initUrl, JSON.stringify(manifest.segmentUrls), codec, productId, ...selfLoadFactors(productId, pbi), wantPlay);
                                         handed = true;
                                     }
                                 }

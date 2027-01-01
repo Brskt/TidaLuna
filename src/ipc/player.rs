@@ -167,6 +167,7 @@ fn handle_player_ipc(msg: &IpcMessage) {
                     format,
                     product_id,
                     gains,
+                    want_play,
                 } => {
                     state.player.load_dash(
                         init_url,
@@ -174,7 +175,7 @@ fn handle_player_ipc(msg: &IpcMessage) {
                         format,
                         product_id,
                         gains,
-                        crate::player::LoadOrigin::Local,
+                        crate::player::LoadStart::page(want_play),
                     );
                     PlayerIpcEffects::default()
                 }
