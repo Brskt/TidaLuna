@@ -67,8 +67,8 @@ export function askCodec(timeoutMs: number): Promise<CodecAnswer> {
 	});
 }
 
-// The three refusals mirror `NoDecoder::phrase()` in src/video/codec/supervisor.rs: the page and
-// the 503 say the same.
+// The three refusals mirror `NoDecoder::phrase()` in src/video/codec/supervisor/mod.rs: the page
+// and the 503 say the same.
 export function codecRefusal(): string {
 	const phase = current?.phase;
 	switch (phase?.kind) {

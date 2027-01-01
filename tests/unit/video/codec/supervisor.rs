@@ -1,9 +1,11 @@
-//! Tests for `src/video/codec/supervisor.rs`, attached by `#[path]`.
+//! Tests for `src/video/codec/supervisor/mod.rs`, attached by `#[path]`.
 
 use super::*;
-use crate::video::codec::sha256_bytes;
+use crate::video::codec::install::{FetchError, Verified};
+use crate::video::codec::off_runtime;
+use io::Gate;
 
-const CLASSES: [FailureClass; 6] = [
+pub(super) const CLASSES: [FailureClass; 6] = [
     FailureClass::Network,
     FailureClass::Refused,
     FailureClass::Corrupt,
@@ -29,167 +31,12 @@ fn only_a_ready_phase_answers_with_a_path() {
     }
 }
 
-/// An absolute `file_name` replaces the codec directory in the `join` of `installed_path`: the
-/// test hashes its own temp file and never reads the real data directory.
-#[tokio::test]
-async fn the_supervisors_verify_hashes_the_file_at_the_installed_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("installed-bytes.so");
-    let bytes = b"the bytes the digest was taken over";
-    std::fs::write(&path, bytes).unwrap();
-    let target: &'static CodecTarget = Box::leak(Box::new(CodecTarget {
-        os: "test",
-        arch: "test",
-        sha256: Box::leak(sha256_bytes(bytes).into_boxed_str()),
-        file_name: Box::leak(path.to_str().unwrap().to_owned().into_boxed_str()),
-    }));
-
-    let on_disk = OnDisk {
-        target: Some(target),
-    };
-
-    assert!(matches!(on_disk.verify().await, Some(Verified::Installed(p)) if p == path));
-    assert!(OnDisk { target: None }.verify().await.is_none());
-}
-
-fn secs(n: u64) -> std::time::Duration {
+pub(super) fn secs(n: u64) -> std::time::Duration {
     std::time::Duration::from_secs(n)
 }
 
-fn failed_phase(class: FailureClass) -> Phase {
+pub(super) fn failed_phase(class: FailureClass) -> Phase {
     Phase::Unavailable(Unavailable::Failed(class))
-}
-
-#[test]
-fn a_demand_waits_out_the_floor_of_its_class() {
-    use Why::Demand;
-    let network = failed_phase(FailureClass::Network);
-    let disk = failed_phase(FailureClass::Disk);
-
-    // Network: the fixed floor, whatever backoff the timer is on.
-    assert_eq!(
-        plan(
-            &network,
-            true,
-            true,
-            Demand,
-            false,
-            Some(secs(299)),
-            secs(1800)
-        ),
-        Plan::Hold
-    );
-    assert_eq!(
-        plan(
-            &network,
-            true,
-            true,
-            Demand,
-            false,
-            Some(secs(300)),
-            secs(1800)
-        ),
-        Plan::Verify
-    );
-    // The others ride the backoff the last attempt earned.
-    assert_eq!(
-        plan(&disk, true, true, Demand, false, Some(secs(30)), secs(120)),
-        Plan::Hold
-    );
-    assert_eq!(
-        plan(&disk, true, true, Demand, false, Some(secs(120)), secs(120)),
-        Plan::Verify
-    );
-}
-
-#[test]
-fn only_a_due_timer_on_a_network_failure_verifies() {
-    use Why::Timer;
-    let network = failed_phase(FailureClass::Network);
-
-    assert_eq!(
-        plan(&network, true, true, Timer, true, None, FIRST_RETRY),
-        Plan::Verify
-    );
-    // A stale wake-up must not beat a backoff a later attempt extended.
-    assert_eq!(
-        plan(&network, true, true, Timer, false, None, FIRST_RETRY),
-        Plan::Hold
-    );
-    let refused = failed_phase(FailureClass::Refused);
-    assert_eq!(
-        plan(&refused, true, true, Timer, true, None, FIRST_RETRY),
-        Plan::Hold
-    );
-}
-
-/// Off and on is the manual retry of a failure no timer or demand would take again this soon.
-#[test]
-fn the_switch_retries_every_failure_class() {
-    for class in CLASSES {
-        assert_eq!(
-            plan(
-                &failed_phase(class),
-                true,
-                true,
-                Why::Switch,
-                false,
-                Some(secs(1)),
-                MAX_RETRY
-            ),
-            Plan::Verify,
-            "{class:?}"
-        );
-    }
-}
-
-#[test]
-fn a_ready_codec_is_verified_again_only_on_a_recheck() {
-    let ready = Phase::Ready(PathBuf::from("codec"));
-    for why in [Why::Boot, Why::Timer, Why::Demand, Why::Switch] {
-        assert_eq!(
-            plan(&ready, true, true, why, true, None, FIRST_RETRY),
-            Plan::Hold,
-            "{why:?}"
-        );
-    }
-    assert_eq!(
-        plan(&ready, true, true, Why::Recheck, false, None, FIRST_RETRY),
-        Plan::Verify
-    );
-}
-
-#[test]
-fn the_switch_and_the_platform_come_before_any_phase() {
-    let ready = Phase::Ready(PathBuf::from("codec"));
-    assert_eq!(
-        plan(&ready, false, true, Why::Demand, false, None, FIRST_RETRY),
-        Plan::Off
-    );
-    assert_eq!(
-        plan(
-            &Phase::Starting,
-            true,
-            false,
-            Why::Boot,
-            false,
-            None,
-            FIRST_RETRY
-        ),
-        Plan::Unsupported
-    );
-    assert_eq!(
-        plan(
-            &Phase::Starting,
-            true,
-            true,
-            Why::Boot,
-            false,
-            None,
-            FIRST_RETRY
-        ),
-        Plan::Verify
-    );
 }
 
 /// What a scripted fetch fails with: attempt number (from 1) and the virtual time since the start.
@@ -891,24 +738,4 @@ fn the_view_the_page_reads_has_one_shape_per_phase() {
             "{class:?}"
         );
     }
-}
-
-#[test]
-fn only_a_change_moves_the_sequence() {
-    let (tx, rx) = tokio::sync::watch::channel(Snapshot {
-        seq: 0,
-        enabled: true,
-        phase: Phase::Starting,
-    });
-
-    publish(&tx, Phase::Downloading, true);
-    assert_eq!(rx.borrow().seq, 1);
-    publish(&tx, Phase::Downloading, true);
-    assert_eq!(rx.borrow().seq, 1, "the same snapshot again is no news");
-    publish(&tx, failed_phase(FailureClass::Network), true);
-    assert_eq!(rx.borrow().seq, 2);
-    // The switch alone is news: the page reads its position from the echo.
-    publish(&tx, failed_phase(FailureClass::Network), false);
-    assert_eq!(rx.borrow().seq, 3);
-    assert!(!rx.borrow().enabled);
 }
