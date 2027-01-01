@@ -1,4 +1,4 @@
-//! Tests for `src/platform/app_lock/windows_impl.rs`, attached to it by `#[path]`.
+//! Tests for `src/platform/app_lock/windows_impl/mod.rs`, attached to it by `#[path]`.
 
 /// Real kernel objects, one account. Every name carries a `Test` infix and the pid, never
 /// meeting a running app.

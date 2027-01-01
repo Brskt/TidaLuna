@@ -1,5 +1,7 @@
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+mod identity;
+mod namespace;
+mod pipe;
+
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -7,31 +9,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SUCCESS, FALSE,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, TRUE, WAIT_ABANDONED,
-    WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
-};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
-};
-use windows_sys::Win32::Security::{
-    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner,
-    TokenUser,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, SECURITY_ANONYMOUS,
-    SECURITY_SQOS_PRESENT, WriteFile,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, FALSE, GetLastError, HANDLE, TRUE,
+    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
-    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, GetNamedPipeServerProcessId, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    AddSIDToBoundaryDescriptor, ClosePrivateNamespace, CreateBoundaryDescriptorW, CreateEventW,
-    CreateMutexW, CreatePrivateNamespaceW, DeleteBoundaryDescriptor, EVENT_MODIFY_STATE,
-    GetCurrentProcess, INFINITE, OpenEventW, OpenPrivateNamespaceW, OpenProcessToken, SetEvent,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
     WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -43,6 +28,9 @@ use super::{
     NO_LISTENER_GRACE_MS, ObjectOwner, OwnIdentity, Unguarded, Unserved, classify_owner,
     join_within, post_focus,
 };
+use identity::{own_identity, owner_sid};
+use namespace::{UserNamespace, in_namespace};
+use pipe::{MAX_LINK, create_instance, open_instance, serve_instance, write_link};
 
 /// The namespace the lock and the focus event live in, named by its boundary:
 /// an alias is only this process's prefix for it, and two boundaries of one
@@ -58,10 +46,6 @@ const LEGACY_FOCUS_PREFIX: &str = "Global\\TidaLunarAppFocus-";
 /// The event carries no data; a deep link needs its own channel. Named per
 /// SID like the other two, keeping one user's links out of another's session.
 const LINK_PIPE_PREFIX: &str = "\\\\.\\pipe\\TidaLunarAppLink-";
-
-/// Bounds one message. A longer write is refused rather than reassembled. The
-/// pipe is in message mode.
-const MAX_LINK: usize = super::MAX_LINK;
 
 /// One slice of the budget, letting an instance that frees up early be
 /// answered early instead of after the whole of it.
@@ -94,115 +78,6 @@ impl Drop for MutexGuard {
     }
 }
 
-/// A private namespace bounded by this account's SID, open while this value
-/// lives. No other account can create it (its token lacks the SID) nor open it
-/// (the descriptor grants only this account and SYSTEM). One per process: a
-/// process that holds it cannot open it again (`ERROR_DUP_NAME`).
-pub(super) struct UserNamespace {
-    handle: HANDLE,
-    descriptor: PSECURITY_DESCRIPTOR,
-}
-
-impl UserNamespace {
-    /// Create-or-open. The kernel refuses a boundary naming a SID absent from
-    /// our token. The descriptor grants the same `sid`, so the two cannot
-    /// disagree. The error is the failing call's, read before any clean-up.
-    pub(super) fn open(name: &str, sid: PSID) -> Result<Self, WIN32_ERROR> {
-        // SAFETY: reads this thread's last error, each call site right after
-        // the call that failed.
-        let last_error = || unsafe { GetLastError() };
-        let sid_text = sid_string(sid).ok_or_else(last_error)?;
-        let sddl = wide(&format!("D:P(A;;GA;;;{sid_text})(A;;GA;;;SY)"));
-        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: NUL-terminated SDDL; the call allocates the descriptor, which
-        // Drop or the failure path below frees.
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(last_error());
-        }
-        let name = wide(name);
-        // SAFETY: NUL-terminated name; the boundary is deleted before returning.
-        let mut boundary = unsafe { CreateBoundaryDescriptorW(name.as_ptr(), 0) };
-        let opened = if boundary.is_null() {
-            Err(last_error())
-        } else {
-            // SAFETY: a live boundary; `sid` points into a buffer the caller
-            // keeps alive.
-            let bounded = unsafe { AddSIDToBoundaryDescriptor(&mut boundary, sid) } != 0;
-            let handle = if bounded {
-                create_or_open(&attributes_of(descriptor), boundary, &name)
-            } else {
-                ptr::null_mut()
-            };
-            let opened = if handle.is_null() {
-                Err(last_error())
-            } else {
-                Ok(handle)
-            };
-            // SAFETY: the boundary created above, deleted once.
-            unsafe { DeleteBoundaryDescriptor(boundary) };
-            opened
-        };
-        opened
-            .map(|handle| Self { handle, descriptor })
-            .inspect_err(|_| {
-                // SAFETY: the descriptor converted above, freed once.
-                unsafe { LocalFree(descriptor.cast()) };
-            })
-    }
-
-    /// What every object in the namespace is created with, letting the
-    /// limited and elevated halves of one account open what either made.
-    pub(super) fn attributes(&self) -> SECURITY_ATTRIBUTES {
-        attributes_of(self.descriptor)
-    }
-}
-
-impl Drop for UserNamespace {
-    fn drop(&mut self) {
-        // SAFETY: our handle, closed once and not destroyed, so another
-        // holder's objects stay reachable; then the descriptor we allocated.
-        unsafe {
-            ClosePrivateNamespace(self.handle, 0);
-            LocalFree(self.descriptor.cast());
-        }
-    }
-}
-
-fn attributes_of(descriptor: PSECURITY_DESCRIPTOR) -> SECURITY_ATTRIBUTES {
-    SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: FALSE,
-    }
-}
-
-/// One retry covers a namespace its last holder closed between our create and
-/// our open.
-fn create_or_open(attributes: &SECURITY_ATTRIBUTES, boundary: HANDLE, name: &[u16]) -> HANDLE {
-    for _ in 0..2 {
-        // SAFETY: the attributes, boundary and name outlive the call.
-        let created = unsafe { CreatePrivateNamespaceW(attributes, boundary, name.as_ptr()) };
-        // SAFETY: reads this thread's last error, set by the call above.
-        if !created.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-            return created;
-        }
-        // SAFETY: as above.
-        let opened = unsafe { OpenPrivateNamespaceW(boundary, name.as_ptr()) };
-        if !opened.is_null() {
-            return opened;
-        }
-    }
-    ptr::null_mut()
-}
-
 struct SendHandle(HANDLE);
 
 // SAFETY: a Win32 HANDLE is process-wide, not thread-bound, and each kind of
@@ -220,91 +95,6 @@ impl SendHandle {
     // disjoint capture of `.0` alone would move a bare `*mut c_void`, not Send.
     fn get(&self) -> HANDLE {
         self.0
-    }
-}
-
-/// `leaf` inside the namespace `ns`, which `UserNamespace::open` registers
-/// under its own name as the alias.
-pub(super) fn in_namespace(ns: &str, leaf: &str) -> Vec<u16> {
-    wide(&format!("{ns}\\{leaf}"))
-}
-
-/// A SID in its string form, the one both sides of an owner check compare.
-fn sid_string(sid: PSID) -> Option<String> {
-    // SAFETY: sid points into a buffer the caller keeps alive; the string
-    // allocation is released before returning.
-    unsafe {
-        let mut sid_str: *mut u16 = ptr::null_mut();
-        if ConvertSidToStringSidW(sid, &mut sid_str) == 0 {
-            return None;
-        }
-        let mut len = 0usize;
-        while *sid_str.add(len) != 0 {
-            len += 1;
-        }
-        let s = OsString::from_wide(std::slice::from_raw_parts(sid_str, len))
-            .to_string_lossy()
-            .into_owned();
-        LocalFree(sid_str.cast());
-        Some(s)
-    }
-}
-
-/// One token information class, in a buffer sized by the sizing call.
-fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<Vec<u8>> {
-    let mut needed: u32 = 0;
-    // SAFETY: a live token handle; the sizing call returns FALSE, we only want `needed`.
-    unsafe { GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; needed as usize];
-    // SAFETY: buf holds `needed` bytes and outlives the call.
-    let ok =
-        unsafe { GetTokenInformation(token, class, buf.as_mut_ptr().cast(), needed, &mut needed) };
-    (ok != 0).then_some(buf)
-}
-
-/// Our token, queried once: its user, whose SID bounds the namespace and scopes
-/// every name here, and the string forms of that user and of the owner the token
-/// stamps on what it creates. `None` on failure (fail open).
-pub(super) fn own_identity() -> Option<(OwnIdentity, OwnUser)> {
-    let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: our own process token, queried then closed once.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return None;
-    }
-    let user = token_info(token, TokenUser);
-    let owner = token_info(token, TokenOwner);
-    // SAFETY: the token handle opened above, closed once.
-    unsafe { CloseHandle(token) };
-    let user = OwnUser(user?);
-    // SAFETY: a buffer GetTokenInformation(TokenOwner) filled, alive until the
-    // conversion returns. Read unaligned: a `Vec<u8>` promises no more.
-    let default_owner =
-        sid_string(unsafe { ptr::read_unaligned(owner?.as_ptr().cast::<TOKEN_OWNER>()).Owner })?;
-    let identity = OwnIdentity {
-        user: sid_string(user.sid())?,
-        default_owner,
-    };
-    Some((identity, user))
-}
-
-/// Our token's `TOKEN_USER`. Only `own_identity` builds one, from a buffer the
-/// kernel filled for that class.
-pub(super) struct OwnUser(Vec<u8>);
-
-impl OwnUser {
-    /// The SID inside, valid while `self` lives.
-    pub(super) fn sid(&self) -> PSID {
-        // SAFETY: `own_identity` is the only constructor, and it keeps only a
-        // buffer GetTokenInformation(TokenUser) filled. Read unaligned: a
-        // `Vec<u8>` promises no more.
-        unsafe {
-            ptr::read_unaligned(self.0.as_ptr().cast::<TOKEN_USER>())
-                .User
-                .Sid
-        }
     }
 }
 
@@ -343,33 +133,6 @@ pub(super) fn legacy_lock(name: &[u16], own: &OwnIdentity) -> Legacy {
     } else {
         Legacy::Unavailable
     }
-}
-
-/// The owner the kernel keeps on the object behind `handle`. Needs READ_CONTROL,
-/// which GENERIC_WRITE carries.
-pub(super) fn owner_sid(handle: HANDLE) -> Option<String> {
-    let mut owner: PSID = ptr::null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: a live handle; the descriptor is allocated by the call.
-    let rc = unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if rc != ERROR_SUCCESS {
-        return None;
-    }
-    let sid = sid_string(owner);
-    // SAFETY: the descriptor `owner` points into, freed once after the conversion.
-    unsafe { LocalFree(descriptor.cast()) };
-    sid
 }
 
 fn disabled(cause: Unguarded) -> Option<AppLock> {
@@ -838,80 +601,6 @@ fn spawn_link_listener(first: HANDLE, wake: Arc<PipeWake>) -> std::io::Result<Jo
         })
 }
 
-/// One server end of the link pipe, or `None` once the name is unusable.
-pub(super) fn create_instance(pipe_name: &[u16]) -> Option<HANDLE> {
-    // SAFETY: pipe_name is NUL-terminated UTF-16; returns an owned handle or
-    // INVALID_HANDLE_VALUE.
-    let pipe = unsafe {
-        CreateNamedPipeW(
-            pipe_name.as_ptr(),
-            PIPE_ACCESS_INBOUND,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            0,
-            MAX_LINK as u32,
-            0,
-            ptr::null(),
-        )
-    };
-    if pipe == INVALID_HANDLE_VALUE {
-        // SAFETY: reads this thread's last error, set by the call above.
-        crate::vprintln!("[LOCK]   Link pipe unavailable: {}", unsafe {
-            GetLastError()
-        });
-        return None;
-    }
-    Some(pipe)
-}
-
-/// The client end of the link pipe, or `None` when no free instance answers.
-///
-/// Anonymous: whoever serves the name gets no token of ours to impersonate, even
-/// before `connect_link_pipe` has checked who that is.
-pub(super) fn open_instance(pipe_name: &[u16]) -> Option<HANDLE> {
-    // SAFETY: pipe_name is NUL-terminated UTF-16; returns an owned handle or
-    // INVALID_HANDLE_VALUE when no free server end exists.
-    let pipe = unsafe {
-        CreateFileW(
-            pipe_name.as_ptr(),
-            GENERIC_WRITE,
-            FILE_SHARE_NONE,
-            ptr::null(),
-            OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
-            ptr::null_mut(),
-        )
-    };
-    (pipe != INVALID_HANDLE_VALUE).then_some(pipe)
-}
-
-/// Reads one message off a connected instance, then closes it.
-fn serve_instance(pipe: HANDLE) {
-    let mut buf = [0u8; MAX_LINK];
-    let mut read: u32 = 0;
-    // SAFETY: buf outlives the call and read receives the count.
-    let ok = unsafe {
-        ReadFile(
-            pipe,
-            buf.as_mut_ptr(),
-            MAX_LINK as u32,
-            &mut read,
-            ptr::null_mut(),
-        )
-    };
-    if ok != 0
-        && let Ok(url) = std::str::from_utf8(&buf[..read as usize])
-    {
-        crate::ui::deep_link::deliver(url);
-    }
-
-    // SAFETY: our own server end; disconnect then close, once.
-    unsafe {
-        DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
-    }
-}
-
 /// How a launch that found the lock taken got to the instance holding it.
 pub(super) enum Reach {
     /// A client end of the link pipe, its server known to be ours.
@@ -1069,28 +758,6 @@ fn grant_foreground(pipe: HANDLE) {
     }
 }
 
-/// Writes one whole message into a connected client end, then closes it.
-fn write_link(pipe: HANDLE, url: &str) -> HandOff {
-    let mut written: u32 = 0;
-    // SAFETY: url outlives the call; written receives the count.
-    let ok = unsafe {
-        WriteFile(
-            pipe,
-            url.as_ptr(),
-            url.len() as u32,
-            &mut written,
-            ptr::null_mut(),
-        )
-    };
-    // SAFETY: our own client end, closed once.
-    unsafe { CloseHandle(pipe) };
-    if ok != 0 && written as usize == url.len() {
-        HandOff::Landed
-    } else {
-        HandOff::Failed
-    }
-}
-
 /// Serves `event` until `stop` is signalled, then closes it: a wait on a handle
 /// closed under it is undefined; the thread that waits is the one that closes,
 /// and the name goes with it. A null `stop` is never signalled. A failed start
@@ -1131,5 +798,5 @@ fn spawn_focus_listener(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/platform/app_lock/windows_impl.rs"]
+#[path = "../../../../tests/unit/platform/app_lock/windows_impl.rs"]
 mod tests;
