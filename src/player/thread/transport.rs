@@ -86,6 +86,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // the next decoder, which cancelling the buffer would not.
         super::retire_reader(&mut self.decode_reader_cancel, self.current_buffer.as_ref());
         self.cpal_stream = None;
+        // The next stream starts audible, and never answers for this one's mute.
+        #[cfg(any(target_os = "windows", test))]
+        {
+            self.pending_unmute = false;
+        }
         if let Some(handle) = self.decode_handle.take() {
             let _ = handle.join();
         }

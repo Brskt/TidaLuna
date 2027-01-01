@@ -674,19 +674,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // error turns a 250ms poll into a busy-spin. `Player` holds a sender for its
             // whole life: Disconnected means the player is gone and this thread is done.
             // Same split `ControlCtx::run` already makes on its own `cmd_rx`.
-            let timeout = if self.seeking || self.reposition.is_some() {
-                Duration::from_millis(1)
-            } else if self.pending_complete
-                && self.pending_crossfade.is_none()
-                && self.is_playing
-                && self.cpal_stream.is_some()
-            {
-                // A late look at the drain lengthens the gap to the next track.
-                Duration::from_millis(10)
-            } else {
-                IDLE_POLL
-            };
-            match self.cmd_rx.recv_timeout(timeout) {
+            match self.cmd_rx.recv_timeout(self.poll_wait()) {
                 Ok(cmd) => {
                     self.pending_cmds.push_back(cmd);
                     while let Ok(cmd) = self.cmd_rx.try_recv() {
@@ -706,6 +694,33 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     return;
                 }
             }
+        }
+    }
+
+    /// How long the loop may sleep. What it polls for wakes nobody.
+    fn poll_wait(&self) -> Duration {
+        if self.seeking || self.reposition.is_some() {
+            return Duration::from_millis(1);
+        }
+        // A late look at the drain lengthens the gap to the next track.
+        let draining = self.pending_complete
+            && self.pending_crossfade.is_none()
+            && self.is_playing
+            && self.cpal_stream.is_some();
+        // The output is silent until this loop lifts the mute, after a callback a paused stream
+        // never runs.
+        #[cfg(any(target_os = "windows", test))]
+        let muted = self.pending_unmute && self.is_playing;
+        #[cfg(not(any(target_os = "windows", test)))]
+        let muted = false;
+        #[cfg(not(target_os = "macos"))]
+        let bypass = self.awaits_bypass_event();
+        #[cfg(target_os = "macos")]
+        let bypass = false;
+        if draining || muted || bypass {
+            Duration::from_millis(10)
+        } else {
+            IDLE_POLL
         }
     }
 

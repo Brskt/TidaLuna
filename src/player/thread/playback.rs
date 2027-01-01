@@ -288,6 +288,12 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                         if let Some(ref m) = self.cpal_muted {
                             m.store(false, Relaxed);
                         }
+                        // Turning the volume sync off holds this same mute until a silent callback, and
+                        // none comes once it is lifted here.
+                        #[cfg(any(target_os = "windows", test))]
+                        {
+                            self.pending_unmute = false;
+                        }
                         // After the rebase above: the decoder pushes only once resumed.
                         if repositioned
                             && self.is_playing

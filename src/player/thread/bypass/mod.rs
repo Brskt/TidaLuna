@@ -171,6 +171,24 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
+    /// Whether the backend is about to send an event the page waits for in silence: the length of the
+    /// track it opens, which the SDK needs before it plays, or the track's end.
+    pub(super) fn awaits_bypass_event(&self) -> bool {
+        /// Longer than the wait between two position reports of a backend.
+        const END_WATCH: f64 = 1.0;
+        let Some(via) = self.engaged().filter(|_| self.has_track) else {
+            return false;
+        };
+        let near_the_end = || {
+            self.current_duration > 0.0
+                && self
+                    .slot(via)
+                    .last_pos
+                    .is_some_and(|at| self.current_duration - at < END_WATCH)
+        };
+        !self.duration_announced || self.is_playing && near_the_end()
+    }
+
     fn has_handle(&self, via: Bypass) -> bool {
         match via {
             Bypass::Exclusive => self.exclusive_handle.is_some(),
