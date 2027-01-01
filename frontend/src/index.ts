@@ -18,9 +18,9 @@ import { followCastQueue, isCastQueue } from "./connect/middleware";
 import { castOwnsPlayer, noteCastState, shownCast } from "./connect/cast-indicator";
 import { castShowsModes } from "./connect/modes";
 import { updatePlaybackState } from "./controllers/mediasession";
-import { proxySetPlaying, proxyStalled, proxySetTime, proxySetDuration, proxyReset, proxyIdle, proxyFail, proxyEnded, isSelfLoad } from "./audio-proxy";
+import { proxySetPlaying, proxyStalled, proxySetTime, proxySetDuration, proxyReset, proxyIdle, proxyFail, proxyEnded, proxyOwnerSrc, isSelfLoad } from "./audio-proxy";
 import { askRefusedAgain, playOnRefusal, refusalDelivered, refusalStands, refusePlayback } from "./refuse-playback";
-import { installSdkFetchObserver } from "./sdk-playbackinfo";
+import { installSdkFetchObserver, productOfStream } from "./sdk-playbackinfo";
 import { isStoreNotPublished } from "../plugins/lib/src/redux/storeNotPublished";
 import { exclusiveRefusal, showConnectionNotice, showErrorBanner } from "./banner";
 import { createNetworkRetry } from "./network-retry";
@@ -58,7 +58,7 @@ window.nativeInterface = {
     chromecast: undefined,
     features: { chromecast: false, tidalConnect: true, remoteDesktop: true },
     navigation: createNavigationController(),
-    playback: createPlaybackController(() => networkRetry.unanswered()),
+    playback: createPlaybackController(() => networkRetry.unanswered(), (productId) => !isSelfLoad() && rustHoldsTrack(productId)),
     remoteDesktop: createRemoteDesktopController(),
     tidalConnect: createTidalConnectController(() => require("../plugins/lib/src/redux/store").store.getState()),
     userSession: createUserSession(),
@@ -141,6 +141,7 @@ let _mediaFormatResolvers: Array<(data: any) => void> = [];
 // Rust's latest state. A track it stopped or finished is no longer in its player.
 let rustState = "stopped";
 const rustHolds = () => rustState !== "stopped" && rustState !== "completed";
+const rustHoldsTrack = (productId: string) => rustHolds() && (window as any).__LUNAR_RUST_PRODUCT_ID__ === productId;
 
 const networkRetry = createNetworkRetry({
     store: () => require("../plugins/lib/src/redux/store").store,
@@ -152,7 +153,7 @@ const networkRetry = createNetworkRetry({
         // Rust can still be heard while out of audio, mid-seek or opening its output.
         if (rustHolds() && rustState !== "paused" && held !== undefined && held !== productId) sendIpc("player.pause_own");
     },
-    holds: (productId) => rustHolds() && (window as any).__LUNAR_RUST_PRODUCT_ID__ === productId,
+    holds: rustHoldsTrack,
     replaySelfLoad: (productId) => window.nativeInterface.playback.replaySelfLoad(productId),
     announcement: () => window.nativeInterface.playback.announcement(),
     dropPreload: () => void sdkPlayer()?.setNext(undefined).catch((e) => console.error("[luna] dropping the failed preload:", e)),
@@ -546,6 +547,10 @@ const init = async () => {
                 p?.isAutoPlay === true && shownCast() !== null && (castCompleted || isCastQueue(store.getState().playQueue)),
             bridgeHooks.put,
         );
+        // Under a cast, a load is the controller's to ask for.
+        const loadsAgain = (product: string) => {
+            if (!castOwnsPlayer()) window.nativeInterface.playback.loadsAgain(product);
+        };
         // TIDAL puts this at the start of every load it begins (its pick, its Play on a stopped transport),
         // naming the product, and the SDK's own retries of a request put nothing: the one signal that the
         // listener asked for the product again. A product this page refused is then asked for once more.
@@ -554,7 +559,21 @@ const init = async () => {
             (p: { mediaProduct?: { productId?: unknown } } | undefined) => {
                 const product = String(p?.mediaProduct?.productId ?? "");
                 if (askRefusedAgain(product)) window.nativeInterface.playback.replaySelfLoad();
-                else networkRetry.picked(product);
+                else {
+                    networkRetry.picked(product);
+                    loadsAgain(product);
+                }
+            },
+            bridgeHooks.put,
+        );
+        // When a track ends in the SDK's native player, the SDK moves on by itself to a stream Shaka
+        // prepared, with no prefill. A track this page loaded has its own rule (`onHandoff`), and a
+        // transition that follows the SDK's reload of it must not start it over.
+        add(
+            "playbackControls/MEDIA_PRODUCT_TRANSITION",
+            (p: { mediaProduct?: { productId?: unknown } } | undefined) => {
+                const product = String(p?.mediaProduct?.productId ?? "");
+                if (!isSelfLoad() && productOfStream(proxyOwnerSrc()) === product) loadsAgain(product);
             },
             bridgeHooks.put,
         );

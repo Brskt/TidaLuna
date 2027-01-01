@@ -45,11 +45,14 @@ export type LoadOwner = "current" | "superseded" | "foreign";
 // Rust got no answer to this page's request (`tidal.fetch`, `failure_status` in `auth_fetch.rs`).
 const UNANSWERED = 504;
 
-export const createPlaybackController = (onUnanswered: () => void = () => {}) => {
+// `playsForSdk`: whether Rust still holds this track on behalf of the SDK's native player.
+export const createPlaybackController = (onUnanswered: () => void = () => {}, playsForSdk: (productId: string) => boolean = () => false) => {
     let delegate: any = null;
     let lastTransitionId = "";
     // The last audio item announced: what a replay asks the load of again.
     let lastItem: any = null;
+    // The quality this page asked the announced track in; none until it asks.
+    let askedQuality: string | undefined;
     // The product of the last self-load sent to Rust.
     let loadedId = "";
     // Whether that self-load is a BTS stream, which Rust keeps fetching with the url it was handed. A
@@ -99,7 +102,7 @@ export const createPlaybackController = (onUnanswered: () => void = () => {}) =>
     // under this track's name. The element carries no product, but the SDK's own playbackinfo answer
     // does (`sdk-playbackinfo.ts`): the stream on the element names its track. `unloaded` is such a
     // track, settled once the element holds its stream or a newer announcement drops it. A FLAC
-    // stream goes to the SDK's native player, never reaches the element and never settles.
+    // stream goes to the SDK's native player; its track is not settled while Rust holds it there.
     let unloaded: (() => boolean) | null = null;
     let announcements = 0;
     const settle = () => {
@@ -178,6 +181,16 @@ export const createPlaybackController = (onUnanswered: () => void = () => {}) =>
             lastTransitionId = "";
             this.setCurrentMediaItem(lastItem, { replay: true });
         },
+        // TIDAL starts `productId`. A track this page has already asked for is not announced again (see
+        // `replaySelfLoad`): in another quality, it is loaded again here. The SDK alone would leave Rust
+        // with the stream of the old quality, or with none.
+        loadsAgain(productId: string) {
+            if (productId !== lastTransitionId || askedQuality === undefined) return;
+            const { store } = require("../../plugins/lib/src/redux/store");
+            if (store.getState().settings?.quality?.streaming === askedQuality) return;
+            lastTransitionId = "";
+            this.setCurrentMediaItem(lastItem);
+        },
         announcement: () => announcements,
         // Rust had nothing to play after a stop: it retains no source for a DASH track.
         replayUnanswered() {
@@ -238,6 +251,7 @@ export const createPlaybackController = (onUnanswered: () => void = () => {}) =>
                 const productId = String(item.productId ?? item.id ?? "");
                 if (productId && productId !== lastTransitionId) {
                     lastTransitionId = productId;
+                    askedQuality = undefined;
                     const announcement = ++announcements;
                     unloaded = null;
                     refused = false;
@@ -279,6 +293,7 @@ export const createPlaybackController = (onUnanswered: () => void = () => {}) =>
                                     // TIDAL's own player sends this setting unchanged for every track, on
                                     // this same endpoint: a track below it is not refused for its quality,
                                     // and another quality has nothing to recover.
+                                    askedQuality = streamingQuality;
                                     pbi = await getStreamInfo(productId, streamingQuality);
                                 }
                                 if (lastTransitionId !== productId) return; // stale after async
@@ -359,6 +374,9 @@ export const createPlaybackController = (onUnanswered: () => void = () => {}) =>
                                 unloaded = () => {
                                     if (announcement !== announcements) return true;
                                     if (productOfStream(proxyOwnerSrc()) !== productId) return false;
+                                    // Shaka can prepare the repeat of the song Rust holds, in a quality
+                                    // lowered since: a refusal now would stop that song.
+                                    if (playsForSdk(productId)) return false;
                                     if (unanswered) onUnanswered();
                                     else refuse("TidaLunar could not load this track. Please try again or pick another one.");
                                     return true;

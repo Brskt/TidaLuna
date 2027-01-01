@@ -901,3 +901,30 @@ test("the refused item announced again under a new reference is no announcement:
 
 	expect(pbiCalls).toEqual(["9001"]);
 });
+
+// TIDAL announces a track when it becomes the current one. Played again after a change of quality, it is
+// not announced, and Rust would keep the stream of the old quality.
+test("a track loaded again is asked for again only in another quality", async () => {
+	const controller = createPlaybackController();
+	await announce(controller, "2060");
+	try {
+		for (const [quality, asked] of [["LOW", 1], ["LOSSLESS", 2], ["LOW", 3]] as const) {
+			state.settings.quality.streaming = quality;
+			controller.loadsAgain("2060");
+			await flush();
+			expect(pbiCalls.length, quality).toBe(asked);
+		}
+	} finally {
+		state.settings.quality.streaming = "LOW";
+	}
+});
+
+test("the song Rust plays for the SDK is not refused when Shaka prepares its repeat", async () => {
+	const controller = createPlaybackController(undefined, (id) => id === "2070");
+	await announce(controller, "2070");
+	resolvePbi?.({ manifestMimeType: "application/vnd.tidal.bts", manifest: { mimeType: "audio/flac", codecs: "flac", urls: [flacStream] } });
+	await flush();
+	await bindStream(document.createElement("audio"), await sdkAnswers("2070"));
+
+	expect(refusedTracks()).toEqual({ stops: 0, banners: 0 });
+});

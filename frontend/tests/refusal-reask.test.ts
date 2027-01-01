@@ -30,6 +30,7 @@ const { forgetRefusal, refusePlayback } = await import("../src/refuse-playback")
 await initSettled();
 
 let replays = 0;
+let loads: string[] = [];
 
 const prefill = (productId: unknown) => {
 	for (const cb of bridgeHooks.put[PREFILL] ?? []) cb({ mediaProduct: { productId }, playbackContext: { actualDuration: 0 } }, PREFILL);
@@ -37,8 +38,9 @@ const prefill = (productId: unknown) => {
 
 beforeEach(() => {
 	replays = 0;
+	loads = [];
 	current = "";
-	(window as any).nativeInterface = { playback: { replaySelfLoad: () => void replays++ } };
+	(window as any).nativeInterface = { playback: { replaySelfLoad: () => void replays++, loadsAgain: (id: string) => void loads.push(id) } };
 });
 
 afterEach(() => forgetRefusal(""));
@@ -93,4 +95,9 @@ test("a prefill asks for a refused product again only when it names that product
 		steps();
 		expect(replays, what).toBe(expected);
 	}
+});
+
+test("a load TIDAL starts is told to the page", () => {
+	prefill("9307");
+	expect(loads).toEqual(["9307"]);
 });
