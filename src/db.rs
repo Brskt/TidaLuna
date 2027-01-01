@@ -64,6 +64,8 @@ pub(crate) enum Setting {
     UpdateSkipVersion,
     StoreRepairAck,
     WindowState,
+    #[cfg(any(target_os = "windows", test))]
+    SyncedOutputs,
     /// Stays last: it sizes [`Setting::COUNT`].
     OutputLevel,
 }

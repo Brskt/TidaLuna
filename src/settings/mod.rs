@@ -10,6 +10,8 @@ pub(crate) use catalog::{
     save_output_level, save_plugin_update_at_boot, save_receiver_always_on, save_update_auto_check,
     save_update_channel, save_update_skip_version, save_video_codec_enabled,
 };
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use catalog::{load_synced_outputs, save_synced_outputs};
 #[cfg(target_os = "windows")]
 pub(crate) use catalog::{load_volume_sync, save_asio, save_volume_sync};
 #[cfg(test)]

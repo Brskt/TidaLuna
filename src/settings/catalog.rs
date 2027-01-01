@@ -127,6 +127,11 @@ const PLAYER_VOLUME_SYNC: Setting<bool> = Setting {
     absent: true,
     unreadable: true,
 };
+const PLAYER_VOLUME_SYNCED_OUTPUTS: Setting<String> = Setting {
+    key: "player.volume_synced_outputs",
+    absent: String::new(),
+    unreadable: String::new(),
+};
 const PLAYER_ASIO: Setting<bool> = Setting {
     key: "player.asio",
     absent: false,
@@ -436,6 +441,17 @@ pub(crate) fn save_volume_sync(conn: &mut Connection, enabled: bool) {
 #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
 pub(crate) fn save_asio(conn: &mut Connection, enabled: bool) {
     PLAYER_ASIO.save(conn, &enabled.to_string());
+}
+
+/// The level the volume sync left on each output: one line each, the level then the output's id.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn load_synced_outputs(conn: &mut Connection) -> String {
+    Reader::new(conn).get(&PLAYER_VOLUME_SYNCED_OUTPUTS)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn save_synced_outputs(conn: &mut Connection, rows: &str) {
+    PLAYER_VOLUME_SYNCED_OUTPUTS.save(conn, rows);
 }
 
 /// The level the output last played at and the one an unmute gives back, in percent, as

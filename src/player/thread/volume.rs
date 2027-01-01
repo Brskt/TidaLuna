@@ -2,6 +2,8 @@ use super::PlayerThread;
 #[cfg(target_os = "windows")]
 use crate::platform::volume_sync::{OpenOutput, SessionState, VolumeSync};
 use crate::player::PlayerEvent;
+#[cfg(target_os = "windows")]
+use crate::player::volume::SyncedOutputs;
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(target_os = "windows")]
 use std::sync::mpsc;
@@ -9,6 +11,23 @@ use std::sync::mpsc;
 /// A session level this close to the app's is the one it already plays: f32 rounding, no move.
 #[cfg(target_os = "windows")]
 const SAME_LEVEL: f32 = 1e-4;
+
+/// Put the session at `level`, and record what it then holds: a write can fail before the level
+/// went in, or after. An output the sync never wrote to keeps the listener's own, unrecorded.
+#[cfg(target_os = "windows")]
+fn write_session(
+    outputs: &mut SyncedOutputs,
+    vs: &VolumeSync,
+    level: f32,
+) -> windows::core::Result<()> {
+    let written = vs.set(level);
+    if let Ok(state) = vs.state()
+        && ((state.level - level).abs() < SAME_LEVEL || outputs.holds(vs.endpoint()))
+    {
+        outputs.left(vs.endpoint(), state.level);
+    }
+    written
+}
 
 impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     pub(super) fn handle_set_volume(&mut self, vol: crate::player::Volume) {
@@ -32,7 +51,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         #[cfg(target_os = "windows")]
         if let Some(ref vs) = self.volume_sync {
-            match vs.set(vol_f32) {
+            match write_session(&mut self.synced_outputs, vs, vol_f32) {
                 Ok(()) => {
                     self.volume.store(f32::to_bits(1.0), Relaxed);
                     return;
@@ -109,6 +128,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let Some(state) = state else {
             return;
         };
+        if let Some(ref vs) = self.volume_sync {
+            self.synced_outputs.left(vs.endpoint(), state.level);
+        }
         let effective = state.effective();
         if (effective - f32::from_bits(self.last_volume.load(Relaxed))).abs() < SAME_LEVEL {
             return;
@@ -130,7 +152,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
     /// the app's level.
     #[cfg(target_os = "windows")]
     pub(super) fn init_volume_sync(&mut self) {
-        if self.com_guard.is_none() || !self.volume_sync_enabled {
+        if self.com_guard.is_none() {
+            return;
+        }
+        if !self.volume_sync_enabled {
+            self.release_left_session();
             return;
         }
         let stale = self.session_is_stale();
@@ -163,7 +189,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // The app's level goes to the new session: the level Windows keeps per endpoint
             // never wins. A never-set session reports 1.0.
             let app_vol = f32::from_bits(self.last_volume.load(Relaxed));
-            if let Err(e) = vs.set(app_vol) {
+            if let Err(e) = write_session(&mut self.synced_outputs, &vs, app_vol) {
                 // A session at an unknown level: software gain at the app's level.
                 self.drop_volume_sync();
                 crate::vprintln!("[VOLUME] Session re-assert failed: {e}; using software gain");
@@ -179,6 +205,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             // app's; a session the user left muted stays silent.
             match vs.state() {
                 Ok(initial) => {
+                    self.synced_outputs.left(vs.endpoint(), initial.level);
                     self.own_level(initial.effective());
                     self.report_session(initial);
                     self.volume.store(f32::to_bits(1.0), Relaxed);
@@ -216,6 +243,37 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.volume.store(app_vol, Relaxed);
     }
 
+    /// With the sync off, lift the level it left on the output of the open stream, unless the
+    /// listener moved it since; a mute is always theirs.
+    #[cfg(target_os = "windows")]
+    pub(super) fn release_left_session(&mut self) {
+        if self.volume_sync_enabled {
+            return;
+        }
+        let Some(output) = self
+            .cpal_stream
+            .as_ref()
+            .and_then(|open| open.output.as_ref())
+        else {
+            return;
+        };
+        if !output
+            .endpoint()
+            .is_some_and(|endpoint| self.synced_outputs.holds(&endpoint))
+        {
+            return;
+        }
+        let (tx, _rx) = mpsc::channel();
+        let released = VolumeSync::new(output, tx).and_then(|vs| {
+            let found = vs.state()?.level;
+            self.synced_outputs
+                .take_back(vs.endpoint(), found, || vs.lift())
+        });
+        if let Err(e) = released {
+            crate::vprintln!("[VOLUME] The level the sync left stays: {e}");
+        }
+    }
+
     #[cfg(target_os = "windows")]
     pub(super) fn handle_set_volume_sync(&mut self, enabled: bool) {
         if !enabled {
@@ -234,6 +292,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // The mixer's last move is the level software gain takes over.
         self.drain_session_events();
         let Some(ref vs) = self.volume_sync else {
+            self.release_left_session();
             return;
         };
         let level = f32::from_bits(self.last_volume.load(Relaxed));
@@ -245,7 +304,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.volume.store(f32::to_bits(level), Relaxed);
         if let Err(e) = vs.set(1.0) {
             // The level may be at 1.0 already, with only the unmute failed: back to the app's.
-            let _ = vs.set(level);
+            let _ = write_session(&mut self.synced_outputs, vs, level);
             self.volume.store(f32::to_bits(1.0), Relaxed);
             // A seek in flight holds the same mute and lifts it with its answer.
             if !self.seeking
@@ -257,6 +316,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             self.volume_sync_enabled = true;
             return;
         }
+        self.synced_outputs.forget(vs.endpoint());
         if let Some(ref ack) = self.cpal_mute_ack {
             ack.store(false, Relaxed);
         }

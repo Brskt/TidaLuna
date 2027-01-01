@@ -197,6 +197,84 @@ impl LevelStore {
     }
 }
 
+/// The level the volume sync left on each output's Windows session, by endpoint id. Windows keeps it
+/// from one launch to the next, like this record: with the sync off, that level would scale the
+/// software gain a second time.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+pub(super) struct SyncedOutputs {
+    levels: std::collections::BTreeMap<String, f32>,
+    db: Option<crate::db::DbActor>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl SyncedOutputs {
+    /// Half a point of the Windows mixer: closer than this, nobody moved the level.
+    const UNMOVED: f32 = 0.005;
+
+    pub(super) fn restored(db: Option<crate::db::DbActor>) -> Self {
+        let saved = db
+            .as_ref()
+            .map(|db| db.call_settings(crate::settings::load_synced_outputs))
+            .unwrap_or_default();
+        let levels = saved
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter_map(|(level, id)| Some((id.to_owned(), level.parse().ok()?)))
+            .collect();
+        Self { levels, db }
+    }
+
+    pub(super) fn holds(&self, endpoint: &str) -> bool {
+        self.levels.contains_key(endpoint)
+    }
+
+    /// `level` is what the session of `endpoint` holds under the sync.
+    pub(super) fn left(&mut self, endpoint: &str, level: f32) {
+        if self.levels.insert(endpoint.to_owned(), level) != Some(level) {
+            self.save();
+        }
+    }
+
+    pub(super) fn forget(&mut self, endpoint: &str) {
+        if self.levels.remove(endpoint).is_some() {
+            self.save();
+        }
+    }
+
+    /// Undo the level the sync left on `endpoint`, unless `found` shows the listener moved it.
+    /// The record goes either way; only a `lift` that fails keeps it, for the next try.
+    pub(super) fn take_back<E>(
+        &mut self,
+        endpoint: &str,
+        found: f32,
+        lift: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(left) = self.levels.get(endpoint) else {
+            return Ok(());
+        };
+        if (found - left).abs() < Self::UNMOVED {
+            lift()?;
+        }
+        self.forget(endpoint);
+        Ok(())
+    }
+
+    fn save(&self) {
+        let Some(db) = &self.db else {
+            return;
+        };
+        let lines = self
+            .levels
+            .iter()
+            .map(|(id, level)| format!("{level} {id}"));
+        let rows = Vec::from_iter(lines).join("\n");
+        db.post_latest(crate::db::Setting::SyncedOutputs, move |_, settings| {
+            crate::settings::save_synced_outputs(settings, &rows);
+        });
+    }
+}
+
 impl Player {
     /// A page's level, dropped when the page decided it before taking in the level Rust plays
     /// ([`OutputLevel::admits`]). From here on it is a clamped, finite [`Volume`].

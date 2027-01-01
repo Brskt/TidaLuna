@@ -314,6 +314,8 @@ pub(super) struct PlayerThread<F> {
     volume_rx: Option<mpsc::Receiver<crate::platform::volume_sync::SessionState>>,
     #[cfg(target_os = "windows")]
     volume_sync_enabled: bool,
+    #[cfg(target_os = "windows")]
+    synced_outputs: super::volume::SyncedOutputs,
     #[cfg(any(target_os = "windows", test))]
     pending_unmute: bool,
     // Seek state
@@ -484,6 +486,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             volume_rx: None,
             #[cfg(target_os = "windows")]
             volume_sync_enabled,
+            #[cfg(target_os = "windows")]
+            synced_outputs: Default::default(),
             #[cfg(any(target_os = "windows", test))]
             pending_unmute: false,
             seeking: false,
@@ -518,6 +522,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         requests: Arc<crate::player::protocol::DeviceRequests>,
     ) {
         self.device_requests = requests;
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn take_synced_outputs(&mut self, outputs: super::volume::SyncedOutputs) {
+        self.synced_outputs = outputs;
     }
 
     /// The music this thread holds now belongs to whoever minted `load_gen`, if it is still the
@@ -757,6 +766,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             PlayerCommand::DefaultOutputChanged => {
                 self.reopen_lost_default_output();
                 self.rebind_stale_session();
+                self.release_left_session();
             }
             PlayerCommand::SetAudioDevice => {
                 if let Some((id, mode)) = self.device_requests.choice.take() {

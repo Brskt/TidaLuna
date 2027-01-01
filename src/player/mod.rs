@@ -163,6 +163,9 @@ impl Player {
         #[cfg(not(target_os = "windows"))]
         let volume_sync_enabled = true;
 
+        #[cfg(target_os = "windows")]
+        let synced_outputs = volume::SyncedOutputs::restored(settings.clone());
+
         let restored = settings
             .as_ref()
             .and_then(|db| db.call_settings(crate::settings::load_output_level))
@@ -200,6 +203,8 @@ impl Player {
             );
             pt.share_event_owner(thread_owner);
             pt.share_device_requests(thread_requests);
+            #[cfg(target_os = "windows")]
+            pt.take_synced_outputs(synced_outputs);
             pt.run();
         });
 

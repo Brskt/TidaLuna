@@ -204,6 +204,15 @@ impl VolumeSync {
         Ok(())
     }
 
+    /// The session at full level, its mute left as it is.
+    pub fn lift(&self) -> Result<()> {
+        // SAFETY: as in `set`.
+        unsafe {
+            self.simple_volume
+                .SetMasterVolume(1.0, &TIDALUNAR_VOLUME_GUID)
+        }
+    }
+
     pub fn state(&self) -> Result<SessionState> {
         // SAFETY: `simple_volume` is a live interface.
         unsafe {

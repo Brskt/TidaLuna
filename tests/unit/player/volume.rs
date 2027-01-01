@@ -383,3 +383,32 @@ async fn a_plugins_level_is_chosen_and_leaves_the_page_in_line() {
     player.set_volume(35.0, Some(seen)).expect("thread alive");
     assert_eq!(player.output_level().volume().as_percent(), 35.0);
 }
+
+/// Lifted by mistake, a level the listener set by hand in the mixer jumps to full scale.
+#[test]
+fn only_the_level_the_sync_left_is_lifted_and_once() {
+    for (found, expected) in [(0.1, true), (0.11, false)] {
+        let mut outputs = SyncedOutputs::default();
+        outputs.left("speakers", 0.1);
+        let mut lifted = false;
+        let answer: Result<(), ()> = outputs.take_back("speakers", found, || {
+            lifted = true;
+            Ok(())
+        });
+        answer.unwrap();
+        assert_eq!(lifted, expected, "found at {found}");
+        assert!(!outputs.holds("speakers"), "the listener's from then on");
+    }
+}
+
+/// Windows keeps the level from one launch to the next: forgotten here, it is never lifted.
+#[test]
+fn what_the_sync_left_is_known_to_the_next_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::DbActor::open(dir.path()).unwrap();
+    SyncedOutputs::restored(Some(db.clone())).left("{0.0.0}.{speakers}", 0.1);
+    db.flush();
+
+    let next = SyncedOutputs::restored(Some(db));
+    assert_eq!(next.levels.get("{0.0.0}.{speakers}"), Some(&0.1));
+}
