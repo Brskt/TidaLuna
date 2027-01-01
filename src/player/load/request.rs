@@ -12,7 +12,7 @@ use crate::player::{
     canonical_track_id, continue_load, current_gen, format_bytes, next_event_seq,
     refresh_retained_credential, short_id,
 };
-use crate::state::{CURRENT_TRACK, HTTP_CLIENT_PLAYBACK, StreamSource, TrackInfo};
+use crate::state::{CURRENT_TRACK, HTTP_CLIENT_PLAYBACK, StreamSource, TrackInfo, status_may_pass};
 use crate::util::byte_cap::ByteBudget;
 use futures_util::stream::{self, StreamExt};
 use tokio_util::sync::CancellationToken;
@@ -461,6 +461,13 @@ enum DashPart {
     Segment(usize),
 }
 
+/// The waits before a part is asked for again: a track is dozens of requests, and one brief
+/// refusal would lose all of it.
+const DASH_RETRY_WAITS: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_millis(1500),
+];
+
 /// One DASH part whole, or the code and text its load fails with. That text reaches the page and
 /// plugins as a `mediaerror`: it keeps each part's exact wording.
 async fn fetch_dash_part(
@@ -472,7 +479,15 @@ async fn fetch_dash_part(
         DashPart::Init => "init".to_string(),
         DashPart::Segment(i) => format!("segment {i}"),
     };
-    match HTTP_CLIENT_PLAYBACK.get(url, budget).send().await {
+    let mut answer = HTTP_CLIENT_PLAYBACK.get(url, budget).send().await;
+    for wait in DASH_RETRY_WAITS {
+        if !matches!(&answer, Ok(r) if status_may_pass(r.status())) {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        answer = HTTP_CLIENT_PLAYBACK.get(url, budget).send().await;
+    }
+    match answer {
         Ok(r) if r.status().is_success() => r.bytes().await.map_err(|e| {
             let text = match part {
                 DashPart::Init => format!("DASH init segment: {e}"),
