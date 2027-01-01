@@ -1,7 +1,8 @@
 //! Clients on a wire the test reads and listeners whose end it can see, for the tests of `server/` and
 //! of the receiver. Attached once to `src/connect/ws/server/mod.rs` by `#[path]`.
 
-use super::{CLIENT_QUEUE, ClientEvent, ClientHandle, WsServer, accept_or_cancel};
+use super::accept::accept_or_cancel;
+use super::{CLIENT_QUEUE, ClientEvent, ClientHandle, WsServer};
 use crate::connect::runtime::TaskGroup;
 use crate::connect::ws::budget::Share;
 use crate::connect::ws::writer;
