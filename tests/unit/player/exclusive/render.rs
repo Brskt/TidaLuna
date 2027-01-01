@@ -1,4 +1,4 @@
-//! Tests for `src/player/exclusive/render.rs`, attached to it by `#[path]`.
+//! Tests for `src/player/exclusive/render/mod.rs`, attached to it by `#[path]`.
 
 use super::*;
 use crate::player::PlaybackState;
