@@ -281,6 +281,16 @@ impl Player {
         {
             prev.abort();
         }
+        // The previous track's download too: the player thread may be waiting on its header, and
+        // takes no other command until it ends. A DASH load puts no token of its own in the slot.
+        if let Some(prev) = self
+            .download_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev.cancel();
+        }
         self.governor.reset_buffer_progress();
 
         // DASH isn't replayable via load_and_play (segmented); clear the

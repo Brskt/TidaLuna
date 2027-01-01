@@ -2,7 +2,7 @@
 //! comes from the `harness` fixture the sidecars of `thread/` share.
 
 use super::settle_load;
-use crate::player::thread::harness::{Spy, harness, load_req, local_stop};
+use crate::player::thread::harness::{Spy, harness, load_req, load_req_of, local_stop};
 use crate::player::{LoadRequest, PlaybackState, PlayerCommand, PlayerEvent, ResumePolicy};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -482,4 +482,33 @@ async fn a_failed_load_retires_the_held_track_unless_a_newer_one_superseded_it()
         h.player.handle_play();
         assert!(!h.player.is_playing, "the replaced track was resumed");
     }
+}
+
+/// A skip ends the download whose header is still being read, and the read fails. The page already
+/// waits on the newer track, and would take the error for that one's.
+#[tokio::test]
+async fn a_track_replaced_while_its_header_is_read_reports_no_error() {
+    let _serialised = crate::audio::preload::tests::PRELOAD_TESTS.lock().await;
+    let mut h = harness();
+    let (buffer, _writer) = crate::player::buffer::RamBuffer::new_for_test(1_000_000);
+    let request = load_req_of(buffer.clone(), 7, "track-1");
+    let skip = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + crate::state::HANG_GUARD;
+        while !buffer.is_stalled() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        crate::player::begin_load(crate::player::LoadOrigin::Local);
+        buffer.cancel();
+    });
+
+    assert!(!h.player.handle_load(request, false));
+
+    skip.join().unwrap();
+    let events = h.events.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, PlayerEvent::MediaError { .. })),
+        "{events:?}"
+    );
 }

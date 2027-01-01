@@ -294,7 +294,7 @@ pub(super) async fn start_stream_load(ctx: &LoadContext, url: &str, key: &str, t
         ctx.cancel_token.clone(),
         ctx.governor.clone(),
     );
-    // A DASH load aborts this task without cancelling its token.
+    // Until it is published, only this task can read the buffer: the download ends with the task.
     let unplayed = buffer.download_guard();
 
     download::start_download(resp, url.to_string(), key.to_string(), writer);

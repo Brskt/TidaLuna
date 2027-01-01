@@ -184,7 +184,6 @@ pub enum PlayerEvent {
     Duration(f64, u32, Option<String>),
     /// `Duration` of the track still held while a newer load is on its way. It tells the page what
     /// Rust plays; the SDK would take it for the newer load's length.
-    #[cfg_attr(target_os = "macos", expect(dead_code))]
     HeldDuration(f64, u32, Option<String>),
     StateChange(PlaybackState, u32),
     /// A crossfade finished and the incoming track is now the current one. Means

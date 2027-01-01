@@ -334,6 +334,13 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
         let probe = match probe_audio_format(&buffer) {
             Ok(p) => p,
+            // Replaced by a newer load, which ended this download, or by a stop. The page would
+            // take the failure for the track it now waits on.
+            Err(e) if load_gen != current_gen() => {
+                crate::vprintln!("[LOAD #{load_gen}] replaced while its header was read: {e}");
+                self.abandon_failed_load();
+                return false;
+            }
             Err(e) => {
                 crate::vprintln!("[ERROR]  {e}");
                 self.end_failed_track(e, MediaErrorCode::UnreadableFile, None);
@@ -494,8 +501,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // Announced even when the container declares no length (0, the SDK's unknown sentinel): the
         // page learns which track Rust holds from this event, and its position, state and end are
         // taken for another track's until it does. The exclusive and ASIO backends report theirs
-        // whatever it is.
-        (self.callback)(PlayerEvent::Duration(
+        // whatever it is. Once a newer load has published its source, this length goes out as
+        // `HeldDuration`.
+        let length = if super::is_published_by(load_gen) {
+            PlayerEvent::Duration
+        } else {
+            PlayerEvent::HeldDuration
+        };
+        (self.callback)(length(
             self.current_duration,
             self.current_seq,
             self.current_product_id.clone(),
