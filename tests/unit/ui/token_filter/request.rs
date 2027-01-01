@@ -1,33 +1,8 @@
-//! Tests for `src/ui/token_filter/request.rs`, attached to it by `#[path]`.
+//! Tests for `src/ui/token_filter/request/mod.rs`, attached to it by `#[path]`.
 
+use super::fixture::{Fate, NONCE, NONCE_2, REDIRECT, fate, generation, generation_of, stored};
 use super::*;
 use crate::platform::secure_store::ClientBinding;
-
-fn generation(tag: &str) -> crate::platform::secure_store::TokenGeneration {
-    crate::platform::secure_store::TokenGeneration {
-        access_token: format!("real_at_{tag}"),
-        refresh_token: format!("real_rt_{tag}"),
-        opaque_at: format!("luna_at_{tag}"),
-        opaque_rt: format!("luna_rt_{tag}"),
-        version: 1,
-        access_expires: u64::MAX,
-        user_id: None,
-        granted_scopes: vec![],
-        client: ClientBinding::Proven("cid".into()),
-    }
-}
-
-fn stored(
-    current: crate::platform::secure_store::TokenGeneration,
-    previous: Option<crate::platform::secure_store::TokenGeneration>,
-    previous_valid_until: Option<u64>,
-) -> crate::platform::secure_store::StoredTokenState {
-    crate::platform::secure_store::StoredTokenState {
-        current,
-        previous,
-        previous_valid_until,
-    }
-}
 
 /// The client is the first `client_id`, the one the endpoint reads; empty, it names none, and a
 /// later one never stands in for it.
@@ -40,33 +15,6 @@ fn a_token_request_names_the_client_the_endpoint_reads() {
     ] {
         let request = GrantRequest::parse(&Form::of(body.as_bytes())).unwrap();
         assert_eq!(request.client_id(), expected, "{body}");
-    }
-}
-
-/// An opaque_rt the SDK held past our window must resolve to the current real refresh token,
-/// never leave raw.
-#[test]
-fn an_opaque_refresh_resolves_to_its_generation_within_the_window_else_the_current_one() {
-    let windowed = stored(generation("new"), Some(generation("old")), Some(100));
-    let alone = stored(generation("new"), None, None);
-    for (state, opaque, now, expected) in [
-        (&windowed, "luna_rt_ancient", 50, "real_rt_new"),
-        (&windowed, "luna_rt_old", 50, "real_rt_old"),
-        (&windowed, "luna_rt_old", 200, "real_rt_new"),
-        (&alone, "luna_rt_whatever", 0, "real_rt_new"),
-    ] {
-        assert_eq!(
-            resolve_opaque_refresh(state, opaque, now).refresh_token,
-            expected,
-            "{opaque} at {now}"
-        );
-    }
-}
-
-fn generation_of(tag: &str, client_id: &str) -> crate::platform::secure_store::TokenGeneration {
-    crate::platform::secure_store::TokenGeneration {
-        client: ClientBinding::Proven(client_id.into()),
-        ..generation(tag)
     }
 }
 
@@ -199,32 +147,6 @@ fn an_unproven_client_lets_the_page_choose_except_on_update_client() {
             .find(|(k, _)| k == "client_id")
             .map(|(_, v)| v);
         assert_eq!(sent.as_deref(), expected_client, "{why}");
-    }
-}
-
-/// Our callback, as the SDK sends it in a code exchange.
-const REDIRECT: &str = "redirect_uri=tidal%3A%2F%2Flogin%2Fauth";
-
-const NONCE: &str = "luna_0123456789abcdef0123456789abcdef";
-const NONCE_2: &str = "luna_fedcba9876543210fedcba9876543210";
-
-/// `TokenFate` without its payloads, comparable in a table.
-#[derive(Debug, PartialEq, Eq)]
-enum Fate {
-    Substitute,
-    Neutralise,
-    Reissue,
-    SignInPageAsSent,
-    Withhold(TokenRefusal),
-}
-
-fn fate(decided: &TokenFate) -> Fate {
-    match decided {
-        TokenFate::Substitute(_) => Fate::Substitute,
-        TokenFate::Neutralise(_) => Fate::Neutralise,
-        TokenFate::Reissue { .. } => Fate::Reissue,
-        TokenFate::SignInPageAsSent => Fate::SignInPageAsSent,
-        TokenFate::Withhold(why) => Fate::Withhold(*why),
     }
 }
 
@@ -620,168 +542,6 @@ fn the_web_session_exchange_needs_a_body_rust_read() {
         (TokenBody::Absent, Err(TokenRefusal::Unreadable)),
     ] {
         assert_eq!(route_body(route, &body), expected);
-    }
-}
-
-/// Only one element of bytes is read, up to the cap; anything else CEF holds is refused, never
-/// read in part.
-#[test]
-fn only_one_element_of_bytes_within_the_cap_is_a_readable_body() {
-    let bytes = Some(PostdataelementType::BYTES);
-    for (excluded, kinds, size, expected) in [
-        (false, vec![], 0, BodyLayout::Absent),
-        (false, vec![bytes], 0, BodyLayout::OneBytes),
-        (false, vec![bytes], MAX_TOKEN_BODY, BodyLayout::OneBytes),
-        (false, vec![bytes], MAX_TOKEN_BODY + 1, BodyLayout::Oversize),
-        (true, vec![bytes], 0, BodyLayout::Unreadable),
-        (true, vec![], 0, BodyLayout::Unreadable),
-        (
-            false,
-            vec![Some(PostdataelementType::FILE)],
-            MAX_TOKEN_BODY + 1,
-            BodyLayout::Unreadable,
-        ),
-        (false, vec![bytes, bytes], 0, BodyLayout::Unreadable),
-        (false, vec![None], 0, BodyLayout::Unreadable),
-    ] {
-        assert_eq!(
-            body_layout(excluded, &kinds, size),
-            expected,
-            "{excluded} {kinds:?} {size}"
-        );
-    }
-}
-
-/// A bearer nonce resolves to the session's access token, or the header goes: the placeholder
-/// never leaves, nor does a nonce's shape under any other scheme.
-#[test]
-fn a_bearer_nonce_is_resolved_or_the_header_is_stripped() {
-    let live = stored(generation("new"), None, None);
-    let in_basic = format!("Basic {NONCE}");
-    for (header, with_session, without, why) in [
-        (
-            "Bearer luna_at_new",
-            BearerFate::Substitute("Bearer real_at_new".into()),
-            BearerFate::Strip,
-            "a bearer nonce",
-        ),
-        (
-            "Bearer real_token",
-            BearerFate::Leave,
-            BearerFate::Leave,
-            "a real token",
-        ),
-        (
-            in_basic.as_str(),
-            BearerFate::Strip,
-            BearerFate::Strip,
-            "a nonce under another scheme",
-        ),
-    ] {
-        let session = HeldTokens {
-            user: Some(&live),
-            app: None,
-            user_live: true,
-        };
-        let nothing = HeldTokens {
-            user: None,
-            app: None,
-            user_live: false,
-        };
-        assert_eq!(
-            BearerFate::decide(header, &session, 0),
-            with_session,
-            "{why}"
-        );
-        assert_eq!(BearerFate::decide(header, &nothing, 0), without, "{why}");
-    }
-}
-
-/// Which token an access nonce stands for. A nonce one of them minted names it exactly; an
-/// unknown one means the live user's current token, else the app token, else nothing, and the
-/// header then goes rather than the placeholder.
-#[test]
-fn an_access_nonce_resolves_to_the_token_that_minted_it_else_by_who_is_live() {
-    let user = stored(generation("new"), Some(generation("old")), Some(100));
-    let app = AppToken {
-        opaque_at: "luna_at_app".into(),
-        access_token: "real_at_app".into(),
-    };
-    let target = |user_state, app_state, user_live, nonce: &str| {
-        let held = HeldTokens {
-            user: user_state,
-            app: app_state,
-            user_live,
-        };
-        match NonceTarget::of(&held, nonce, 50) {
-            NonceTarget::User(generation) => generation.access_token.clone(),
-            NonceTarget::Application(app) => app.access_token.clone(),
-            NonceTarget::Unresolvable => "stripped".into(),
-        }
-    };
-    for (user_state, app_state, user_live, nonce, expected, why) in [
-        (
-            Some(&user),
-            Some(&app),
-            true,
-            "luna_at_new",
-            "real_at_new",
-            "the current generation's nonce",
-        ),
-        (
-            Some(&user),
-            Some(&app),
-            true,
-            "luna_at_old",
-            "real_at_old",
-            "the previous one, in its window",
-        ),
-        (
-            Some(&user),
-            Some(&app),
-            true,
-            "luna_at_app",
-            "real_at_app",
-            "the app token's nonce",
-        ),
-        (
-            Some(&user),
-            Some(&app),
-            true,
-            "luna_at_unknown",
-            "real_at_new",
-            "unknown, a live user",
-        ),
-        (
-            Some(&user),
-            Some(&app),
-            false,
-            "luna_at_new",
-            "real_at_new",
-            "a held session's own nonce",
-        ),
-        (
-            Some(&user),
-            Some(&app),
-            false,
-            "luna_at_unknown",
-            "real_at_app",
-            "unknown, the user held",
-        ),
-        (
-            Some(&user),
-            None,
-            false,
-            "luna_at_unknown",
-            "stripped",
-            "unknown, held, no app token",
-        ),
-    ] {
-        assert_eq!(
-            target(user_state, app_state, user_live, nonce),
-            expected,
-            "{why}"
-        );
     }
 }
 

@@ -1,146 +1,30 @@
 use cef::*;
 
-use super::{ExchangeOrigin, carries_nonce_shape, is_opaque, userfree_to_string};
-use crate::app_state::AppToken;
-use crate::platform::secure_store::{StoredTokenState, TokenGeneration};
+use super::{ExchangeOrigin, carries_nonce_shape, is_opaque};
+use crate::platform::secure_store::StoredTokenState;
 use crate::ui::hosts::HostShape;
 use crate::ui::nav::{Asker, AuthRoute, LoginProof, RequestUrl};
 use crate::util::now_unix_secs;
 
-const AUTHORIZATION: &str = "Authorization";
-const CONTENT_TYPE: &str = "Content-Type";
+mod bearer;
+mod body;
+mod nonce;
+
+pub(super) use bearer::{drop_nonce_bearer, settle_authorization_header};
+pub(super) use body::read_token_body;
+#[cfg(test)]
+pub(crate) use nonce::resolve_opaque_access;
+
+use body::{TokenBody, exchange};
+use nonce::resolve_opaque_refresh;
+
 const PATH_SESSION_HYDRATE: &str = "/api/session/hydrate";
-
-/// The largest token body read. A legitimate one holds a 505-character code and a 128-character
-/// verifier. No protocol bounds the body: the page picks its size.
-const MAX_TOKEN_BODY: usize = 64 * 1024;
-
-/// A token-endpoint body as CEF exposes it, judged before a byte of it is read.
-pub(crate) enum TokenBody {
-    /// No post data, or post data holding no element.
-    Absent,
-    /// One element of bytes: the form the SDK sends.
-    Bytes(Vec<u8>),
-    /// One element of bytes larger than a token request ever is: never read.
-    Oversize,
-    /// A blob, a stream, a file or several elements: what would leave cannot be read here.
-    Unreadable,
-}
-
-/// The layout half of [`TokenBody`], apart from the CEF objects so a table can pin it.
-#[derive(Debug, PartialEq, Eq)]
-enum BodyLayout {
-    Absent,
-    OneBytes,
-    Oversize,
-    Unreadable,
-}
-
-/// `size` is the byte count of the first element, judged only when it is the one element of bytes.
-fn body_layout(excluded: bool, kinds: &[Option<PostdataelementType>], size: usize) -> BodyLayout {
-    match kinds {
-        _ if excluded => BodyLayout::Unreadable,
-        [] => BodyLayout::Absent,
-        [Some(kind)] if *kind == PostdataelementType::BYTES && size > MAX_TOKEN_BODY => {
-            BodyLayout::Oversize
-        }
-        [Some(kind)] if *kind == PostdataelementType::BYTES => BodyLayout::OneBytes,
-        _ => BodyLayout::Unreadable,
-    }
-}
-
-pub(super) fn read_token_body(req: &mut Request) -> TokenBody {
-    let Some(post_data) = req.post_data() else {
-        return TokenBody::Absent;
-    };
-    let count = post_data.element_count();
-    // Several elements are refused unread: nothing is sized by a count the page picks.
-    if count > 1 {
-        return TokenBody::Unreadable;
-    }
-    let mut elements: Vec<Option<PostDataElement>> = vec![None; count];
-    if count > 0 {
-        post_data.elements(Some(&mut elements));
-    }
-    let kinds: Vec<_> = elements
-        .iter()
-        .map(|el| el.as_ref().map(|el| el.get_type()))
-        .collect();
-    // CEF asserts that only a bytes element is asked its byte count.
-    let size = elements
-        .first()
-        .and_then(Option::as_ref)
-        .filter(|el| el.get_type() == PostdataelementType::BYTES)
-        .map_or(0, |el| el.bytes_count());
-    match body_layout(post_data.has_excluded_elements() != 0, &kinds, size) {
-        BodyLayout::Absent => TokenBody::Absent,
-        BodyLayout::Oversize => TokenBody::Oversize,
-        BodyLayout::Unreadable => TokenBody::Unreadable,
-        BodyLayout::OneBytes => {
-            let Some(el) = elements.into_iter().flatten().next() else {
-                return TokenBody::Unreadable;
-            };
-            let n = el.bytes_count();
-            let mut buf = vec![0u8; n];
-            let read = if n == 0 {
-                0
-            } else {
-                el.bytes(n, buf.as_mut_ptr())
-            };
-            buf.truncate(read);
-            TokenBody::Bytes(buf)
-        }
-    }
-}
-
-/// The generation an opaque nonce names: `previous` while its window is open and the nonce is
-/// one of its own, `current` for ANY other `luna_*`. A nonce only ever means "the current user's
-/// token"; a raw opaque left on the wire would be rejected by TIDAL and leak the placeholder.
-fn generation_named_by(
-    ts: &StoredTokenState,
-    now: u64,
-    names_it: impl FnOnce(&TokenGeneration) -> bool,
-) -> &TokenGeneration {
-    match ts.previous.as_ref() {
-        Some(prev)
-            if names_it(prev) && ts.previous_valid_until.is_none_or(|until| now <= until) =>
-        {
-            prev
-        }
-        _ => &ts.current,
-    }
-}
-
-/// The generation whose access token an opaque `luna_*` access nonce stands for on the wire.
-/// The caller must have checked `is_opaque`; callers gate this on `token_state` = Some: a stray
-/// opaque during a logged-out window resolves to nothing.
-pub(crate) fn resolve_opaque_access<'a>(
-    ts: &'a StoredTokenState,
-    opaque: &str,
-    now: u64,
-) -> &'a TokenGeneration {
-    generation_named_by(ts, now, |g| g.opaque_at == opaque)
-}
-
-/// Refresh-token counterpart of [`resolve_opaque_access`]: a `luna_*` the SDK persisted past our
-/// two-entry window still maps to the current generation instead of leaving raw. A whole
-/// generation, since its refresh token is only good with its own client.
-pub(crate) fn resolve_opaque_refresh<'a>(
-    ts: &'a StoredTokenState,
-    opaque: &str,
-    now: u64,
-) -> &'a TokenGeneration {
-    generation_named_by(ts, now, |g| g.opaque_rt == opaque)
-}
 
 /// A refresh as Rust sends it: the body, and the client that body names.
 pub(crate) struct RefreshRewrite {
     pub(crate) body: String,
     pub(crate) client_id: Option<String>,
 }
-
-/// The `Content-Type` TIDAL's SDK sends its token requests with, set by Rust on every body it sends.
-const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded; charset=UTF-8";
 
 /// The keys each grant may send. Anything else is dropped, `scope` among them on a refresh: the
 /// server answers with the scope the token was granted.
@@ -658,173 +542,6 @@ pub(super) fn prepare_token_request(
     prepared
 }
 
-/// Puts Rust's body and its `Content-Type` on the request, then reads both back: CEF reports no
-/// failure of either. Only what reads back as written counts as sent. The URL is never touched
-/// here, which would revert the body.
-fn exchange(req: &mut Request, body: &str) -> bool {
-    let (Some(mut post_data), Some(mut el)) = (post_data_create(), post_data_element_create())
-    else {
-        return false;
-    };
-    let bytes = body.as_bytes();
-    el.set_to_bytes(bytes.len(), bytes.as_ptr());
-    if post_data.add_element(Some(&mut el)) == 0 {
-        return false;
-    }
-    req.set_post_data(Some(&mut post_data));
-    if !matches!(read_token_body(req), TokenBody::Bytes(sent) if sent == bytes) {
-        return false;
-    }
-    let name = CefString::from(CONTENT_TYPE);
-    req.set_header_by_name(Some(&name), Some(&CefString::from(FORM_CONTENT_TYPE)), 1);
-    userfree_to_string(&req.header_by_name(Some(&name))) == FORM_CONTENT_TYPE
-}
-
-/// What leaves in the `Authorization` header of a request to a TIDAL API host.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum BearerFate {
-    /// The full header value to send: the nonce resolved to its generation's access token.
-    Substitute(String),
-    /// A nonce that resolves to nothing: the header goes, rather than the placeholder.
-    Strip,
-    Leave,
-}
-
-impl BearerFate {
-    /// The scheme matches without case and the value is read trimmed; any header still carrying a
-    /// nonce's shape that this does not resolve is stripped.
-    pub(crate) fn decide(header: &str, held: &HeldTokens, now: u64) -> Self {
-        let Some(opaque) = bearer_value(header).filter(|v| is_opaque(v)) else {
-            return if carries_nonce_shape(header) {
-                Self::Strip
-            } else {
-                Self::Leave
-            };
-        };
-        let token = match NonceTarget::of(held, opaque, now) {
-            NonceTarget::User(generation) => &generation.access_token,
-            NonceTarget::Application(app) => &app.access_token,
-            NonceTarget::Unresolvable => return Self::Strip,
-        };
-        Self::Substitute(format!("Bearer {token}"))
-    }
-}
-
-pub(crate) struct HeldTokens<'a> {
-    pub(crate) user: Option<&'a StoredTokenState>,
-    pub(crate) app: Option<&'a AppToken>,
-    /// A user session the page still runs under: an unknown nonce then means its current token.
-    pub(crate) user_live: bool,
-}
-
-pub(crate) enum NonceTarget<'a> {
-    User(&'a TokenGeneration),
-    Application(&'a AppToken),
-    /// Nothing held: the header goes, never the placeholder and never a request cancelled for it.
-    Unresolvable,
-}
-
-impl<'a> NonceTarget<'a> {
-    /// A nonce one of the user's generations minted resolves to it, and the app token's to the app
-    /// token. An unknown one means the live user's current token, else the app token, which the
-    /// page also holds without a user.
-    pub(crate) fn of(held: &HeldTokens<'a>, nonce: &str, now: u64) -> Self {
-        let named = held
-            .user
-            .map(|ts| resolve_opaque_access(ts, nonce, now))
-            .filter(|generation| generation.opaque_at == nonce);
-        if let Some(generation) = named {
-            return Self::User(generation);
-        }
-        if let Some(app) = held.app.filter(|app| app.opaque_at == nonce) {
-            return Self::Application(app);
-        }
-        match (held.user.filter(|_| held.user_live), held.app) {
-            (Some(ts), _) => Self::User(&ts.current),
-            (None, Some(app)) => Self::Application(app),
-            (None, None) => Self::Unresolvable,
-        }
-    }
-}
-
-fn bearer_value(header: &str) -> Option<&str> {
-    let ows = |c: char| c == ' ' || c == '\t';
-    let (scheme, value) = header.trim_matches(ows).split_once(ows)?;
-    scheme
-        .eq_ignore_ascii_case("bearer")
-        .then(|| value.trim_matches(ows))
-}
-
-/// Settles the `Authorization` header of a request about to leave. `false` when a header that had
-/// to go could not be removed: the caller cancels the request rather than send the nonce.
-pub(super) fn settle_authorization_header(req: &mut Request) -> bool {
-    let name = CefString::from(AUTHORIZATION);
-    let header = userfree_to_string(&req.header_by_name(Some(&name)));
-    if header.is_empty() {
-        return true;
-    }
-    let now = now_unix_secs();
-    let fate = crate::app_state::with_state(|state| {
-        let held = HeldTokens {
-            user: state.token_state.as_ref(),
-            app: state.app_token.as_ref(),
-            user_live: state.token_state.is_some()
-                && state.page.user() != crate::app_state::PageUser::SignedOut,
-        };
-        BearerFate::decide(&header, &held, now)
-    })
-    .unwrap_or_else(|| {
-        let nothing = HeldTokens {
-            user: None,
-            app: None,
-            user_live: false,
-        };
-        BearerFate::decide(&header, &nothing, now)
-    });
-    match fate {
-        BearerFate::Leave => true,
-        BearerFate::Substitute(value) => {
-            req.set_header_by_name(Some(&name), Some(&CefString::from(value.as_str())), 1);
-            true
-        }
-        BearerFate::Strip => strip_header(req, AUTHORIZATION),
-    }
-}
-
-/// A sign-in route other than the profile has no use for a bearer of ours: one carrying a nonce's
-/// shape is removed, never resolved. `false` when it could not be removed.
-pub(super) fn drop_nonce_bearer(req: &mut Request) -> bool {
-    let header = userfree_to_string(&req.header_by_name(Some(&CefString::from(AUTHORIZATION))));
-    if !carries_nonce_shape(&header) {
-        return true;
-    }
-    crate::verr!("[AUTH] a nonce bearer on a sign-in route was removed");
-    strip_header(req, AUTHORIZATION)
-}
-
-/// Rewrites the whole header map without `name`, compared without case, then reads it back: a
-/// header still there after the rewrite is a failure, never assumed gone.
-fn strip_header(req: &mut Request, name: &str) -> bool {
-    use crate::ui::cef_collections::HeaderMap;
-    let (Some(mut headers), Some(mut kept)) = (HeaderMap::new(), HeaderMap::new()) else {
-        return false;
-    };
-    headers.with_cef(|map| req.header_map(Some(map)));
-    let Some(entries) = headers.entries() else {
-        return false;
-    };
-    for (key, value) in entries {
-        if key.eq_ignore_ascii_case(name) {
-            continue;
-        }
-        if !kept.append(&key, &value) {
-            return false;
-        }
-    }
-    kept.with_cef(|map| req.set_header_map(Some(map)));
-    userfree_to_string(&req.header_by_name(Some(&CefString::from(name)))).is_empty()
-}
-
 /// A page request whose body carries a token for a surface that has no use for it: held back
 /// whatever it carries, never resolved (the real token would go to tidal.com for a cookie the
 /// system browser never reads).
@@ -853,5 +570,9 @@ impl BodyTokenSurface {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/ui/token_filter/request.rs"]
+#[path = "../../../../tests/unit/ui/token_filter/request.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/ui/token_filter/request/fixture.rs"]
+mod fixture;
