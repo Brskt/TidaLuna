@@ -360,7 +360,7 @@ window.__TIDALUNAR_PLAYER_PUSH__ = (events: any[]) => {
             window.nativeInterface.playback.replayUnanswered();
         } else if (mapped) {
             try {
-                if (!toNative) bridge.trigger(mapped, event.v, event.seq);
+                if (!toNative) bridge.trigger(mapped, event.v, event.seq, event.product);
             } finally {
                 // Here, once the SDK has written its own: a listener of its that throws still
                 // leaves the state told.

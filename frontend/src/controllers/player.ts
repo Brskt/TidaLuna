@@ -222,6 +222,9 @@ export const createNativePlayerComponent = () => {
     let loadId = 0;
     // The track the SDK's latest load is for, which a settled answer takes its length from.
     let loadProductId: string | null = null;
+    // The track whose length the SDK's load() still waits for, null when it waits for none.
+    // It takes the first `mediaduration` it hears, whichever track that length is for.
+    let awaitedProduct: string | null = null;
     // The listener's act the SDK's latest load answers, which a refusal of it goes by.
     let loadAct: ListenerAct | null = null;
     // The player state Rust last reported. A load Rust did not run leaves the player in it, while
@@ -416,6 +419,7 @@ export const createNativePlayerComponent = () => {
                 // cannot: it holds the track that just ended when the SDK switches to a preloaded one.
                 productId = productOfStream(url) ?? productId;
                 loadProductId = productId;
+                awaitedProduct = productId === null ? null : String(productId);
                 if (act !== null) pendingAct = null;
                 loadAct = act;
                 // On a restart, pin our reported head to 0 to match the position the
@@ -635,13 +639,18 @@ export const createNativePlayerComponent = () => {
             component.trigger("mediaduration", duration);
             if (reportedState !== null) component.trigger("mediastate", reportedState);
         },
-        trigger: (event: string, target: any, gen?: number) => {
+        trigger: (event: string, target: any, gen?: number, product?: string) => {
             if (event !== "mediacurrenttime") {
                 sendDbgIpc("trigger", event, target, "listeners=" + (activeEmitter?.listeners?.get(event)?.size ?? 0), "playerCalls=" + playerCallCount);
             }
             if (gen !== undefined) {
                 if (gen < activeGen) return;
                 if (gen > activeGen) activeGen = gen;
+            }
+            if (event === "mediaduration") {
+                // The length of a skipped track, sent before Rust heard of this load.
+                if (awaitedProduct !== null && product !== undefined && product !== awaitedProduct) return;
+                awaitedProduct = null;
             }
             if (event === "mediastate") {
                 reportedState = target;
