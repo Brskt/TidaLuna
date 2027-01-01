@@ -1,5 +1,8 @@
-//! Tests for `src/connect/ws/server.rs`, attached to it by `#[path]`.
+//! Tests for `src/connect/ws/server/mod.rs`, attached to it by `#[path]`.
 
+#[cfg(has_connect_server_key)]
+use super::fixture::ProbedListener;
+use super::fixture::{ListenerProbe, spawn_test_listener};
 use super::*;
 #[cfg(has_connect_server_key)]
 use futures_util::SinkExt;
