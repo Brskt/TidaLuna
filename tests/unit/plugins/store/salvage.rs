@@ -3,8 +3,7 @@
 use super::*;
 use crate::plugins::name::PluginName;
 use crate::plugins::store::{
-    enable, install, mark_ever_dispatched, pending_reset, record_salvage, recorded_resets,
-    storage_set,
+    enable, install, mark_ever_dispatched, pending_reset, recorded_resets, storage_set,
 };
 use crate::settings::fixture::{
     blind_index, damage_overflow_chain, restore_root_page, ruin_table_leaf,

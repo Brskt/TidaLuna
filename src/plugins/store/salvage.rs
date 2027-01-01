@@ -2,6 +2,10 @@
 //! that does not read costs only itself, and SQLite refuses to delete a row whose overflow chain is
 //! broken.
 
+use super::DiscardedPlugin;
+use super::reset::record_discarded;
+use super::schema::init_schema;
+use super::version::content_hash;
 use rusqlite::{Connection, Row, params};
 use std::collections::{BTreeMap, HashMap};
 
@@ -216,7 +220,7 @@ pub(crate) fn salvage_into(
     damaged: &Connection,
     out: &mut Connection,
 ) -> rusqlite::Result<Salvage> {
-    super::init_schema(out)?;
+    init_schema(out)?;
     let plugins = list(damaged, &PLUGINS, |row| row.get::<_, String>(1));
     let code = list(damaged, &CODE, |row| row.get::<_, String>(1));
     let stored = list(damaged, &STORAGE, |row| {
@@ -230,7 +234,7 @@ pub(crate) fn salvage_into(
         ))
     });
     let left_out = list(damaged, &RESET_DISCARDED, |row| {
-        Ok(super::DiscardedPlugin {
+        Ok(DiscardedPlugin {
             url: row.get(1)?,
             name: row.get(2)?,
             why: row.get(3)?,
@@ -314,7 +318,7 @@ pub(crate) fn salvage_into(
                 continue;
             }
         };
-        if super::content_hash(&code_text) != hash {
+        if content_hash(&code_text) != hash {
             salvage.discarded.push(discard(Discard::CodeAltered));
             continue;
         }
@@ -383,10 +387,35 @@ pub(crate) fn salvage_into(
         )?;
     }
     for plugin in left_out.rows.values() {
-        super::record_discarded(&tx, plugin)?;
+        record_discarded(&tx, plugin)?;
     }
     tx.commit()?;
     Ok(salvage)
+}
+
+/// A repair that kept what still read: its copy, and each plugin it left out. Written into the
+/// store that replaces the damaged one, as [`super::record_reset`] is.
+pub(crate) fn record_salvage(
+    conn: &Connection,
+    aside: &str,
+    discarded: &[Discarded],
+    incomplete: bool,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO reset_notice (aside, salvaged, incomplete) VALUES (?1, 1, ?2)",
+        params![aside, incomplete],
+    )?;
+    for plugin in discarded {
+        record_discarded(
+            conn,
+            &DiscardedPlugin {
+                url: plugin.url.clone(),
+                name: plugin.name.clone(),
+                why: plugin.reason.why().to_string(),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

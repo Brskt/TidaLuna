@@ -1,52 +1,12 @@
 //! Tests for `src/plugins/store/mod.rs`, attached to it by `#[path]`.
 
-use super::fixture::{mem, storage_rows, stored_row};
+use super::fixture::{mem, stored_row};
 use super::*;
 use crate::settings::fixture::{
     after_a_power_cut, assert_in_order, damage_overflow_chain, statements_of, syncs_fully,
     syncs_routinely,
 };
 use std::path::Path;
-
-/// A store from before `plugin_code` keeps every code, each with its hash; a row that had none
-/// gets none. Another open finds nothing left to move.
-#[test]
-fn a_store_from_before_plugin_code_keeps_every_code() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE plugins (
-            url TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL,
-            code TEXT, hash TEXT, enabled INTEGER DEFAULT 0, installed INTEGER DEFAULT 0,
-            ever_dispatched INTEGER DEFAULT 0
-        );
-        INSERT INTO plugins VALUES ('https://a/A', 'A', '{}', 'export const a = 1;', 'ha', 1, 1, 1);
-        INSERT INTO plugins VALUES ('https://b/B', 'B', '{}', 'export const b = 2;', 'hb', 0, 1, 0);
-        INSERT INTO plugins VALUES ('https://c/C', 'C', '{}', NULL, NULL, 0, 1, 0);",
-    )
-    .unwrap();
-
-    init_schema(&mut conn).unwrap();
-    init_schema(&mut conn).unwrap();
-
-    for (url, code) in [
-        ("https://a/A", "export const a = 1;"),
-        ("https://b/B", "export const b = 2;"),
-    ] {
-        let kept = stored(&mut conn, url).unwrap().expect(url);
-        assert_eq!(kept.code, code, "{url}");
-        assert_eq!(kept.content_hash, content_hash(code), "{url}");
-    }
-    assert!(stored(&mut conn, "https://c/C").unwrap().is_none());
-    assert_eq!(list(&mut conn).unwrap().len(), 3, "a plugin row was lost");
-    let columns: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_table_info('plugins')")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(!columns.iter().any(|c| c == "code"), "{columns:?}");
-}
 
 /// A plugin disabled for its name or manifest still says why on its card after the restart: the
 /// reason is read off the row, not kept from the startup pass.
@@ -83,58 +43,6 @@ fn a_failed_read_of_the_enabled_flag_is_an_error() {
         is_enabled(&mut bare, "https://a/Foo").is_err(),
         "a failed read was folded"
     );
-}
-
-/// A store move carries the enabled plugins under the old base, whatever the case of their url,
-/// with their storage. A disabled one, another store's plugin and its storage stay.
-#[test]
-fn a_store_move_carries_enabled_plugins_and_their_storage() {
-    let mut conn = mem();
-    let (foo, bar, baz) = (
-        "https://Old.example/store/Foo",
-        "https://old.example/store/Bar",
-        "https://other.example/store/Baz",
-    );
-    stored_row(&mut conn, foo, "Foo", "{}");
-    stored_row(&mut conn, bar, "Bar", "{}");
-    stored_row(&mut conn, baz, "Baz", "{}");
-    disable(&mut conn, bar).unwrap();
-    storage_set(&mut conn, foo, "k", "foo").unwrap();
-    storage_set(&mut conn, baz, "k", "baz").unwrap();
-
-    let moves =
-        pending_store_move(&conn, "https://old.example/store/", "https://new.example").unwrap();
-    let moved = "https://new.example/Foo";
-    assert_eq!(
-        moves,
-        [StoreMove {
-            name: "Foo".to_string(),
-            from: foo.to_string(),
-            to: moved.to_string(),
-        }]
-    );
-    apply_store_move(&conn, &moves).unwrap();
-
-    assert!(
-        is_enabled(&mut conn, moved).unwrap(),
-        "the moved plugin lost its flag"
-    );
-    assert_eq!(storage_get(&mut conn, moved, "k").as_deref(), Some("foo"));
-    assert!(
-        stored(&mut conn, moved).unwrap().is_some(),
-        "the moved plugin lost its code"
-    );
-    assert_eq!(
-        storage_rows(&conn, foo),
-        0,
-        "storage left under the old url"
-    );
-    assert!(
-        !is_enabled(&mut conn, bar).unwrap(),
-        "the disabled plugin moved"
-    );
-    assert_eq!(storage_get(&mut conn, baz, "k").as_deref(), Some("baz"));
-    assert!(is_enabled(&mut conn, baz).unwrap());
 }
 
 // What a plugin's switch-off or removal waits for.

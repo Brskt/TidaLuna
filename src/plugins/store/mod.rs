@@ -1,11 +1,14 @@
 use super::name::PluginName;
-use crate::db::{ROUTINE_SYNC, Stable};
+use crate::db::Stable;
 use rusqlite::{Connection, params};
 
 mod dependencies;
 mod names;
+mod reset;
 mod salvage;
+mod schema;
 mod storage;
+mod store_move;
 mod version;
 
 pub(crate) use dependencies::{
@@ -13,8 +16,13 @@ pub(crate) use dependencies::{
     find_enabled_dependants, parse_luna_meta,
 };
 pub(crate) use names::{case_twin_installed, dedup_same_name};
-pub(crate) use salvage::{Discarded, Salvage, salvage_into};
+pub(crate) use reset::{
+    DiscardedPlugin, PluginsReset, acknowledge_resets, pending_reset, record_reset, recorded_resets,
+};
+pub(crate) use salvage::{Salvage, record_salvage, salvage_into};
+pub(crate) use schema::init_schema;
 pub(crate) use storage::{storage_del, storage_get, storage_keys, storage_set};
+pub(crate) use store_move::{StoreMove, apply_store_move, pending_store_move};
 pub(crate) use version::{
     FailedVersion, RollbackOutcome, StoredPlugin, StoredVersion, UpdateOutcome, clear_previous,
     content_hash, install, rollback, stored, stored_urls, stored_version, update, version_token,
@@ -41,253 +49,6 @@ pub(crate) fn load_refusal(name: &str, manifest: &str) -> Option<String> {
         Err(refused) => Some(refused.to_string()),
         Ok(_) => parse_luna_meta(manifest).err(),
     }
-}
-
-pub(crate) fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    // A write whose loss would undo a refusal takes `Stable` itself, as `disable` and `uninstall` do.
-    conn.pragma_update(None, "synchronous", ROUTINE_SYNC)?;
-    enforce_foreign_keys(conn)?;
-
-    // The code lives apart: SQLite walks a row's large value to reach any column stored after it.
-    // `plugin_previous` keeps the version an update replaced until the new one starts once;
-    // `plugin_refused` names a version that failed to start, which no launch pulls again.
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS plugins (
-            url       TEXT PRIMARY KEY,
-            name      TEXT NOT NULL,
-            manifest  TEXT NOT NULL,
-            hash      TEXT,
-            enabled   INTEGER DEFAULT 0,
-            installed INTEGER DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS plugin_code (
-            url          TEXT PRIMARY KEY REFERENCES plugins(url) ON DELETE CASCADE ON UPDATE CASCADE,
-            content_hash TEXT NOT NULL,
-            code         TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS plugin_storage (
-            namespace TEXT NOT NULL,
-            key       TEXT NOT NULL,
-            value     TEXT NOT NULL,
-            PRIMARY KEY (namespace, key)
-        );
-        CREATE TABLE IF NOT EXISTS reset_notice (
-            aside TEXT PRIMARY KEY
-        );
-        CREATE TABLE IF NOT EXISTS reset_discarded (
-            url  TEXT PRIMARY KEY,
-            name TEXT,
-            why  TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS plugin_previous (
-            url          TEXT PRIMARY KEY REFERENCES plugins(url) ON DELETE CASCADE ON UPDATE CASCADE,
-            hash         TEXT,
-            content_hash TEXT NOT NULL,
-            manifest     TEXT NOT NULL,
-            code         TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS plugin_refused (
-            url   TEXT PRIMARY KEY REFERENCES plugins(url) ON DELETE CASCADE ON UPDATE CASCADE,
-            token TEXT NOT NULL
-        );",
-    )?;
-
-    // Migration: whether a reset kept what still read, for the page to tell it from an empty store,
-    // and whether it may have lost something it could not name.
-    for column in ["salvaged", "incomplete"] {
-        match conn.execute(
-            &format!("ALTER TABLE reset_notice ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
-            [],
-        ) {
-            Ok(_) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    // Migration: ever_dispatched column for zombie cleanup guard
-    match conn.execute(
-        "ALTER TABLE plugins ADD COLUMN ever_dispatched INTEGER DEFAULT 0",
-        [],
-    ) {
-        Ok(_) => {
-            // New column - backfill ALL installed plugins (fail-closed:
-            // any existing plugin may have been dispatched in a past session)
-            conn.execute(
-                "UPDATE plugins SET ever_dispatched = 1 WHERE installed = 1",
-                [],
-            )?;
-        }
-        Err(e) if e.to_string().contains("duplicate column name") => {
-            // Already migrated
-        }
-        Err(e) => return Err(e),
-    }
-
-    move_code_out_of_plugins(conn)
-}
-
-/// `plugin_code` follows its `plugins` row through the cascade. A SQLite linked from the system
-/// may default to keys off, and the pragma does nothing inside a transaction: read back, not assumed.
-fn enforce_foreign_keys(conn: &Connection) -> rusqlite::Result<()> {
-    conn.pragma_update(None, "foreign_keys", true)?;
-    if conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))? {
-        return Ok(());
-    }
-    Err(rusqlite::Error::SqliteFailure(
-        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-        Some("foreign keys cannot be enabled on plugins.db".into()),
-    ))
-}
-
-/// Copies each code of a store from before `plugin_code` into it, then drops the column, all in
-/// one transaction. A row is read one at a time: a code can weigh up to the fetch cap.
-fn move_code_out_of_plugins(conn: &mut Connection) -> rusqlite::Result<()> {
-    let has_code: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('plugins') WHERE name = 'code')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_code {
-        return Ok(());
-    }
-    let tx = conn.transaction()?;
-    {
-        let mut read = tx.prepare("SELECT url, code FROM plugins WHERE code IS NOT NULL")?;
-        let mut write =
-            tx.prepare("INSERT INTO plugin_code (url, content_hash, code) VALUES (?1, ?2, ?3)")?;
-        let mut rows = read.query([])?;
-        while let Some(row) = rows.next()? {
-            let (url, code): (String, String) = (row.get(0)?, row.get(1)?);
-            write.execute(params![url, content_hash(&code), code])?;
-        }
-    }
-    tx.execute("ALTER TABLE plugins DROP COLUMN code", [])?;
-    tx.commit()
-}
-
-/// What the user is told of the repairs of plugins.db: where the copies of the damaged files are
-/// kept, and the plugins a repair could not carry over.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
-pub(crate) struct PluginsReset {
-    pub(crate) asides: Vec<String>,
-    /// Every repair kept what still read. False once one replaced the store by an empty one.
-    pub(crate) salvaged: bool,
-    /// A repair may have lost something it could not name.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) incomplete: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) discarded: Vec<DiscardedPlugin>,
-}
-
-/// A plugin a repair left out, as the page names it: the user installs it again from `url`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub(crate) struct DiscardedPlugin {
-    pub(crate) url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) name: Option<String>,
-    pub(crate) why: String,
-}
-
-/// A repair that kept what still read: its copy, and each plugin it left out. Written into the
-/// store that replaces the damaged one, as [`record_reset`] is.
-pub(crate) fn record_salvage(
-    conn: &Connection,
-    aside: &str,
-    discarded: &[Discarded],
-    incomplete: bool,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO reset_notice (aside, salvaged, incomplete) VALUES (?1, 1, ?2)",
-        params![aside, incomplete],
-    )?;
-    for plugin in discarded {
-        record_discarded(
-            conn,
-            &DiscardedPlugin {
-                url: plugin.url.clone(),
-                name: plugin.name.clone(),
-                why: plugin.reason.why().to_string(),
-            },
-        )?;
-    }
-    Ok(())
-}
-
-fn record_discarded(conn: &Connection, plugin: &DiscardedPlugin) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO reset_discarded (url, name, why) VALUES (?1, ?2, ?3)",
-        params![plugin.url, plugin.name, plugin.why],
-    )
-    .map(drop)
-}
-
-fn recorded_discarded(conn: &Connection) -> rusqlite::Result<Vec<DiscardedPlugin>> {
-    conn.prepare("SELECT url, name, why FROM reset_discarded ORDER BY rowid")?
-        .query_map([], |row| {
-            Ok(DiscardedPlugin {
-                url: row.get(0)?,
-                name: row.get(1)?,
-                why: row.get(2)?,
-            })
-        })?
-        .collect()
-}
-
-/// One copy of a damaged store the user has not been told of. Written into the store that
-/// replaces it: the row exists exactly when the replacement does.
-pub(crate) fn record_reset(conn: &Connection, aside: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO reset_notice (aside) VALUES (?1)",
-        params![aside],
-    )
-    .map(drop)
-}
-
-/// The copies named by the resets not yet told, oldest row first.
-pub(crate) fn recorded_resets(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    conn.prepare("SELECT aside FROM reset_notice ORDER BY rowid")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect()
-}
-
-/// The resets the user has not been told of, from this launch or an earlier one. A copy that is no
-/// longer on disk is left out: naming it would send the user to a file that is gone.
-pub(crate) fn pending_reset(conn: &Connection) -> rusqlite::Result<Option<PluginsReset>> {
-    let recorded = recorded_resets(conn)?;
-    if recorded.is_empty() {
-        return Ok(None);
-    }
-    let asides = recorded
-        .into_iter()
-        .filter(|aside| std::path::Path::new(aside).exists())
-        .collect();
-    let emptied: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM reset_notice WHERE salvaged = 0)",
-        [],
-        |row| row.get(0),
-    )?;
-    let incomplete: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM reset_notice WHERE incomplete = 1)",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(Some(PluginsReset {
-        asides,
-        salvaged: !emptied,
-        incomplete,
-        discarded: recorded_discarded(conn)?,
-    }))
-}
-
-/// The banner is on the page's screen: the resets are told, and the notice with its list of
-/// plugins left out is deleted in one transaction.
-pub(crate) fn acknowledge_resets(conn: &Connection) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM reset_notice", [])?;
-    tx.execute("DELETE FROM reset_discarded", [])?;
-    tx.commit()
 }
 
 /// Mark a plugin as having had its code dispatched at least once.
@@ -348,73 +109,6 @@ fn remove_rows(conn: &Connection, url: &str) -> rusqlite::Result<()> {
         "DELETE FROM plugin_storage WHERE namespace = ?1",
         params![url],
     )?;
-    tx.commit()
-}
-
-/// An installed plugin a store move carries: its url now, and the one under the new base.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StoreMove {
-    pub(crate) name: String,
-    pub(crate) from: String,
-    pub(crate) to: String,
-}
-
-/// The enabled plugins served under `from_base`, ASCII case aside (`tidaluna://` lowercases the
-/// url it carries). Leaves out a plugin whose new url is taken, and a disabled one: declining a
-/// move disables its plugins; the question is not asked again.
-pub(crate) fn pending_store_move(
-    conn: &Connection,
-    from_base: &str,
-    to_base: &str,
-) -> rusqlite::Result<Vec<StoreMove>> {
-    let (from_base, to_base) = (
-        from_base.trim_end_matches('/'),
-        to_base.trim_end_matches('/'),
-    );
-    let prefix = format!("{from_base}/");
-    let mut moves = Vec::new();
-    let mut stmt =
-        conn.prepare("SELECT url, name FROM plugins WHERE installed = 1 AND enabled = 1")?;
-    for row in stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
-        let (url, name) = row?;
-        let Some(rest) = url
-            .get(..prefix.len())
-            .filter(|head| head.eq_ignore_ascii_case(&prefix))
-            .map(|_| &url[prefix.len()..])
-        else {
-            continue;
-        };
-        let to = format!("{to_base}/{rest}");
-        let taken: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM plugins WHERE url = ?1)",
-            params![to],
-            |row| row.get(0),
-        )?;
-        if !taken {
-            moves.push(StoreMove {
-                name,
-                from: url,
-                to,
-            });
-        }
-    }
-    Ok(moves)
-}
-
-/// Moves each plugin with its storage, all or none: a url taken since `pending_store_move` fails
-/// the whole move rather than overwrite that plugin.
-pub(crate) fn apply_store_move(conn: &Connection, moves: &[StoreMove]) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    for m in moves {
-        tx.execute(
-            "UPDATE plugins SET url = ?2 WHERE url = ?1",
-            params![m.from, m.to],
-        )?;
-        tx.execute(
-            "UPDATE plugin_storage SET namespace = ?2 WHERE namespace = ?1",
-            params![m.from, m.to],
-        )?;
-    }
     tx.commit()
 }
 
