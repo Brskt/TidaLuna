@@ -1,23 +1,24 @@
 use rusqlite::Connection;
-use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{JoinHandle, ThreadId};
-use tokio::sync::oneshot;
 
 mod admission;
 mod open;
+mod queue;
+mod reading;
 mod sync;
 
 pub(crate) use admission::{Refusal, Ticket, UNWEIGHED};
 pub(crate) use open::{acknowledge_repairs, clear_working_files, pending_repairs};
+pub(crate) use queue::{QUEUE_CAPACITY, Setting};
+pub(crate) use reading::{QueueFull, Reading};
 pub(crate) use sync::{ROUTINE_SYNC, Stable, report_unclosed_run};
 
 use open::{OpenError, open_plugins};
+use queue::{Gate, Overflow};
+use reading::{IfAbandoned, Unadmitted, packaged};
 use sync::store_of;
 
 pub(crate) type BoxedFn = Box<dyn FnOnce(&mut Connection, &mut Connection) + Send + 'static>;
@@ -29,121 +30,6 @@ enum Msg {
     Wake,
     /// Close both connections once everything queued before it has run, then answer.
     Close(mpsc::SyncSender<()>),
-}
-
-/// Operations the actor's channel holds before a sender waits. It has room for every admitted
-/// operation, one write per setting, every permitted blocking call and the quit path's senders.
-/// The user's decided writes, bounded by their caller, take the room left over, then the overflow.
-pub(crate) const QUEUE_CAPACITY: usize = 1024;
-
-/// Blocking calls that may hold a place in the queue at once; one more waits for a permit, out of
-/// it. The callers it holds: the pass lock's holder (1), the UI thread (1), the boot (1), the
-/// launch check's lane (4), the manual update check (1) and an update's apply (1).
-const CALLS_AT_ONCE: usize = 9;
-
-/// Threads that may block on a full queue at quit without a permit: on an orderly quit, the
-/// `quit-flush` thread and the main thread. A forced one (repeated signal, watchdog, a refusal to
-/// start) adds a few more, which the margin absorbs; a sender over it only waits.
-const QUIT_SENDERS: usize = 2;
-
-const _: () =
-    assert!(admission::TOTAL_OPS + Setting::COUNT + CALLS_AT_ONCE + QUIT_SENDERS <= QUEUE_CAPACITY);
-
-/// A setting whose newest value is all that counts: [`DbActor::post_latest`] keeps at most one
-/// write per setting waiting.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Setting {
-    CloseToTray,
-    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
-    VolumeSync,
-    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
-    Asio,
-    UpdateAutoCheck,
-    PluginUpdateAtBoot,
-    UpdateChannel,
-    LogLevel,
-    Console,
-    Crossfade,
-    VideoCodec,
-    AudioCacheEnabled,
-    AudioCacheGb,
-    ReceiverAlwaysOn,
-    UpdateSkipVersion,
-    StoreRepairAck,
-    WindowState,
-    #[cfg(any(target_os = "windows", test))]
-    SyncedOutputs,
-    /// Stays last: it sizes [`Setting::COUNT`].
-    OutputLevel,
-}
-
-impl Setting {
-    const COUNT: usize = Self::OutputLevel as usize + 1;
-}
-
-/// Runs that did not fit in a full queue; the actor runs them before its next message. A write
-/// that must land neither waits nor is refused, and may overtake messages queued earlier, as a
-/// setting's newest value can.
-#[derive(Default)]
-struct Overflow {
-    runs: Mutex<Vec<BoxedFn>>,
-    /// Set when runs are pushed; the actor clears it on every message and locks only if it was set.
-    waiting: AtomicBool,
-}
-
-impl Overflow {
-    fn push(&self, run: BoxedFn) {
-        self.runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(run);
-        self.waiting.store(true, Ordering::Release);
-    }
-
-    fn drain(&self) -> Vec<BoxedFn> {
-        if !self.waiting.swap(false, Ordering::AcqRel) {
-            return Vec::new();
-        }
-        std::mem::take(&mut *self.runs.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-}
-
-/// The permits of [`CALLS_AT_ONCE`]: a blocking call takes one before it queues and gives it back
-/// once answered; a call past the budget waits here, not in the queue.
-struct Gate {
-    free: Mutex<usize>,
-    freed: Condvar,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Self {
-            free: Mutex::new(CALLS_AT_ONCE),
-            freed: Condvar::new(),
-        }
-    }
-}
-
-impl Gate {
-    /// The permit is created under the lock that decremented the count, leaving no window for an
-    /// unwind in between; dropping it restores the count, on unwind too.
-    fn acquire(&self) -> Permit<'_> {
-        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        while *free == 0 {
-            free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
-        }
-        *free -= 1;
-        Permit(self)
-    }
-}
-
-struct Permit<'a>(&'a Gate);
-
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.0.freed.notify_one();
-    }
 }
 
 #[derive(Default)]
@@ -159,99 +45,6 @@ impl Shared {
     fn latest(&self) -> MutexGuard<'_, [Option<BoxedFn>; Setting::COUNT]> {
         self.latest.lock().unwrap_or_else(|e| e.into_inner())
     }
-}
-
-/// Why an operation was not queued: refused at admission, or the queue had no room.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unadmitted {
-    Refused(Refusal),
-    QueueFull,
-}
-
-impl From<Refusal> for Unadmitted {
-    fn from(refusal: Refusal) -> Self {
-        Self::Refused(refusal)
-    }
-}
-
-impl From<QueueFull> for Unadmitted {
-    fn from(_: QueueFull) -> Self {
-        Self::QueueFull
-    }
-}
-
-impl std::fmt::Display for Unadmitted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Refused(refusal) => refusal.fmt(f),
-            Self::QueueFull => QueueFull.fmt(f),
-        }
-    }
-}
-
-/// The queue had no room for an operation already admitted; the operation is dropped and its
-/// ticket released.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct QueueFull;
-
-impl std::fmt::Display for QueueFull {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the database queue is full")
-    }
-}
-
-/// An admitted operation that never answered: the actor stopped, dropped it, or it panicked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Dropped;
-
-impl std::fmt::Display for Dropped {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the database dropped the operation")
-    }
-}
-
-/// The result of an admitted operation, ready once the actor has run it. Polling it again after
-/// completion panics, as the underlying oneshot receiver does.
-pub(crate) struct Reading<R>(oneshot::Receiver<R>);
-
-impl<R> Future for Reading<R> {
-    type Output = Result<R, Dropped>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().0)
-            .poll(cx)
-            .map_err(|_| Dropped)
-    }
-}
-
-/// What the actor does, on its turn, with an operation whose caller stopped awaiting.
-#[derive(Clone, Copy)]
-enum IfAbandoned {
-    /// A read: nobody is left to use it.
-    Skip,
-    /// A write: dropping it would lose it silently.
-    Run,
-}
-
-/// Wraps `f` for the actor to run, answering through the [`Reading`]. An admitted operation also
-/// moves in its ticket, which goes back when `f` has run, is skipped, or is dropped unrun.
-fn packaged<F, R>(ticket: Option<Ticket>, if_abandoned: IfAbandoned, f: F) -> (BoxedFn, Reading<R>)
-where
-    F: FnOnce(&mut Connection, &mut Connection) -> R + Send + 'static,
-    R: Send + 'static,
-{
-    let (tx, rx) = oneshot::channel();
-    let run: BoxedFn = Box::new(move |plugins, settings| {
-        if matches!(if_abandoned, IfAbandoned::Skip) && tx.is_closed() {
-            return;
-        }
-        let result = f(plugins, settings);
-        // Release the ticket before answering: the caller this wakes may admit the next operation
-        // at once.
-        drop(ticket);
-        let _ = tx.send(result);
-    });
-    (run, Reading(rx))
 }
 
 /// Handle to the database actor thread.
@@ -376,7 +169,7 @@ impl DbActor {
     /// Execute a closure on the database actor thread with both connections.
     ///
     /// Prefer [`call_plugins`] or [`call_settings`] for single-DB operations. Waits for one of
-    /// [`CALLS_AT_ONCE`] permits first. A caller a plugin can multiply uses an admitted operation
+    /// [`queue::CALLS_AT_ONCE`] permits first. A caller a plugin can multiply uses an admitted operation
     /// instead.
     ///
     /// # Panics
