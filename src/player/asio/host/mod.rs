@@ -20,9 +20,10 @@ use crate::player::packet_failure::PacketFailure;
 
 mod control;
 mod feeder;
+mod handle;
 
-pub(crate) use control::AsioHandle;
 pub(crate) use feeder::stream_reader_to_asio;
+pub(crate) use handle::AsioHandle;
 
 /// Stereo: TIDAL streams only stereo PCM, and ASIO4ALL exposes 2 output channels.
 const CHANNELS: usize = 2;
