@@ -1,16 +1,20 @@
 mod budget;
+mod file;
 mod line;
+mod panics;
 
 pub(crate) use line::{LINE_MAX, is_invisible_or_bidi};
+pub(crate) use panics::install_panic_log;
 
-use budget::{ERR_BURST, ErrBudget, PROCESS_START, budget_now_ms, err_budget};
+use budget::{ERR_BURST, ErrBudget, budget_now_ms, err_budget};
+use file::{adopt_leftover, open_console_log, sink_dir};
 use line::compose_line;
+use panics::{flush_panics, keep_for_panics, release_pending_panics, take_pending_panics};
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
-use time::{OffsetDateTime, UtcOffset};
+use std::sync::{LazyLock, Mutex};
+use time::OffsetDateTime;
 
 /// Maximum supported log level; values are clamped to `0..=MAX_LOG_LEVEL`.
 pub(crate) const MAX_LOG_LEVEL: u8 = 3;
@@ -85,33 +89,6 @@ fn ensure_file_sink() {
     }
 }
 
-fn open_console_log(dir: &Path) -> Option<File> {
-    // Create the data dir first: on a fresh profile this runs before main's own
-    // create_dir_all, and OpenOptions won't create missing parents.
-    let _ = std::fs::create_dir_all(dir);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("console.log"))
-        .ok()
-}
-
-#[cfg(not(test))]
-fn sink_dir() -> Option<&'static Path> {
-    crate::state::data_dir()
-}
-
-/// No file under test: a `verr!` a test provokes is read through `take_lines`, which a
-/// `console.log` shared by every test of the process would only duplicate. The panic hook's tests
-/// run in a child process of their own, whose parent names the directory to read back.
-#[cfg(test)]
-fn sink_dir() -> Option<&'static Path> {
-    static CHILD: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    CHILD
-        .get_or_init(|| std::env::var_os(tests::CHILD_DIR).map(Into::into))
-        .as_deref()
-}
-
 #[cfg(test)]
 thread_local! {
     static TEST_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -135,16 +112,6 @@ pub(crate) fn adopt_session_log(_lock: &crate::platform::app_lock::AppLock) {
     );
     adopt_leftover(&crate::state::cache_data_dir(), &mut guard);
     release_pending_panics(sink_dir(), &mut guard);
-}
-
-/// Rotates unless this process already holds a handle on the file: an empty slot proves it holds
-/// none. The slot stays held across the rename, and a `verr!` on another thread cannot open the
-/// file midway.
-fn adopt_leftover(dir: &Path, sink: &mut Option<File>) {
-    if sink.is_some() {
-        return;
-    }
-    rotate_console_log(dir);
 }
 
 #[inline]
@@ -270,187 +237,6 @@ impl Write for CapturedStderr {
     }
 }
 
-/// Panics kept before the session log exists, and how many more were turned away.
-struct PendingPanics {
-    lines: Vec<String>,
-    dropped: u32,
-}
-
-impl PendingPanics {
-    fn keep(&mut self, line: String) {
-        if self.lines.len() < PANIC_PENDING_MAX {
-            self.lines.push(line);
-        } else {
-            self.dropped = self.dropped.saturating_add(1);
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.dropped == 0
-    }
-}
-
-const PANIC_PENDING_MAX: usize = 16;
-const PANIC_TEXT_MAX: usize = 2048;
-
-/// The panics' own budget, same rule and burst as `verr!`'s; `err_budget` reads and writes only
-/// the pair it is given, keeping a flood of one kind from spending the other's.
-static PANIC_STATE: AtomicU64 = AtomicU64::new(ERR_BURST as u64);
-static PANIC_MISSED: AtomicU32 = AtomicU32::new(0);
-
-/// `Some` until the sink first opens, `adopt_session_log` included: writing earlier would open
-/// the file the rotation needs untouched. The hook takes this lock and nothing under it may
-/// panic; nothing does (a push into reserved room, a counter, a `take`).
-static PENDING_PANICS: Mutex<Option<PendingPanics>> = Mutex::new(Some(PendingPanics {
-    lines: Vec::new(),
-    dropped: 0,
-}));
-
-/// A second handle on `console.log`, written with no lock. The hook runs before the unwind frees
-/// anything; a thread panicking inside `FILE_SINK`'s guard would wait on itself.
-static PANIC_FILE: OnceLock<File> = OnceLock::new();
-
-/// Called once the file is open for good: the sink never reopens it, and `try_clone` shares
-/// its offset and append mode.
-fn keep_for_panics(file: &File) {
-    if let Ok(clone) = file.try_clone() {
-        let _ = PANIC_FILE.set(clone);
-    }
-}
-
-fn take_pending_panics() -> Option<PendingPanics> {
-    PENDING_PANICS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-}
-
-fn flush_panics(file: &mut File, waiting: PendingPanics) {
-    for line in &waiting.lines {
-        let _ = file.write_all(line.as_bytes());
-    }
-    if waiting.dropped > 0 {
-        let note = compose_line(
-            hook_time(),
-            format_args!(
-                "[LOG]    {} panic lines were not kept before the log opened",
-                waiting.dropped
-            ),
-        );
-        let _ = file.write_all(note.as_bytes());
-    }
-}
-
-/// Ends the wait once `adopt_session_log` has rotated; opens the sink only if a panic is owed.
-fn release_pending_panics(dir: Option<&Path>, sink: &mut Option<File>) {
-    let Some(waiting) = take_pending_panics().filter(|waiting| !waiting.is_empty()) else {
-        return;
-    };
-    if sink.is_none()
-        && let Some(dir) = dir
-    {
-        *sink = open_console_log(dir);
-    }
-    if let Some(file) = sink.as_mut() {
-        flush_panics(file, waiting);
-        keep_for_panics(file);
-    }
-}
-
-/// The clock as the hook can read it: no step panics, and the epoch stands in when the system
-/// clock is out of the `time` crate's range.
-fn hook_time() -> OffsetDateTime {
-    let utc = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i128::try_from(elapsed.as_nanos()).ok())
-        .and_then(|nanos| OffsetDateTime::from_unix_timestamp_nanos(nanos).ok())
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    UtcOffset::local_offset_at(utc)
-        .ok()
-        .and_then(|offset| utc.checked_to_offset(offset))
-        .unwrap_or(utc)
-}
-
-/// Where a panic's line goes, from whatever thread panicked, holding whatever it held.
-fn record_panic_line(line: String) {
-    if let Some(mut file) = PANIC_FILE.get() {
-        let _ = file.write_all(line.as_bytes());
-        return;
-    }
-    {
-        let mut pending = PENDING_PANICS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(waiting) = pending.as_mut() {
-            waiting.keep(line);
-            return;
-        }
-    }
-    // Rotated, and nothing has opened the sink since: level 0 with no failure yet.
-    if let Some(dir) = sink_dir()
-        && let Some(file) = open_console_log(dir)
-    {
-        let mut handle = &file;
-        let _ = handle.write_all(line.as_bytes());
-        let _ = PANIC_FILE.set(file);
-    }
-}
-
-/// The line `console.log` gets for a panic, under the panics' own budget. Nothing in here may
-/// panic: a panic inside the hook aborts the process, `catch_unwind` or not.
-fn log_panic(info: &std::panic::PanicHookInfo<'_>) {
-    let missed = match err_budget(budget_now_ms(), &PANIC_STATE, &PANIC_MISSED) {
-        ErrBudget::Drop => return,
-        ErrBudget::Write => 0,
-        ErrBudget::WroteAfterMissing(missed) => missed,
-    };
-    let now = hook_time();
-    if missed > 0 {
-        record_panic_line(compose_line(
-            now,
-            format_args!(
-                "[LOG]    {missed} panic lines went unwritten while their budget was spent"
-            ),
-        ));
-    }
-    // Cut first, bounding what the hook allocates. The scrub of a prefix keeps every cut it would
-    // make on the whole: no query outlives it.
-    let message = crate::util::truncate_str(
-        crate::platform::refusal::panic_message(info.payload()),
-        PANIC_TEXT_MAX,
-    );
-    let message = crate::util::redact_urls_in(message);
-    let (file, line) = info
-        .location()
-        .map_or(("an unknown location", 0), |at| (at.file(), at.line()));
-    // Panics only once the thread's data is destroyed, from a TLS destructor, which aborts anyway.
-    let thread = std::thread::current();
-    record_panic_line(compose_line(
-        now,
-        format_args!(
-            "[PANIC]  thread '{}' panicked at {file}:{line}: {message}",
-            thread.name().unwrap_or("<unnamed>")
-        ),
-    ));
-}
-
-/// Makes every panic of the process, on any thread, a line of `console.log` before the previous
-/// hook runs.
-pub(crate) fn install_panic_log() {
-    LazyLock::force(&PROCESS_START);
-    if let Some(waiting) = PENDING_PANICS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-    {
-        waiting.lines.reserve_exact(PANIC_PENDING_MAX);
-    }
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        log_panic(info);
-        previous(info);
-    }));
-}
-
 #[macro_export]
 macro_rules! vprintln {
     ($($arg:tt)*) => {
@@ -483,80 +269,6 @@ macro_rules! verr {
 /// Effective level = the louder of the `LOGS` env floor and the persisted setting.
 pub(crate) fn effective_level(env: u8, setting: u8) -> u8 {
     env.max(setting)
-}
-
-/// Archive filename for a rotated session log, e.g.
-/// `console-2026-06-07_14-30-05-000.log`. Millisecond precision keeps two
-/// same-second rotations from colliding (the `rename` would overwrite) while the
-/// fixed-width fields keep lexicographic order == chronological for `prune_logs`.
-fn archive_name(ts: OffsetDateTime) -> String {
-    format!(
-        "console-{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{:03}.log",
-        ts.year(),
-        u8::from(ts.month()),
-        ts.day(),
-        ts.hour(),
-        ts.minute(),
-        ts.second(),
-        ts.millisecond(),
-    )
-}
-
-/// Keep only the `keep` newest `console-*.log` archives in `dir`; delete the rest.
-/// Names embed a `YYYY-MM-DD_HH-MM-SS` stamp; lexicographic order == chronological.
-fn prune_logs(dir: &Path, keep: usize) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("console-") && n.ends_with(".log"))
-        })
-        .collect();
-    files.sort();
-    if files.len() > keep {
-        for old in &files[..files.len() - keep] {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-}
-
-/// Best-effort local offset; falls back to UTC (mirrors `print_log`'s guard,
-/// since `current_local_offset` can fail off the main thread).
-fn local_offset() -> UtcOffset {
-    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
-}
-
-/// Archive a leftover `console.log` into `<data_dir>/logs/` named by its
-/// last-modified time, then prune to the 20 most recent. `console.log` always
-/// means "this session"; `logs/` holds past sessions.
-///
-/// Reached only through `adopt_session_log`, which owns both preconditions: that the launch is
-/// past the guard (the lock held or not), and that nothing here holds the file yet. Unconditional
-/// from there, archiving a leftover even when this session keeps logging off.
-fn rotate_console_log(data_dir: &Path) {
-    let current = data_dir.join("console.log");
-    let Ok(meta) = std::fs::metadata(&current) else {
-        return; // nothing to rotate
-    };
-    let ts = meta
-        .modified()
-        .ok()
-        .map(|m| OffsetDateTime::from(m).to_offset(local_offset()))
-        .unwrap_or_else(|| {
-            OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc())
-        });
-
-    let logs_dir = data_dir.join("logs");
-    if std::fs::create_dir_all(&logs_dir).is_err() {
-        return;
-    }
-    let _ = std::fs::rename(&current, logs_dir.join(archive_name(ts)));
-    prune_logs(&logs_dir, 20);
 }
 
 #[cfg(test)]
