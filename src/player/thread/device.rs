@@ -513,26 +513,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             mode == OutputMode::Shared && !self.is_asio_mode && !self.is_exclusive_mode;
         #[cfg(target_os = "macos")]
         let shared_reassert = mode == OutputMode::Shared;
-        // No-op only if the request resolves to the open device, whatever its
-        // follow-class (see output_is_default). Fast-path id == the open name to
-        // skip the resolve.
-        let requested_is_default = super::output::is_default_selector(&id);
-        if shared_reassert
-            && self.has_track
-            && self.cpal_stream.is_some()
-            && self.current_output_name.is_some()
-            && (self.current_output_name.as_deref() == Some(id.as_str())
-                || self.outputs.resolved_name(&id).as_deref()
-                    == self.current_output_name.as_deref())
-        {
-            // Same physical device: no rebuild, even across an id-class flip. A System
-            // Default pick sends "auto" for the device already open when that device is
-            // the OS default, and picking it back by name flips the class again; gating
-            // on `requested_is_default == output_is_default` would force a rebuild that
-            // raced effective_position() to a stale zero and restarted the track. Adopt the
-            // new id AND its follow-class, keeping a later default-device change handled.
+        // A stream open on the default follows it: its name says only where it started, and a pick of
+        // that device by name has to pin it there.
+        let already_there = match (
+            super::output::is_default_selector(&id),
+            self.output_is_default,
+        ) {
+            (true, true) => true,
+            (false, false) => self.current_output_name.as_deref() == Some(id.as_str()),
+            _ => false,
+        };
+        if shared_reassert && self.has_track && self.cpal_stream.is_some() && already_there {
             self.current_device_id = Some(id);
-            self.output_is_default = requested_is_default;
             return;
         }
         #[cfg(not(target_os = "macos"))]

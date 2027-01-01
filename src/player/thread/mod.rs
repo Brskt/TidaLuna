@@ -253,8 +253,7 @@ pub(super) struct PlayerThread<F> {
     allow_startup_auto_resume: bool,
     // Device
     current_device_id: Option<String>,
-    // Concrete name of the open shared output: the shared re-assert guard
-    // compares physical identity, not the raw id the load path never stores.
+    // Name of the output the shared stream opened on. A stream on the default may have moved off it.
     current_output_name: Option<String>,
     // Is the requested output, found or not, a default selector ("auto"/"default"/none)?
     // On Windows it follows the OS default; a named output is pinned.

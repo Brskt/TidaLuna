@@ -196,8 +196,9 @@ impl Outputs {
         .map(OutputDevice::Cpal)
     }
 
-    // Concrete name a request id resolves to: the guard compares physical
-    // identity, not the raw (aliasable) request string.
+    /// The name of the output a request id opens. Under a Linux sound server the default answers
+    /// `default`, never the output behind it.
+    #[cfg(not(target_os = "macos"))]
     pub(in crate::player::thread) fn resolved_name(&mut self, device_id: &str) -> Option<String> {
         output_device_name(&self.resolve(Some(device_id))?)
     }
