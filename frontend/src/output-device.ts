@@ -30,7 +30,7 @@ export function selectDevice(id: string, mode: DeviceMode): void {
 }
 
 // The module id the Rust filter captures the SDK's `output-devices-*` chunk under
-// (`module_capture.rs`): its one export is the `outputDevices` singleton the SDK decides from.
+// (`module_capture/mod.rs`): its one export is the `outputDevices` singleton the SDK decides from.
 export const SDK_OUTPUT_DEVICES = "@tidal-music/player/output-devices";
 
 let warnedUncaptured = false;

@@ -1,5 +1,6 @@
-//! Tests for `src/ui/module_capture.rs`, attached to it by `#[path]`.
+//! Tests for `src/ui/module_capture/mod.rs`, attached to it by `#[path]`.
 
+use super::fixture::{PLAYER_RESTORE, VOLUME_RESTORE, parses};
 use super::*;
 
 #[test]
@@ -132,32 +133,6 @@ fn a_chunk_the_parser_recovers_from_with_diagnostics_is_left_unchanged() {
 }
 
 #[test]
-fn tags_the_create_root_assignment() {
-    // The shape of the module that assigns createRoot: one assignment onto a CJS exports
-    // object, every other mention of the name being a call.
-    let src =
-        "var ek=t();e.createRoot=function(e,t){return 1};window.__reactRoot??=ek.createRoot(Z9);";
-    let out = tag_create_root(src);
-    assert!(out.contains("e.createRoot=globalThis.__lunaCreateRoot=function(e,t){"));
-    // Exactly one tag lands: the calls are left alone.
-    assert_eq!(out.matches("__lunaCreateRoot").count(), 1);
-    assert!(out.contains("ek.createRoot(Z9)"));
-}
-
-#[test]
-fn tag_skips_calls_comparisons_and_longer_names() {
-    for src in [
-        "ek.createRoot(container);",
-        "if(m.createRoot==null){}",
-        "if(m.createRoot===f){}",
-        "x.createRootContainer=1;",
-        "console.log(1);",
-    ] {
-        assert_eq!(tag_create_root(src), src, "must not tag: {src}");
-    }
-}
-
-#[test]
 fn captures_the_player_sdk_device_state() {
     // TIDAL's chunk as captured: one class instance with private fields,
     // exported through a specifier.
@@ -207,17 +182,6 @@ fn tap_leaves_lookalikes_untouched() {
     }
 }
 
-// TIDAL's saved-volume restore and the saga beside it, verbatim from the shipped bundle
-// (index-QBitWpxd.js).
-const VOLUME_RESTORE: &str = "function*JDe(){yield L(`BOOTSTRAP_DONE`);let e=yield z(Hd);\
-if(!e)return;let t=yield H(fp),n=yield H(em),r=yield H(hm);t!==e.mute&&(yield U(yi())),\
-n!==e.volume&&(yield U(Ai({volume:e.volume}))),r!==e.volumeUnmute&&(yield U(ca({volume:\
-e.volumeUnmute})))}";
-const PLAYER_RESTORE: &str = "function*YDe(){yield L(`BOOTSTRAP_DONE`);let e=yield z(wf);\
-if(!e||(yield H(Fg)))return;let t=yield H(Ah);if(t?.productId!==e.mediaId||t.productType!==\
-e.mediaType)return;let n=nD()-e.setTime;e.mediaTimestamp>=0&&(yield z(D6,t,{assetPosition:\
-e.mediaTimestamp,autoplay:e.currentlyPlaying&&n<15e3}))}";
-
 #[test]
 fn routes_the_saved_volume_read_and_nothing_else() {
     let src = format!("{PLAYER_RESTORE}{VOLUME_RESTORE}function*XDe(){{}}");
@@ -257,14 +221,6 @@ timeout1:Vn(1e3),transition:F(Vo)});if(e){yield j(To(`STALLED`)),yield F(Fat);le
 yield Pn({error:F(ul),playing:F(K5),timeout2:Vn(1e3)});e&&(yield j(To(`STALLED`)))}}";
 const AFTER_WATCHDOG: &str = "function*q5(e,t={autoplay:!1}){}";
 const STOP_TYPE: &str = "var os=A(`playbackControls/STOP`);";
-
-/// Parses as a module, as the page's chunks do: an unbalancing splice fails here, not in the page.
-fn parses(js: &str) -> bool {
-    let allocator = oxc::allocator::Allocator::default();
-    let source_type = oxc::span::SourceType::from_path(Path::new("chunk.mjs")).unwrap();
-    let parsed = oxc::parser::Parser::new(&allocator, js, source_type).parse();
-    !parsed.fatal_error && parsed.diagnostics.is_empty()
-}
 
 #[test]
 fn a_stop_ends_the_stall_watchdog_in_every_build() {
@@ -320,72 +276,6 @@ fn a_watchdog_signal_with_no_watchdog_behind_is_reported_inert() {
     assert_eq!(out.inert, [ChunkRewrite::EndStallWatchdog]);
     // Without the stop type a watchdog has no stop to take: no rewrite is called for.
     assert!(rewrite_chunk(WATCHDOG).is_none());
-}
-
-// The player SDK's `ConnectionHandler.enable`, verbatim from TIDAL's vendor chunk
-// (vendor-8EKYkJn3.js), and the method beside it.
-const SDK_CONNECTION: &str = "var e9=class{static#t;static#i;static#r;static#o(){}static#s(){}static disable(){this.#t&&=!1}static enable(){this.#t||=(this.#i=()=>this.#s(),\
-this.#r=()=>this.#o(),window.addEventListener(`offline`,this.#r,!1),\
-window.addEventListener(`online`,this.#i,!1),!0)}};var api={setNext:()=>1,startNativePlayer:()=>2};export{api};";
-
-#[test]
-fn the_sdk_never_listens_for_the_network() {
-    let out = rewrite_chunk(SDK_CONNECTION).expect("the player SDK's chunk");
-    assert!(out.inert.is_empty(), "{:?}", out.inert);
-    assert!(
-        out.js
-            .contains("static disable(){this.#t&&=!1}static enable(){}};var api=")
-    );
-}
-
-// Shaka's device constructor and its MediaSource test, verbatim from TIDAL's vendor chunk
-// (vendor-DHZY3U3e.js).
-const SHAKA_HT: &str = "function VT(){this.j=new ye(function(){for(var e=navigator.userAgent.toLowerCase(),\
-t=y([{type:`VR`,Vh:/oculus|quest/},{type:`TV`,Vh:/smart[ _]?tv|android ?tv/},{type:`MOBILE`,\
-Vh:/iphone|ipad|ipod|android/}]),n=t.next();!n.done;n=t.next())if(n=n.value,n.Vh.test(e))\
-return n.type;if(e=navigator.userAgentData,t=e?.platform?.toLowerCase()||``,e){if(e.mobile)\
-return`MOBILE`;if(t.includes(`android`))return`TV`}return`DESKTOP`}),this.l=new ye(function(){\
-var e=navigator.userAgent;return navigator.vendor.includes(`Apple`)&&(e.includes(`Version/`)||\
-e.includes(`OS/`))?`WEBKIT`:e.includes(`Edge/`)?`EDGE`:e.includes(`Chrome/`)?`CHROMIUM`:\
-e.includes(`Firefox/`)?`GECKO`:`UNKNOWN`})}function HT(){var t=e.ManagedMediaSource||\
-e.MediaSource;return!!(t&&t.isTypeSupported)}r=VT.prototype,\
-r.hc=function(){return!!navigator.mediaCapabilities}";
-
-#[test]
-fn shaka_reads_no_media_source_after_the_rewrite() {
-    // The blinding keys on names, not on the minifier's: the same test under other identifiers.
-    let renamed = SHAKA_HT.replacen(
-        "function HT(){var t=e.ManagedMediaSource||e.MediaSource;return!!(t&&t.isTypeSupported)}",
-        "function Qx(){var a=n.ManagedMediaSource||n.MediaSource;return!!(a&&a.isTypeSupported)}",
-        1,
-    );
-    for (src, name) in [(SHAKA_HT, "HT"), (renamed.as_str(), "Qx")] {
-        let out = blind_shaka(src);
-        assert!(
-            out.contains(&format!("function {name}(){{return!1}}r=VT.prototype")),
-            "{name}"
-        );
-        assert!(
-            out.ends_with("\n;globalThis.__lunaShakaBlind=!0;"),
-            "{name}"
-        );
-        assert!(parses(&out), "{name}");
-    }
-}
-
-const GATE_BODY: &str =
-    "(){var t=e.ManagedMediaSource||e.MediaSource;return!!(t&&t.isTypeSupported)}";
-
-/// Every gate is blinded before the flag claims Shaka is, named or not: one left reading
-/// MediaSource would build MSE on audio once the shim installs.
-#[test]
-fn every_gate_of_a_chunk_is_blinded_under_one_flag() {
-    let src = format!("function HT{GATE_BODY}var x=function{GATE_BODY};");
-    let out = blind_shaka(&src);
-    assert_eq!(out.matches("(){return!1}").count(), 2, "{out}");
-    assert!(!out.contains("ManagedMediaSource"), "{out}");
-    assert_eq!(out.matches("__lunaShakaBlind=!0").count(), 1, "{out}");
-    assert!(parses(&out));
 }
 
 // What the filter does to each kind of chunk, through the one call it makes.

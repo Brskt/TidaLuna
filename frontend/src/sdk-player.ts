@@ -1,10 +1,10 @@
 // The player SDK's API and session singleton, captured by the Rust filter from the instance TIDAL
-// runs on (`module_capture.rs`) and found by shape. The API unloads the native player's preload
+// runs on (`module_capture/mod.rs`) and found by shape. The API unloads the native player's preload
 // without TIDAL's `Bat` saga, whose `put(PRELOAD_SUCCESS)` also releases the fallback `Wat` keeps.
 
 export type SdkPlayer = { setNext(product?: unknown): Promise<unknown> };
 
-// The module id the Rust filter captures it under (`SDK_PLAYER_API`, `module_capture.rs`).
+// The module id the Rust filter captures it under (`SDK_PLAYER_API`, `module_capture/mod.rs`).
 export const SDK_PLAYER_API = "@tidal-music/player";
 
 const isSdkPlayer = (o: unknown): o is SdkPlayer => {

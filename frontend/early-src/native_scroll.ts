@@ -1,4 +1,4 @@
-// Page side of the OverlayScrollbars rewrite (module_capture.rs `native_scroll`): the stub comes
+// Page side of the OverlayScrollbars rewrite (module_capture/react.rs `native_scroll`): the stub comes
 // from upstream's nativeScrollbars.ts, pinned here before any chunk or plugin can take the slot.
 import "../render/src/nativeScrollbars";
 

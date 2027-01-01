@@ -26,6 +26,17 @@ use crate::ui::buffering_filter::{FilterOutcome, force_identity_encoding, new_bu
 use crate::ui::nav::RequestUrl;
 use crate::ui::token_filter::userfree_to_string;
 
+mod cursor;
+mod player;
+mod react;
+
+use cursor::{Cursor, ident_end, ident_start, is_ident_byte};
+use player::{blind_shaka, disarm_sdk_reload};
+use react::{
+    DND_RECONNECT, DND_SOURCE, IO_ONCE, IO_VISIBILITY, OS_CONTENTS, OS_VALID, native_scroll,
+    once_in_view, settle_drag_source, tag_create_root,
+};
+
 /// File name of a TIDAL `/assets/*.js` chunk, or `None` for any other URL.
 fn asset_name(url: &RequestUrl) -> Option<&str> {
     let parsed = url.parsed()?;
@@ -49,8 +60,11 @@ pub(crate) fn is_tidal_chunk(url: &RequestUrl) -> bool {
 /// keep the shape their fetching binary gave them. A change drops the worker (`worker_cache`
 /// before CEF, `cache_heal.js` after); any edit to the sources below moves it, comments included.
 pub(crate) const REWRITE_EPOCH: u64 = fnv1a64(&[
-    include_str!("module_capture.rs"),
-    include_str!("csp_filter.rs"),
+    include_str!("mod.rs"),
+    include_str!("cursor.rs"),
+    include_str!("player.rs"),
+    include_str!("react.rs"),
+    include_str!("../csp_filter.rs"),
 ]);
 
 /// The epoch as both sides store it in localStorage: Rust before CEF starts, `cache_heal.js` after.
@@ -269,68 +283,6 @@ fn export_default_name(kind: &ExportDefaultDeclarationKind) -> Option<String> {
     }
 }
 
-/// Bind TIDAL's own `createRoot` to a global by tagging the assignment that
-/// defines it: `X.createRoot=` becomes `X.createRoot=globalThis.__lunaCreateRoot=`.
-/// Evaluating the module then leaves the host's root factory reachable whichever chunk the
-/// bundler put it in: `render/src/modules.ts` completes a captured react-dom that lacks
-/// `createRoot` from it, and `cache_heal.js` reads it as the sign that root factory ran. Only the
-/// first assignment is tagged; the other mentions of the name are calls. Returns
-/// `js` unchanged when the pattern is absent (a chunk that merely carries the
-/// signal costs nothing).
-pub(crate) fn tag_create_root(js: &str) -> String {
-    const NEEDLE: &str = ".createRoot";
-    const TAG: &str = "globalThis.__lunaCreateRoot=";
-    let bytes = js.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = js[from..].find(NEEDLE) {
-        let start = from + rel;
-        from = start + NEEDLE.len();
-        // A property of an identifier, not the tail of some longer name.
-        let is_property = bytes[..start]
-            .last()
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
-        if !is_property {
-            continue;
-        }
-        // An assignment, not a call or a comparison: one `=` with no `=` after it.
-        let mut eq = from;
-        while bytes.get(eq).is_some_and(u8::is_ascii_whitespace) {
-            eq += 1;
-        }
-        if bytes.get(eq) != Some(&b'=') || bytes.get(eq + 1) == Some(&b'=') {
-            continue;
-        }
-        let mut out = String::with_capacity(js.len() + TAG.len());
-        out.push_str(&js[..=eq]);
-        out.push_str(TAG);
-        out.push_str(&js[eq + 1..]);
-        return out;
-    }
-    js.to_string()
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-/// Start of the identifier ending at `end` (`end` itself when there is none).
-fn ident_start(bytes: &[u8], end: usize) -> usize {
-    let mut start = end;
-    while start > 0 && is_ident_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-    start
-}
-
-/// End of the identifier starting at `start` (`start` itself when there is none).
-fn ident_end(bytes: &[u8], start: usize) -> usize {
-    let mut end = start;
-    while end < bytes.len() && is_ident_byte(bytes[end]) {
-        end += 1;
-    }
-    end
-}
-
 /// The two halves of redux-saga's PUT runner `tap_saga_put` keys on, the signal for it as well.
 const SAGA_PUT: &str = ".put:";
 const SAGA_DISPATCH: &str = ".dispatch)(";
@@ -472,48 +424,6 @@ pub(crate) fn route_volume_restore(js: &str) -> String {
 const STOP_ACTION: &str = "playbackControls/STOP";
 const STALL_STATE: &str = "STALLED";
 
-/// Walks a saga's text left to right, each step consuming what it names or failing the match.
-struct Cursor<'a> {
-    js: &'a str,
-    at: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn lit(&mut self, s: &str) -> Option<()> {
-        self.js[self.at..]
-            .starts_with(s)
-            .then(|| self.at += s.len())
-    }
-
-    fn ident(&mut self) -> Option<&'a str> {
-        let end = ident_end(self.js.as_bytes(), self.at);
-        (end > self.at).then(|| {
-            let id = &self.js[self.at..end];
-            self.at = end;
-            id
-        })
-    }
-
-    /// The identifier captured earlier, not the head of a longer one.
-    fn same(&mut self, id: &str) -> Option<()> {
-        self.lit(id)?;
-        let next = self.js.as_bytes().get(self.at);
-        (!next.is_some_and(|b| is_ident_byte(*b))).then_some(())
-    }
-
-    /// The quote the minifier chose, then the same one closing `text`.
-    fn quoted(&mut self, text: &str) -> Option<&'a str> {
-        let quote = self.js.get(self.at..self.at + 1)?;
-        if !matches!(quote, "`" | "\"" | "'") {
-            return None;
-        }
-        self.lit(quote)?;
-        self.lit(text)?;
-        self.lit(quote)?;
-        Some(quote)
-    }
-}
-
 /// End TIDAL's one second stall watchdog on a STOP, and on the error or PLAYING it ignores while
 /// parked on the next IDLE: released later, it paints a spinner nothing clears.
 ///
@@ -604,252 +514,6 @@ pub(crate) fn end_stall_watchdog(js: &str) -> String {
         return out;
     }
     js.to_string()
-}
-
-/// The head of the one `enable` in TIDAL's chunks that sets a private flag: the SDK's
-/// `ConnectionHandler`.
-const SDK_ENABLE: &str = "static enable(){this.#";
-
-/// Empties that `enable`. Listening, the SDK reloads a track that is not playing when the browser
-/// comes back online: the reload ends the play session first, which on the last entry of the queue
-/// pauses or starts the autoplay mix, and never plays the new one.
-pub(crate) fn disarm_sdk_reload(js: &str) -> String {
-    let Some(start) = js.find(SDK_ENABLE) else {
-        return js.to_string();
-    };
-    let mut c = Cursor {
-        js,
-        at: start + SDK_ENABLE.len(),
-    };
-    let matched = (|| {
-        c.ident()?;
-        c.lit("||=(this.#")?;
-        let online = c.ident()?;
-        c.lit("=()=>this.#")?;
-        c.ident()?;
-        c.lit("(),this.#")?;
-        let offline = c.ident()?;
-        c.lit("=()=>this.#")?;
-        c.ident()?;
-        c.lit("(),window.addEventListener(")?;
-        c.quoted("offline")?;
-        c.lit(",this.#")?;
-        c.same(offline)?;
-        c.lit(",!1),window.addEventListener(")?;
-        c.quoted("online")?;
-        c.lit(",this.#")?;
-        c.same(online)?;
-        c.lit(",!1),!0)}")
-    })();
-    match matched {
-        Some(()) => format!("{}static enable(){{}}{}", &js[..start], &js[c.at..]),
-        None => js.to_string(),
-    }
-}
-
-/// Shaka stays in `src=` mode even once the clips install a MediaSource, keeping audio on our
-/// `src` setter. Every gate keeps its head and loses its body, valid wherever a function stands;
-/// `globalThis.__lunaShakaBlind`, set at the chunk's end, says the rewrite ran. Unchanged on no match.
-pub(crate) fn blind_shaka(js: &str) -> String {
-    let mut out = String::new();
-    let mut copied = 0;
-    let mut from = 0;
-    while let Some(rel) = js[from..].find("function") {
-        let start = from + rel;
-        from = start + "function".len();
-        // The tail of a longer identifier, a method named `xfunction` for one, is no gate.
-        if start > 0 && is_ident_byte(js.as_bytes()[start - 1]) {
-            continue;
-        }
-        let mut c = Cursor { js, at: from };
-        let Some(body) = (|| {
-            // A gate in expression position may go unnamed.
-            if c.lit(" ").is_some() {
-                c.ident()?;
-            }
-            c.lit("(){")?;
-            let body = c.at;
-            c.lit("var ")?;
-            let t = c.ident()?;
-            c.lit("=")?;
-            let g = c.ident()?;
-            c.lit(".ManagedMediaSource||")?;
-            c.same(g)?;
-            c.lit(".MediaSource;return!!(")?;
-            c.same(t)?;
-            c.lit("&&")?;
-            c.same(t)?;
-            c.lit(".isTypeSupported)}")?;
-            Some(body)
-        })() else {
-            continue;
-        };
-        out.push_str(&js[copied..body]);
-        out.push_str("return!1}");
-        copied = c.at;
-        from = c.at;
-    }
-    if copied == 0 {
-        return js.to_string();
-    }
-    out.push_str(&js[copied..]);
-    out.push_str("\n;globalThis.__lunaShakaBlind=!0;");
-    out
-}
-
-/// Library-only signals of the rewrites below (overlayscrollbars-react, react-dnd,
-/// react-intersection-observer): TIDAL's own `<main data-overlayscrollbars-initialize>` has no hook.
-const OS_CONTENTS: &str = "data-overlayscrollbars-contents";
-const OS_VALID: &str = ".valid(";
-const DND_SOURCE: &str = "dragSource:(";
-const DND_RECONNECT: &str = "this.reconnectDragSource()";
-const IO_VISIBILITY: &str = "trackVisibility:";
-const IO_ONCE: &str = "triggerOnce:";
-
-/// The slot `frontend/early-src/native_scroll.ts` pins, and the one the rewritten call reads.
-const NATIVE_SCROLL_SLOT: &str = "globalThis.__lunaNativeScroll";
-
-/// overlayscrollbars-react's init `let t=o.current;if(V.valid(t))return;let ..,u=()=>o.current=V(e,r,a);`:
-/// the minifier renames the locals, not `.current;if(` or `.valid(`. Only the `V(` factory call moves
-/// to the slot (`V` when it is absent). Every match; `js` comes back unchanged on none.
-pub(crate) fn native_scroll(js: &str) -> String {
-    const HEAD: &str = "=>{let ";
-    const INIT_REACH: usize = 160;
-    let mut out = String::new();
-    let mut copied = 0;
-    let mut from = 0;
-    while let Some(rel) = js[from..].find(HEAD) {
-        from += rel + HEAD.len();
-        let mut c = Cursor { js, at: from };
-        let Some((factory_at, factory)) = (|| {
-            let current = c.ident()?;
-            c.lit("=")?;
-            let holder = c.ident()?;
-            c.lit(".current;if(")?;
-            let factory = c.ident()?;
-            c.lit(".valid(")?;
-            c.same(current)?;
-            c.lit("))return;let ")?;
-            let init = format!("=()=>{holder}.current={factory}(");
-            let rest = &js[c.at..];
-            let statement = &rest[..rest.find(';').unwrap_or(rest.len())];
-            let at = statement.find(&init).filter(|at| *at <= INIT_REACH)?;
-            Some((c.at + at + init.len() - 1 - factory.len(), factory))
-        })() else {
-            continue;
-        };
-        out.push_str(&js[copied..factory_at]);
-        out.push_str(&format!("({NATIVE_SCROLL_SLOT}||{factory})"));
-        copied = factory_at + factory.len();
-        from = copied;
-    }
-    if copied == 0 {
-        return js.to_string();
-    }
-    out.push_str(&js[copied..]);
-    out
-}
-
-/// react-dnd's `dragSource:(e,t)=>{this.clearDragSource(),..,this.reconnectDragSource()}` runs with null
-/// then the node in one commit: a null reconnects in a microtask, once the node is back.
-/// Every match; `js` comes back unchanged on none.
-pub(crate) fn settle_drag_source(js: &str) -> String {
-    let mut out = String::new();
-    let mut copied = 0;
-    let mut from = 0;
-    while let Some(rel) = js[from..].find(DND_SOURCE) {
-        from += rel + DND_SOURCE.len();
-        let mut c = Cursor { js, at: from };
-        let Some((node, call_at)) = (|| {
-            let node = c.ident()?;
-            c.lit(",")?;
-            c.ident()?;
-            c.lit(")=>{this.clearDragSource(),")?;
-            // The first brace after the head must be the closing one, preceded by the call.
-            let body = &js[c.at..];
-            let close = body.find(['{', '}'])?;
-            (body.as_bytes()[close] == b'}').then_some(())?;
-            body[..close].strip_suffix(DND_RECONNECT)?;
-            Some((node, c.at + close - DND_RECONNECT.len()))
-        })() else {
-            continue;
-        };
-        out.push_str(&js[copied..call_at]);
-        out.push_str(&format!(
-            "{node}?{DND_RECONNECT}:queueMicrotask(()=>{DND_RECONNECT})"
-        ));
-        copied = call_at + DND_RECONNECT.len();
-        from = copied;
-    }
-    if copied == 0 {
-        return js.to_string();
-    }
-    out.push_str(&js[copied..]);
-    out
-}
-
-/// useInView's `{threshold:..,triggerOnce:A,..}` then `.useEffect(()=>{if(P.current===void 0&&(..),X||!Y)return;`:
-/// with `triggerOnce` and an element already seen (`P.current`) the effect does not observe again.
-/// Every match; `js` comes back unchanged on none.
-pub(crate) fn once_in_view(js: &str) -> String {
-    const HEAD: &str = "{threshold:";
-    const EFFECT: &str = ".useEffect(()=>{if(";
-    const REACH: usize = 300;
-    let mut out = String::new();
-    let mut copied = 0;
-    let mut from = 0;
-    while let Some(rel) = js[from..].find(HEAD) {
-        from += rel + HEAD.len();
-        let mut c = Cursor { js, at: from };
-        let Some((insert_at, once, seen)) = (|| {
-            c.ident()?;
-            c.lit(",delay:")?;
-            c.ident()?;
-            c.lit(",trackVisibility:")?;
-            c.ident()?;
-            c.lit(",rootMargin:")?;
-            c.ident()?;
-            c.lit(",root:")?;
-            c.ident()?;
-            c.lit(",triggerOnce:")?;
-            let once = c.ident()?;
-            c.lit(",")?;
-            let body = c.at;
-            let mut end = (body + REACH + EFFECT.len()).min(js.len());
-            while !js.is_char_boundary(end) {
-                end -= 1;
-            }
-            js[body..end].match_indices(EFFECT).find_map(|(at, _)| {
-                let mut d = Cursor {
-                    js,
-                    at: body + at + EFFECT.len(),
-                };
-                let seen = d.ident()?;
-                d.lit(".current===void 0&&(")?;
-                d.same(seen)?;
-                d.lit(".current=")?;
-                d.ident()?;
-                d.lit("),")?;
-                d.ident()?;
-                d.lit("||!")?;
-                d.ident()?;
-                js[d.at..]
-                    .starts_with(")return;")
-                    .then_some((d.at, once, seen))
-            })
-        })() else {
-            continue;
-        };
-        out.push_str(&js[copied..insert_at]);
-        out.push_str(&format!("||{once}&&{seen}.current"));
-        copied = insert_at;
-        from = copied;
-    }
-    if copied == 0 {
-        return js.to_string();
-    }
-    out.push_str(&js[copied..]);
-    out
 }
 
 #[derive(Debug)]
@@ -969,5 +633,9 @@ wrap_resource_request_handler! {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ui/module_capture.rs"]
+#[path = "../../../tests/unit/ui/module_capture.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/ui/module_capture/fixture.rs"]
+mod fixture;
