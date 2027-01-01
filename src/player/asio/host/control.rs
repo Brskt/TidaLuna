@@ -500,17 +500,8 @@ impl ControlCtx {
             // RT thread owns it while the clock runs); pump_ring is gated on the RT having
             // drained (local_flush_gen == flush_gen), keeping the new track's head.
             self.flush_gen.fetch_add(1, Ordering::Relaxed);
-            // Same-format reuse keeps the clock; clear any unfinished resync silence / fade-in
-            // left from a just-prior rate change (it would delay this same-rate track's start).
-            if !self.ctx_ptr.is_null() {
-                // SAFETY: ctx_ptr is the live leaked StreamCtx; the RT decrements these counters
-                // with compare_exchange: a stale value never overwrites this store of 0.
-                unsafe {
-                    let c = &*self.ctx_ptr;
-                    c.intro_silence.store(0, Ordering::Relaxed);
-                    c.intro_fade.store(0, Ordering::Relaxed);
-                }
-            }
+            // A resync silence or fade-in still owed stays: after a quick skip, the DAC may be
+            // relocking under this track instead of the one it was owed to.
             // A Stop during cold-start pre-fill leaves reusable buffers but an idle driver.
             // Re-arm the deferred cold start, guarded on !client_started; the normal
             // reuse-while-running path can't double-start the live clock.
@@ -602,10 +593,9 @@ impl ControlCtx {
     }
 
     /// Adopt the resources of a freshly built stream and arm the deferred cold start.
-    /// `format_changed` arms the resync silence + fade-in masking the DAC PLL relock at
-    /// `sample_rate`; a first-stream cold start keeps its plain cushion start (nothing
-    /// was playing to pop).
-    fn install_stream(&mut self, opened: OpenedAsioStream, format_changed: bool, sample_rate: u32) {
+    /// `resync` arms the silence + fade-in masking the DAC PLL relock at `sample_rate`; a
+    /// first-stream cold start keeps its plain cushion start (nothing was playing to pop).
+    fn install_stream(&mut self, opened: OpenedAsioStream, resync: bool, sample_rate: u32) {
         STREAM_CTX.store(opened.ctx_ptr, Ordering::Release);
         self.ctx_ptr = opened.ctx_ptr;
         self.producer = Some(opened.producer);
@@ -625,13 +615,13 @@ impl ControlCtx {
         self.pending_since = Some(Instant::now());
         // Set the resync mask before ASIOStart (maybe_start), letting the RT honour it from
         // the first callback.
-        if format_changed && !self.ctx_ptr.is_null() {
-            let resync = silence_frames(sample_rate, RESYNC_SILENCE_MS);
+        if resync && !self.ctx_ptr.is_null() {
+            let silence = silence_frames(sample_rate, RESYNC_SILENCE_MS);
             // SAFETY: ctx_ptr was just installed and the clock is not started yet
             // (pending_start), leaving no RT callback to race these stores.
             unsafe {
                 let c = &*self.ctx_ptr;
-                c.intro_silence.store(resync, Ordering::Relaxed);
+                c.intro_silence.store(silence, Ordering::Relaxed);
                 c.intro_fade.store(c.fade_len, Ordering::Relaxed);
             }
         }
@@ -1372,10 +1362,14 @@ impl ControlCtx {
                 .load(Ordering::Relaxed)
                 .saturating_sub(self.played_offset),
         );
+        // A reset right after a rate change restarts the clock the resync silence was covering.
+        // SAFETY: ctx_ptr is null or the live StreamCtx, freed by the dispose below at the earliest.
+        let resync_owed = unsafe { self.ctx_ptr.as_ref() }
+            .is_some_and(|c| c.intro_silence.load(Ordering::Relaxed) > 0);
         self.dispose_stream();
         match self.build_stream(self.stream_id, sr, ch) {
             Ok(opened) => {
-                self.install_stream(opened, false, sr);
+                self.install_stream(opened, resync_owed, sr);
                 // Re-queue the drained head in front of whatever staging held: the new
                 // ring then refills starting exactly at the audible position the rebase
                 // below reports, keeping content and clock aligned.

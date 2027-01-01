@@ -310,9 +310,8 @@ impl<S: ExclusiveStream> RenderContext<S> {
                 timed_endpoint("reset (format reuse)", || stream.flush());
                 self.endpoint_dirty = false;
             }
-            // Same-format reuse: continuous endpoint, no relock -> no resync silence
-            // (clear any leftover from a just-prior rate change).
-            self.post_start_silence_remaining = 0;
+            // A silence still owed stays: the clock has not run that long at this rate, and the
+            // DAC may be relocking under this track instead of the one it was owed to.
         }
 
         self.adopt_stream(event_tx, start);
