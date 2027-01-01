@@ -408,6 +408,18 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         self.current_duration > 0.0 && time >= self.current_duration
     }
 
+    /// Where a new decoder takes the track up again at `position`: its last moment at the latest.
+    /// The played count reaches the end before `Completed`, a little past it when resampled, and a
+    /// decoder that refuses its start stands at 0:00.
+    pub(super) fn reopen_position(&self, position: f64) -> f64 {
+        const LAST_MOMENT: f64 = 0.1;
+        if self.current_duration > 0.0 {
+            position.min((self.current_duration - LAST_MOMENT).max(0.0))
+        } else {
+            position
+        }
+    }
+
     /// A seek persists its target only once a backend has accepted it. Persisting on entry
     /// left a refused seek in the store, and a later auto-resume honoured a position
     /// playback never reached. The deferred branches persist nothing: the load they wait on

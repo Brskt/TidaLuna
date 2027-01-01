@@ -613,11 +613,14 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // first: mid-switch the old mode flag is still true, and the cpal counter there reads a
         // frozen shared offset. resume_store is the cold fallback, unwritten past decoder EOF.
         let cut = Interrupted {
-            position: self.live_position_secs().or_else(|| {
-                self.current_track_id
-                    .as_deref()
-                    .and_then(|tid| self.resume_store.get(tid))
-            }),
+            position: self
+                .live_position_secs()
+                .or_else(|| {
+                    self.current_track_id
+                        .as_deref()
+                        .and_then(|tid| self.resume_store.get(tid))
+                })
+                .map(|position| self.reopen_position(position)),
             was_playing: self.is_playing,
             was_seeking: self.seeking,
         };
@@ -864,6 +867,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         was_seeking: bool,
     ) -> Result<(), Refused> {
         let was_playing = self.is_playing;
+        let position = self.reopen_position(position);
         // Read before stop_decode() drops an unanswered reposition, and before the open replaces
         // the counter: a refused rebuild keeps this position and answers its seek with it.
         let heard = self
