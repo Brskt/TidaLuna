@@ -501,6 +501,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                 // changing their mind, and the bytes they leave staged are still good.
                 // Cancelled path only: a promotion already spent that record.
                 crate::audio::preload::discard_staged_if_match(&track);
+                // A copy on disk is still there: arming again would read it whole at every poll.
+                self.xfade_refused_url = Some(track.url);
             }
         } else if incoming_finished && let Some(pending) = self.pending_crossfade.as_mut() {
             crate::vprintln!("[XFADE] the incoming track ended inside the fade");
