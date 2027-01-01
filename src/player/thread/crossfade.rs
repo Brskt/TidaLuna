@@ -573,6 +573,11 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
             crate::player::PlaybackState::Active,
             self.current_seq,
         ));
+        // Paused between the callback's swap and this call: the SDK needs the `active` above, and
+        // would keep it over a silent track.
+        if !self.is_playing {
+            (self.callback)(PlayerEvent::StateChange(self.idle_state, self.current_seq));
+        }
 
         // The format badge is separate: it is also re-sent verbatim on a re-assert,
         // left alone it keeps describing the outgoing track's codec and bit
