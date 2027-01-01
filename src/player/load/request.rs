@@ -382,7 +382,7 @@ impl Player {
             );
 
             let buffer = RamBuffer::from_complete(mp4_data);
-            let track_id = format!("dash-{load_gen}");
+            let track_id = crate::player::track_identity::dash_track_id(load_gen);
             let _ = cmd_tx.send(PlayerCommand::Load {
                 request: LoadRequest {
                     buffer,

@@ -31,7 +31,8 @@ impl ResumeStore {
         let entry = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ResumeEntry>(&bytes).ok())
-            .filter(|e| e.position.is_finite() && e.position > RESUME_MIN_SECONDS);
+            .filter(|e| e.position.is_finite() && e.position > RESUME_MIN_SECONDS)
+            .filter(|e| crate::player::track_identity::outlives_the_launch(&e.track_id));
 
         Self {
             path,
@@ -110,3 +111,7 @@ impl ResumeStore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/player/resume.rs"]
+mod tests;

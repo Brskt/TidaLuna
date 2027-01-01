@@ -4,6 +4,19 @@ pub(crate) fn canonical_track_id(url: &str) -> &str {
     url.split_once('?').map_or(url, |(id, _)| id)
 }
 
+/// What a DASH track's id starts with: it has no url of its own, and goes by its load's number.
+const DASH_ID: &str = "dash-";
+
+pub(super) fn dash_track_id(load_gen: u32) -> String {
+    format!("{DASH_ID}{load_gen}")
+}
+
+/// Whether `id` still names this track at the next launch. The loads count from the start again
+/// there: a DASH id may then be another track's.
+pub(super) fn outlives_the_launch(id: &str) -> bool {
+    !id.starts_with(DASH_ID)
+}
+
 /// Refreshes the retained credential only if the retained track is still the one
 /// `canonical_url_id` names. Not redundant with the caller's guard, which reads
 /// `committed_track`, set once a load reaches the pipeline, where this record is written
