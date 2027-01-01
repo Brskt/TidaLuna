@@ -469,7 +469,7 @@ async fn download_stream(resp: MediaResponse, url: String, key: String, writer: 
 
         // A window reached EOF. Mark finished: the decode thread sees EOF and
         // emits "completed". If a read lands in the hole before the window,
-        // buffer.rs clears `finished` and requests a restart.
+        // buffer/read.rs clears `finished` and requests a restart.
         writer.finish();
         crate::vprintln2!(
             "[STREAM] Partial EOF (base={}). Waiting for restart or cancel.",
