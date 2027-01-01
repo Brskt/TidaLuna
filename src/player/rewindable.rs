@@ -1,7 +1,8 @@
 //! A reader that outlives the end of an MP4. Symphonia's `isomp4` reader is dead once it has read
 //! to the end of its source, by playing there or, when fragmented, by a seek past it: a later
 //! seek may succeed, and no packet follows. A fresh reader takes over on the same bytes, for a
-//! FLAC too: a seek cut short leaves it between two packets.
+//! FLAC too: a seek cut short leaves it between two packets, and one that goes back may not move
+//! it at all.
 
 use crate::player::buffer::{RamBuffer, ReadStop};
 use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
@@ -27,9 +28,8 @@ struct Rewindable {
     lost: Option<Error>,
 }
 
-/// `reader` as it is, except an MP4 or FLAC one, which gets reopened over `source` when spent or
-/// after a refused seek. `source` carries the same per-reader cancel as the reader it stands in
-/// for.
+/// `reader` as it is, except an MP4 or FLAC one, which [`Rewindable`] reopens over `source` at need.
+/// `source` carries the same per-reader cancel as the reader it stands in for.
 pub(crate) fn rewindable(
     reader: Box<dyn FormatReader>,
     source: &RamBuffer,
@@ -123,18 +123,38 @@ impl Rewindable {
             .then(|| Error::IoError(std::io::Error::new(io.kind(), io.to_string())))
     }
 
-    /// Whether `to` is exactly the end of a FLAC track, where no frame starts.
-    fn at_end(&self, to: &SeekTo) -> bool {
+    /// Where `to` falls in a FLAC track, `None` for another format.
+    fn flac_target(&self, to: &SeekTo) -> Option<Timestamp> {
         let flac = self.inner.format_info().format == FORMAT_ID_FLAC;
-        let Some(track) = self.inner.tracks().first().filter(|_| flac) else {
-            return false;
-        };
-        let ts = match *to {
+        let track = self.inner.tracks().first().filter(|_| flac)?;
+        match *to {
             SeekTo::Timestamp { ts, .. } => Some(ts),
             SeekTo::Time { time, .. } => track.time_base.and_then(|tb| tb.calc_timestamp(time)),
-        };
-        let ts = ts.and_then(|ts| u64::try_from(ts.get()).ok());
-        ts.is_some() && ts == track.num_frames
+        }
+    }
+
+    /// Whether `to` is exactly the end of a FLAC track, where no frame starts.
+    fn at_end(&self, to: &SeekTo) -> bool {
+        let ts = self
+            .flac_target(to)
+            .and_then(|ts| u64::try_from(ts.get()).ok());
+        ts.is_some()
+            && ts
+                == self
+                    .inner
+                    .tracks()
+                    .first()
+                    .and_then(|track| track.num_frames)
+    }
+
+    /// Whether `to` is behind the next packet of a FLAC track. A seek that lands exactly on a frame,
+    /// on a point of the seek table for one, leaves Symphonia's parser at the number of the last
+    /// frame it read: it takes no lower one for a frame, and reads on from the old place.
+    fn goes_back(&self, to: &SeekTo) -> bool {
+        let next = self.next.map(|(_, ts)| ts);
+        self.flac_target(to)
+            .zip(next)
+            .is_some_and(|(to, next)| to < next)
     }
 }
 
@@ -169,7 +189,7 @@ impl FormatReader for Rewindable {
             self.ended = true;
             return Err(Error::SeekError(SeekErrorKind::OutOfRange));
         }
-        if self.ended {
+        if self.ended || self.goes_back(&to) {
             self.inner = Self::open(self.source.clone())?;
         }
         let sought = match self.scan(mode, &to) {

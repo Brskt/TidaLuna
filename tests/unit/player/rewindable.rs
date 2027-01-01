@@ -238,3 +238,32 @@ fn a_scanned_reader_reads_on_and_seeks_back() {
     writer.finish();
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok((90, true)));
 }
+
+/// `file` with a seek table of a point per block, as an encoder may write one over a quiet start.
+fn with_seek_table(file: &[u8]) -> Vec<u8> {
+    let frame = (file.len() as u64 - 42) / BLOCKS;
+    let mut out = file[..42].to_vec();
+    // STREAMINFO is not the last block any more; the table is.
+    out[4] = 0;
+    out.extend(((3u32 | 0x80) << 24 | (BLOCKS as u32 * 18)).to_be_bytes());
+    for n in 0..BLOCKS {
+        out.extend((n * 4096).to_be_bytes());
+        out.extend((n * frame).to_be_bytes());
+        out.extend(4096u16.to_be_bytes());
+    }
+    out.extend(&file[42..]);
+    out
+}
+
+/// A seek that lands exactly on a frame leaves the parser at the old place: it took every frame up
+/// to there for one packet, and played on from where the listener was.
+#[test]
+fn a_seek_back_onto_a_point_of_the_seek_table_reads_on_from_there() {
+    let source = RamBuffer::from_complete(with_seek_table(&flac_track(BLOCKS)));
+    let mut reader = open_over(&source);
+    starts(&mut *reader, 50);
+
+    seek(&mut *reader, 0.0).expect("the start is in the track");
+
+    assert_eq!(starts(&mut *reader, 3), [0, 4096, 8192]);
+}
