@@ -1,5 +1,5 @@
 // The slot TIDAL's saved-volume restore reads through once `route_volume_restore`
-// (module_capture.rs) has rewritten it. TIDAL restores a level per account; this install plays
+// (module_capture/saga.rs) has rewritten it. TIDAL restores a level per account; this install plays
 // one. Once anyone chose a level (`chosen`), TIDAL restores nothing and the page mirrors Rust's
 // level (`resyncOutputLevel`, frontend/src/volume.ts); before that, TIDAL's saved level is
 // restored and seeds Rust's. Pinned before any chunk or plugin runs, for the saga put slot's

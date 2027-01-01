@@ -1,5 +1,5 @@
 // The slot redux-saga's PUT runner calls once the Rust filter has rewritten it (`tap_saga_put`,
-// module_capture.rs). Pinned here, before any chunk and any plugin runs: a script that took the
+// module_capture/saga.rs). Pinned here, before any chunk and any plugin runs: a script that took the
 // slot first would see, and could cancel, every action a saga emits. The host installs the one
 // handler behind it once its registry exists; until then a put goes straight through.
 (function () {

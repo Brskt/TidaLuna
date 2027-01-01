@@ -4,7 +4,7 @@
 //
 // TIDAL keeps a volume memory of its own and restores it once the app has booted. The fake store
 // runs TIDAL's `playbackControls` rules (`helpers/playback-controls.ts`), that restore (JDe)
-// included, with `readSaved` wrapped the way `route_volume_restore` (module_capture.rs) rewrites it:
+// included, with `readSaved` wrapped the way `route_volume_restore` (module_capture/saga.rs) rewrites it:
 //   call(() => (globalThis.__lunaRestoreVolume || (s => s))(readSaved())).
 // TIDAL's native player applies a volume the moment it is built (`this.#n.setVolume(100)`,
 // nativePlayer chunk), which our delegate's `setVolume` hands to `applyVolume`; a cold start

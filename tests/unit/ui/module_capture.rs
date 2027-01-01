@@ -1,6 +1,6 @@
 //! Tests for `src/ui/module_capture/mod.rs`, attached to it by `#[path]`.
 
-use super::fixture::{PLAYER_RESTORE, VOLUME_RESTORE, parses};
+use super::fixture::VOLUME_RESTORE;
 use super::*;
 
 #[test]
@@ -94,45 +94,6 @@ fn a_signal_its_rewrite_finds_nothing_behind_is_reported_inert() {
 }
 
 #[test]
-fn captures_named_specifiers() {
-    for (src, expected) in [
-        (
-            "var a=1,b=2;export{a as createElement,b as useState};",
-            &[
-                "export{a as createElement,b as useState}",
-                "createElement: a",
-                "useState: b",
-            ][..],
-        ),
-        // `export{X as default}` is a named specifier like the others.
-        ("var X={};export{X as default};", &["default: X"]),
-        // TIDAL's react chunk tail: minified named exports of CJS loader fns. Every binding is
-        // captured for modules.ts to call the right one.
-        (
-            "var f=1,c=2,m=3;export{f as a,c as i,m as t};",
-            &["a: f", "i: c", "t: m"],
-        ),
-    ] {
-        let out = append_capture(src, &["react"]);
-        assert!(
-            out.contains(r#"globalThis.__LUNA_CAP&&globalThis.__LUNA_CAP("react",{"#),
-            "{src}"
-        );
-        for part in expected {
-            assert!(out.contains(part), "{src}: {part}");
-        }
-    }
-}
-
-/// The parser recovers from a `const` with no initializer and still yields the export; only its
-/// diagnostics keep a chunk TIDAL ships broken from being captured half-read.
-#[test]
-fn a_chunk_the_parser_recovers_from_with_diagnostics_is_left_unchanged() {
-    let src = "export const a=1;const b;";
-    assert_eq!(append_capture(src, &["react"]), src);
-}
-
-#[test]
 fn captures_the_player_sdk_device_state() {
     // TIDAL's chunk as captured: one class instance with private fields,
     // exported through a specifier.
@@ -148,134 +109,6 @@ fn captures_the_player_sdk_device_state() {
     assert!(out.ends_with(
         r#"globalThis.__LUNA_CAP("@tidal-music/player/output-devices",{outputDevices: g});"#
     ));
-}
-
-#[test]
-fn taps_the_put_runner_and_nothing_else() {
-    // redux-saga's PUT runner as captured from TIDAL's bundle, verbatim.
-    let src = "function Np(e,t,n){var r=t.channel,i=t.action,a=t.resolve;cp(function(){var t;\
-               try{t=(r?r.put:e.dispatch)(i)}catch(e){n(e,!0);return}a&&wd(t)?Op(t,n):n(t)})}";
-    let out = tap_saga_put(src);
-    assert!(out.contains(
-        "t=(r?r.put:(__lunaPutAction=>globalThis.__lunaSagaPut\
-         ?globalThis.__lunaSagaPut(__lunaPutAction,e.dispatch)\
-         :(0,e.dispatch)(__lunaPutAction)))(i)}catch(e)"
-    ));
-    assert_eq!(out.matches("__lunaSagaPut(").count(), 1);
-    assert!(out.starts_with("function Np(e,t,n){"));
-}
-
-#[test]
-fn tap_leaves_lookalikes_untouched() {
-    for src in [
-        // Two different channels: not the pick.
-        "t=(r?s.put:e.dispatch)(i)",
-        // The pick, never called.
-        "t=(r?r.put:e.dispatch);",
-        // Another property after the colon.
-        "t=(r?r.put:e.getState)(i)",
-        // An object literal key.
-        "var o={put:1,x:2};o.put:0",
-        "console.log(1);",
-    ] {
-        assert_eq!(tap_saga_put(src), src, "must not tap: {src}");
-    }
-}
-
-#[test]
-fn routes_the_saved_volume_read_and_nothing_else() {
-    let src = format!("{PLAYER_RESTORE}{VOLUME_RESTORE}function*XDe(){{}}");
-    let out = route_volume_restore(&src);
-    assert!(out.contains(
-        "let e=yield z(()=>(globalThis.__lunaRestoreVolume||(__lunaSaved=>__lunaSaved))(Hd()));\
-         if(!e)return;"
-    ));
-    assert_eq!(out.matches("__lunaRestoreVolume").count(), 1);
-    // The player-state restore takes the same action first and is left alone.
-    assert!(out.starts_with(PLAYER_RESTORE));
-    assert!(out.ends_with("e.volumeUnmute})))}function*XDe(){}"));
-}
-
-#[test]
-fn a_restore_that_reads_no_volume_is_left_alone() {
-    // The same take-read-guard opening, but the fields it reads are not the saved volume's.
-    let src = "function*A(){yield L(`BOOTSTRAP_DONE`);let e=yield z(q);if(!e)return;\
-               yield U(x({volume:e.level}))}function*B(){e.mute;e.volume;e.volumeUnmute}";
-    assert_eq!(route_volume_restore(src), src);
-    for src in [
-        PLAYER_RESTORE,
-        "console.log(`BOOTSTRAP_DONE`);",
-        "yield L(`BOOTSTRAP_DONE`)",
-    ] {
-        assert_eq!(route_volume_restore(src), src, "must not route: {src}");
-    }
-}
-
-// TIDAL's stall watchdog and the saga after it, as two builds ship them (index-DnY8hG-p.js of
-// 2026-11-15, index-CaNNwb6Q.js of 2026.10.14): same shape, each build with its own identifiers.
-const WATCHDOG: &str = "function*qgt(){let{timeout1:e}=yield Qn({error:F(Yl),playing:F(K5),\
-timeout1:Wn(1e3),transition:F(Es)});if(e){yield P(us(`STALLED`)),yield F(Kgt);let{timeout2:e}=\
-yield Qn({error:F(Yl),playing:F(K5),timeout2:Wn(1e3)});e&&(yield P(us(`STALLED`)))}}";
-const WATCHDOG_1014: &str = "function*Iat(){let{timeout1:e}=yield Pn({error:F(ul),playing:F(K5),\
-timeout1:Vn(1e3),transition:F(Vo)});if(e){yield j(To(`STALLED`)),yield F(Fat);let{timeout2:e}=\
-yield Pn({error:F(ul),playing:F(K5),timeout2:Vn(1e3)});e&&(yield j(To(`STALLED`)))}}";
-const AFTER_WATCHDOG: &str = "function*q5(e,t={autoplay:!1}){}";
-const STOP_TYPE: &str = "var os=A(`playbackControls/STOP`);";
-
-#[test]
-fn a_stop_ends_the_stall_watchdog_in_every_build() {
-    let src = format!("{STOP_TYPE}{WATCHDOG}{AFTER_WATCHDOG}");
-    let out = end_stall_watchdog(&src);
-    assert_eq!(
-        out,
-        format!(
-            "{STOP_TYPE}function*qgt(){{let{{timeout1:e}}=yield Qn({{timeout1:Wn(1e3),\
-             error:F(Yl),playing:F(K5),transition:F(Es),\
-             stop:F(__lunaStop=>__lunaStop.type===\"playbackControls/STOP\")}});\
-             if(e){{yield P(us(`STALLED`));let{{idle:__lunaIdle}}=yield Qn({{idle:F(Kgt),\
-             error:F(Yl),playing:F(K5),stop:F(__lunaStop=>__lunaStop.type===\"playbackControls/STOP\")}});\
-             if(!__lunaIdle)return;let{{timeout2:e}}=yield Qn({{timeout2:Wn(1e3),error:F(Yl),\
-             playing:F(K5),transition:F(Es),\
-             stop:F(__lunaStop=>__lunaStop.type===\"playbackControls/STOP\")}});\
-             e&&(yield P(us(`STALLED`)))}}}}{AFTER_WATCHDOG}"
-        )
-    );
-    assert!(parses(&out));
-    let older = end_stall_watchdog(&format!("{STOP_TYPE}{WATCHDOG_1014}"));
-    assert!(
-        older.contains("let{idle:__lunaIdle}=yield Pn({idle:F(Fat),error:F(ul),playing:F(K5),")
-    );
-    assert_eq!(older.matches("stop:F(").count(), 3);
-    assert!(parses(&older));
-}
-
-#[test]
-fn a_watchdog_of_another_shape_is_left_alone() {
-    for src in [
-        // Another timeout.
-        WATCHDOG.replacen("timeout2:Wn(1e3)", "timeout2:Wn(2e3)", 1),
-        // TIDAL fixed the second race itself.
-        WATCHDOG.replacen("timeout2:Wn(1e3)", "timeout2:Wn(1e3),transition:F(Es)", 1),
-        // Another take between the keys.
-        WATCHDOG.replacen("playing:F(K5),timeout1", "playing:G(K5),timeout1", 1),
-        // The second state is not the first one.
-        WATCHDOG.replacen("e&&(yield P(us(`STALLED`)))", "e&&(yield P(us(`IDLE`)))", 1),
-        // Not a generator.
-        WATCHDOG.replacen("function*qgt", "function qgt", 1),
-    ] {
-        assert_eq!(end_stall_watchdog(&src), src, "must not rewrite: {src}");
-    }
-}
-
-#[test]
-fn a_watchdog_signal_with_no_watchdog_behind_is_reported_inert() {
-    let src = format!("{STOP_TYPE}var o={{timeout1:1}};");
-    assert_eq!(chunk_rewrites(&src), [ChunkRewrite::EndStallWatchdog]);
-    let out = rewrite_chunk(&src).expect("the stop type and the key are the signal");
-    assert_eq!(out.js, src);
-    assert_eq!(out.inert, [ChunkRewrite::EndStallWatchdog]);
-    // Without the stop type a watchdog has no stop to take: no rewrite is called for.
-    assert!(rewrite_chunk(WATCHDOG).is_none());
 }
 
 // What the filter does to each kind of chunk, through the one call it makes.
@@ -298,16 +131,6 @@ fn a_create_root_assignment_alone_is_tagged_not_captured() {
     assert_eq!(chunk_rewrites(src), [ChunkRewrite::TagCreateRoot]);
     let out = rewrite_chunk(src).expect("the assignment is a signal");
     assert!(out.inert.is_empty(), "{:?}", out.inert);
-}
-
-#[test]
-fn the_rewrite_epoch_hash_is_fnv1a_over_the_parts_joined() {
-    // The published FNV-1a 64 vector for "a": the constant is the algorithm it claims to be.
-    assert_eq!(fnv1a64(&["a"]), 0xaf63_dc4c_8601_ec8c);
-    // Parts hash as one string: splitting a file's text differently cannot move the epoch.
-    assert_eq!(fnv1a64(&["ab", "c"]), fnv1a64(&["a", "bc"]));
-    // Any byte of difference moves it, which is the whole contract with the service worker cache.
-    assert_ne!(fnv1a64(&["tap_saga_put"]), fnv1a64(&["tap_saga_pUt"]));
 }
 
 // The shape of the chunk that defines the SDK's API object: the bundler's export helper builds it from

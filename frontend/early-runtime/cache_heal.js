@@ -83,7 +83,7 @@
     }
 
     // 3) A rewrite changed since the worker filled its cache (`REWRITE_EPOCH`,
-    //    module_capture.rs) and worker_cache.rs did not drop it. The epoch is recorded once
+    //    module_capture/epoch.rs) and worker_cache.rs did not drop it. The epoch is recorded once
     //    the bust finished, and a failed one retries. An uncontrolled page came from no cache:
     //    it records the epoch only on a profile that holds none.
     function epochHeal() {

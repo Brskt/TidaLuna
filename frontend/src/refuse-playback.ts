@@ -108,7 +108,7 @@ export function playOnRefusal(): PlayOnRefusal {
  *
  * TIDAL arms a one second watchdog on every autoplay load: unless something ends it, it writes
  * SET_PLAYBACK_STATE("STALLED"), whose reducer forces the desired state back to PLAYING, and the
- * spinner never clears. The STOP ends it once `end_stall_watchdog` (module_capture.rs) has rewritten it.
+ * spinner never clears. The STOP ends it once `end_stall_watchdog` (module_capture/saga.rs) has rewritten it.
  * The `player/ERROR` ends it on a build where that rewrite went inert, and only after the IDLE: a
  * watchdog parked on that IDLE takes no error before it.
  *

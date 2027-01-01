@@ -15,26 +15,32 @@
 //! `native_scroll`, `settle_drag_source` and `once_in_view` carry Inrixia's three fixes of the
 //! libraries TIDAL bundles, no-ops on a miss as well.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use cef::*;
-use oxc::ast::ast::*;
 
-use crate::plugins::transpile::{module_export_key, module_export_name};
 use crate::ui::buffering_filter::{FilterOutcome, force_identity_encoding, new_buffering_filter};
 use crate::ui::nav::RequestUrl;
 use crate::ui::token_filter::userfree_to_string;
 
 mod cursor;
+mod epoch;
+mod exports;
 mod player;
 mod react;
+mod saga;
 
-use cursor::{Cursor, ident_end, ident_start, is_ident_byte};
+pub(crate) use epoch::{REWRITE_EPOCH, epoch_text};
+
+use exports::append_capture;
 use player::{blind_shaka, disarm_sdk_reload};
 use react::{
     DND_RECONNECT, DND_SOURCE, IO_ONCE, IO_VISIBILITY, OS_CONTENTS, OS_VALID, native_scroll,
     once_in_view, settle_drag_source, tag_create_root,
+};
+use saga::{
+    RESTORE_ACTION, SAGA_DISPATCH, SAGA_PUT, STOP_ACTION, end_stall_watchdog, route_volume_restore,
+    tap_saga_put,
 };
 
 /// File name of a TIDAL `/assets/*.js` chunk, or `None` for any other URL.
@@ -54,39 +60,6 @@ fn asset_name(url: &RequestUrl) -> Option<&str> {
 /// `jsx-runtime-`, `react-dom-` and `store-` ones into `framework-`).
 pub(crate) fn is_tidal_chunk(url: &RequestUrl) -> bool {
     asset_name(url).is_some()
-}
-
-/// Names the rewrites this binary applies to the assets TIDAL's service worker precaches, which
-/// keep the shape their fetching binary gave them. A change drops the worker (`worker_cache`
-/// before CEF, `cache_heal.js` after); any edit to the sources below moves it, comments included.
-pub(crate) const REWRITE_EPOCH: u64 = fnv1a64(&[
-    include_str!("mod.rs"),
-    include_str!("cursor.rs"),
-    include_str!("player.rs"),
-    include_str!("react.rs"),
-    include_str!("../csp_filter.rs"),
-]);
-
-/// The epoch as both sides store it in localStorage: Rust before CEF starts, `cache_heal.js` after.
-pub(crate) fn epoch_text(epoch: u64) -> String {
-    format!("{epoch:016x}")
-}
-
-/// FNV-1a over the parts in order, as if they were one string.
-const fn fnv1a64(parts: &[&str]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut p = 0;
-    while p < parts.len() {
-        let bytes = parts[p].as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            hash ^= bytes[i] as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            i += 1;
-        }
-        p += 1;
-    }
-    hash
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,348 +145,6 @@ pub(crate) fn chunk_rewrites(js: &str) -> Vec<ChunkRewrite> {
         }
     }
     out
-}
-
-/// Append `globalThis.__LUNA_CAP(id, { <export>: <local>, ... })` capturing every
-/// locally-bound export of the chunk, once per id. Several ids share one namespace
-/// object, built once. Returns `js` unchanged on parse failure or
-/// when there is nothing to capture (safe no-op -> bundled fallback). Re-exports
-/// (`export ... from`) have no local binding and are skipped.
-pub(crate) fn append_capture(js: &str, module_ids: &[&str]) -> String {
-    let allocator = oxc::allocator::Allocator::default();
-    // `.mjs` forces module mode for `export`/`import` to parse (chunks are ESM).
-    let Ok(source_type) = oxc::span::SourceType::from_path(Path::new("chunk.mjs")) else {
-        return js.to_string();
-    };
-    let parsed = oxc::parser::Parser::new(&allocator, js, source_type).parse();
-    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
-        return js.to_string();
-    }
-
-    let mut entries: Vec<(String, String)> = Vec::new();
-    for stmt in &parsed.program.body {
-        match stmt {
-            Statement::ExportDeclaration(d) => {
-                for name in declared_names(&d.declaration) {
-                    entries.push((name.clone(), name));
-                }
-            }
-            // `ExportNamedDeclaration` can no longer carry a source: the old `source.is_none()`
-            // test is the variant itself now.
-            Statement::ExportNamedDeclaration(d) if !d.export_kind.is_type() => {
-                for s in &d.specifiers {
-                    if s.export_kind.is_type() {
-                        continue;
-                    }
-                    entries.push((module_export_key(&s.exported), module_export_name(&s.local)));
-                }
-            }
-            Statement::ExportDefaultDeclaration(d) => {
-                if let Some(name) = export_default_name(&d.declaration) {
-                    entries.push(("default".to_string(), name));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if entries.is_empty() {
-        return js.to_string();
-    }
-
-    let id = |m: &str| serde_json::to_string(m).unwrap_or_else(|_| "\"\"".to_string());
-    let fields: Vec<String> = entries.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-    match module_ids {
-        [] => js.to_string(),
-        [one] => format!(
-            "{js}\n;globalThis.__LUNA_CAP&&globalThis.__LUNA_CAP({},{{{}}});",
-            id(one),
-            fields.join(", ")
-        ),
-        many => {
-            let calls: Vec<String> = many
-                .iter()
-                .map(|m| format!("globalThis.__LUNA_CAP({},__lunaNs)", id(m)))
-                .collect();
-            format!(
-                "{js}\n;{{const __lunaNs={{{}}};globalThis.__LUNA_CAP&&({});}}",
-                fields.join(", "),
-                calls.join(",")
-            )
-        }
-    }
-}
-
-/// Declared binding name(s) for a declaration carried by an export
-/// (`export const X` / `export function X` / `export class X`).
-fn declared_names(decl: &Declaration) -> Vec<String> {
-    match decl {
-        Declaration::VariableDeclaration(var) => var
-            .declarations
-            .iter()
-            .filter_map(|d| d.id.get_binding_identifier())
-            .map(|id| id.name.to_string())
-            .collect(),
-        Declaration::FunctionDeclaration(func) => func
-            .id
-            .as_ref()
-            .map(|i| i.name.to_string())
-            .into_iter()
-            .collect(),
-        Declaration::ClassDeclaration(class) => class
-            .id
-            .as_ref()
-            .map(|i| i.name.to_string())
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Local name of an `export default` when it is a named function/class.
-fn export_default_name(kind: &ExportDefaultDeclarationKind) -> Option<String> {
-    match kind {
-        ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-            f.id.as_ref().map(|i| i.name.to_string())
-        }
-        ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-            c.id.as_ref().map(|i| i.name.to_string())
-        }
-        _ => None,
-    }
-}
-
-/// The two halves of redux-saga's PUT runner `tap_saga_put` keys on, the signal for it as well.
-const SAGA_PUT: &str = ".put:";
-const SAGA_DISPATCH: &str = ".dispatch)(";
-
-/// Route redux-saga's PUT effect through `globalThis.__lunaSagaPut` (why: `installSagaPutTap`,
-/// exposeTidalInternals.ts).
-///
-/// The runner is library code, `(r?r.put:e.dispatch)(i)`: the minifier renames its locals but
-/// not `.put` or `.dispatch`. Only the store arm is wrapped (a channel put is no store action),
-/// called unbound as the pick called it. The first match is taken; `js` comes back unchanged
-/// when there is none, and the host warns once no put ever arrived.
-pub(crate) fn tap_saga_put(js: &str) -> String {
-    let bytes = js.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = js[from..].find(SAGA_PUT) {
-        let put = from + rel;
-        from = put + SAGA_PUT.len();
-        // `(` channel `?` channel `.put:`, both channels the same name.
-        let chan_start = ident_start(bytes, put);
-        if chan_start == put || chan_start < 2 || bytes[chan_start - 1] != b'?' {
-            continue;
-        }
-        let test_end = chan_start - 1;
-        let test_start = ident_start(bytes, test_end);
-        if test_start == test_end || test_start == 0 || bytes[test_start - 1] != b'(' {
-            continue;
-        }
-        if bytes[test_start..test_end] != bytes[chan_start..put] {
-            continue;
-        }
-        // `env` `.dispatch)(` action `)`.
-        let env_end = ident_end(bytes, from);
-        if env_end == from || !js[env_end..].starts_with(SAGA_DISPATCH) {
-            continue;
-        }
-        let action_start = env_end + SAGA_DISPATCH.len();
-        let action_end = ident_end(bytes, action_start);
-        if action_end == action_start || bytes.get(action_end) != Some(&b')') {
-            continue;
-        }
-        let chan = &js[chan_start..put];
-        let env = &js[from..env_end];
-        let action = &js[action_start..action_end];
-        let tapped = format!(
-            "({chan}?{chan}.put:(__lunaPutAction=>globalThis.__lunaSagaPut\
-             ?globalThis.__lunaSagaPut(__lunaPutAction,{env}.dispatch)\
-             :(0,{env}.dispatch)(__lunaPutAction)))({action})"
-        );
-        let mut out = String::with_capacity(js.len() + tapped.len());
-        out.push_str(&js[..test_start - 1]);
-        out.push_str(&tapped);
-        out.push_str(&js[action_end + 1..]);
-        return out;
-    }
-    js.to_string()
-}
-
-/// The action the volume restore saga takes first, the signal for `route_volume_restore`.
-const RESTORE_ACTION: &str = "BOOTSTRAP_DONE";
-
-/// Route TIDAL's page-load volume restore through `globalThis.__lunaRestoreVolume`.
-///
-/// After `take(BOOTSTRAP_DONE)` one saga reads the account's saved level
-/// (`let e=yield call(read);if(!e)return;`) and puts back `e.mute`, `e.volume`, `e.volumeUnmute`
-/// where they differ from the store, which would undo the one level this install plays. The read
-/// is wrapped for the slot in `volume_restore.js`, which answers `null` once a level was chosen;
-/// the saga's own guard reads that as nothing saved. The match keys on the action type and the
-/// three fields, which the minifier keeps (the sibling saga that takes the same action first reads
-/// no `volumeUnmute`). With no slot the read passes through; `js` comes back unchanged on no match.
-pub(crate) fn route_volume_restore(js: &str) -> String {
-    const TAKE_END: &str = ");let ";
-    const YIELD: &str = "=yield ";
-    const GUARD_END: &str = ")return;";
-    let bytes = js.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = js[from..].find(RESTORE_ACTION) {
-        let action = from + rel;
-        from = action + RESTORE_ACTION.len();
-        // The quote closing the action type, whichever one the minifier chose.
-        if !matches!(bytes.get(from), Some(b'`' | b'"' | b'\''))
-            || !js[from + 1..].starts_with(TAKE_END)
-        {
-            continue;
-        }
-        let saved_start = from + 1 + TAKE_END.len();
-        let saved_end = ident_end(bytes, saved_start);
-        if saved_end == saved_start || !js[saved_end..].starts_with(YIELD) {
-            continue;
-        }
-        let call_start = saved_end + YIELD.len();
-        let call_end = ident_end(bytes, call_start);
-        if call_end == call_start || bytes.get(call_end) != Some(&b'(') {
-            continue;
-        }
-        let read_start = call_end + 1;
-        let read_end = ident_end(bytes, read_start);
-        if read_end == read_start || bytes.get(read_end) != Some(&b')') {
-            continue;
-        }
-        let saved = &js[saved_start..saved_end];
-        let guard = format!(";if(!{saved}{GUARD_END}");
-        if !js[read_end + 1..].starts_with(&guard) {
-            continue;
-        }
-        // The rest of this saga, up to the next generator: the volume restore reads all three.
-        let body_start = read_end + 1 + guard.len();
-        let body_end = js[body_start..]
-            .find("function*")
-            .map_or(js.len(), |rel| body_start + rel);
-        let body = &js[body_start..body_end];
-        // A field, not the head of a longer one (`volume` in `volumeUnmute`) nor the tail of
-        // another name ending in the saved one.
-        let reads = |field: &str| {
-            let needle = format!("{saved}.{field}");
-            body.match_indices(&needle).any(|(at, _)| {
-                let before = at.checked_sub(1).and_then(|i| body.as_bytes().get(i));
-                let after = body.as_bytes().get(at + needle.len());
-                !before.is_some_and(|b| is_ident_byte(*b))
-                    && !after.is_some_and(|b| is_ident_byte(*b))
-            })
-        };
-        if !(reads("mute") && reads("volume") && reads("volumeUnmute")) {
-            continue;
-        }
-        let read = &js[read_start..read_end];
-        let routed =
-            format!("()=>(globalThis.__lunaRestoreVolume||(__lunaSaved=>__lunaSaved))({read}())");
-        let mut out = String::with_capacity(js.len() + routed.len());
-        out.push_str(&js[..read_start]);
-        out.push_str(&routed);
-        out.push_str(&js[read_end..]);
-        return out;
-    }
-    js.to_string()
-}
-
-/// The type a refusal and TIDAL's own error path both put, the signal (with `timeout1:`) for
-/// `end_stall_watchdog`: a chunk without it has no stop for the watchdog to take.
-const STOP_ACTION: &str = "playbackControls/STOP";
-const STALL_STATE: &str = "STALLED";
-
-/// End TIDAL's one second stall watchdog on a STOP, and on the error or PLAYING it ignores while
-/// parked on the next IDLE: released later, it paints a spinner nothing clears.
-///
-/// Every TIDAL identifier comes from the matched saga; `js` comes back unchanged on no match.
-pub(crate) fn end_stall_watchdog(js: &str) -> String {
-    let mut from = 0;
-    while let Some(rel) = js[from..].find("function*") {
-        let start = from + rel;
-        from = start + "function*".len();
-        let mut c = Cursor { js, at: from };
-        let Some(rebuilt) = (|| {
-            let name = c.ident()?;
-            c.lit("(){let{timeout1:")?;
-            let first = c.ident()?;
-            c.lit("}=yield ")?;
-            let race = c.ident()?;
-            c.lit("({error:")?;
-            let take = c.ident()?;
-            c.lit("(")?;
-            let error = c.ident()?;
-            c.lit("),playing:")?;
-            c.same(take)?;
-            c.lit("(")?;
-            let playing = c.ident()?;
-            c.lit("),timeout1:")?;
-            let delay = c.ident()?;
-            c.lit("(1e3),transition:")?;
-            c.same(take)?;
-            c.lit("(")?;
-            let transition = c.ident()?;
-            c.lit(")});if(")?;
-            c.same(first)?;
-            c.lit("){yield ")?;
-            let put = c.ident()?;
-            c.lit("(")?;
-            let set_state = c.ident()?;
-            c.lit("(")?;
-            let quote = c.quoted(STALL_STATE)?;
-            c.lit(")),yield ")?;
-            c.same(take)?;
-            c.lit("(")?;
-            let idle = c.ident()?;
-            c.lit(");let{timeout2:")?;
-            let second = c.ident()?;
-            c.lit("}=yield ")?;
-            c.same(race)?;
-            c.lit("({error:")?;
-            c.same(take)?;
-            c.lit("(")?;
-            c.same(error)?;
-            c.lit("),playing:")?;
-            c.same(take)?;
-            c.lit("(")?;
-            c.same(playing)?;
-            c.lit("),timeout2:")?;
-            c.same(delay)?;
-            c.lit("(1e3)});")?;
-            c.same(second)?;
-            c.lit("&&(yield ")?;
-            c.same(put)?;
-            c.lit("(")?;
-            c.same(set_state)?;
-            c.lit("(")?;
-            if c.quoted(STALL_STATE)? != quote {
-                return None;
-            }
-            c.lit(")))}}")?;
-            let stop = format!("stop:{take}(__lunaStop=>__lunaStop.type===\"{STOP_ACTION}\")");
-            let stalled = format!("{put}({set_state}({quote}{STALL_STATE}{quote}))");
-            let ends = format!(
-                "error:{take}({error}),playing:{take}({playing}),transition:{take}({transition}),{stop}"
-            );
-            Some(format!(
-                "function*{name}(){{let{{timeout1:{first}}}=yield {race}({{timeout1:{delay}(1e3),{ends}}});\
-                 if({first}){{yield {stalled};\
-                 let{{idle:__lunaIdle}}=yield {race}({{idle:{take}({idle}),error:{take}({error}),\
-                 playing:{take}({playing}),{stop}}});if(!__lunaIdle)return;\
-                 let{{timeout2:{second}}}=yield {race}({{timeout2:{delay}(1e3),{ends}}});\
-                 {second}&&(yield {stalled})}}}}"
-            ))
-        })() else {
-            continue;
-        };
-        let mut out = String::with_capacity(js.len() + rebuilt.len());
-        out.push_str(&js[..start]);
-        out.push_str(&rebuilt);
-        out.push_str(&js[c.at..]);
-        return out;
-    }
-    js.to_string()
 }
 
 #[derive(Debug)]
