@@ -2,7 +2,7 @@
 //! [`super::QueueManager::handle_command`] dispatches.
 
 use super::http::{ConnectRoot, PutReply};
-use super::parse_payload;
+use super::payload::{adopt_server_info, parse_payload};
 use super::{
     NamedMedia, Opening, PendingChange, QueueChange, QueueChangeReason, QueueInfo, QueueManager,
     QueueNotification, QueueNotifyEvent, QueueState, RequestResult, http,
@@ -279,4 +279,20 @@ impl QueueManager {
             self.reload_queue_window_around_current().await;
         }
     }
+
+    /// Takes the server infos `payload` carries. One that does not parse is refused and the one
+    /// in place kept: wiping it would cost every later track its URL.
+    fn adopt_server_infos(&mut self, payload: &serde_json::Value) -> PushedInfos {
+        PushedInfos {
+            content: adopt_server_info(&mut self.content_server, payload, "contentServerInfo"),
+            queue: adopt_server_info(&mut self.queue_server, payload, "queueServerInfo"),
+        }
+    }
+}
+
+/// Which server infos a payload replaced: only a fresh one replays what a 401 kept waiting.
+#[derive(Clone, Copy, Debug)]
+struct PushedInfos {
+    content: bool,
+    queue: bool,
 }
