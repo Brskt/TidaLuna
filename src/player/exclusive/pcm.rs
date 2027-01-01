@@ -39,20 +39,48 @@ pub(super) fn convert_pcm_frame(
     gain: f32,
     out: &mut Vec<u8>,
 ) {
-    let src_bytes = (src_bps / 8) as usize;
-    out.clear();
-    out.reserve(src.len() / src_bytes * dst.bytes_per_sample());
-
-    for sample in src.chunks_exact(src_bytes) {
-        let mut word = [0; 4];
-        word[4 - src_bytes..].copy_from_slice(sample);
-        let sample = apply_gain(i32::from_le_bytes(word), gain);
-        match dst {
-            PcmLayout::Float32 => {
-                out.extend_from_slice(&(sample as f32 / 2_147_483_648.0).to_le_bytes());
-            }
-            // The upper bytes of the word.
-            _ => out.extend_from_slice(&sample.to_le_bytes()[4 - dst.bytes_per_sample()..]),
-        }
+    match src_bps {
+        16 => convert_from::<2>(src, dst, gain, out),
+        24 => convert_from::<3>(src, dst, gain, out),
+        _ => convert_from::<4>(src, dst, gain, out),
     }
 }
+
+fn convert_from<const SRC: usize>(src: &[u8], dst: PcmLayout, gain: f32, out: &mut Vec<u8>) {
+    match dst {
+        PcmLayout::Int16 => convert_each::<SRC, 2>(src, gain, out, upper_bytes),
+        PcmLayout::Int24 => convert_each::<SRC, 3>(src, gain, out, upper_bytes),
+        PcmLayout::Int32 => convert_each::<SRC, 4>(src, gain, out, upper_bytes),
+        PcmLayout::Float32 => convert_each::<SRC, 4>(src, gain, out, |sample| {
+            (sample as f32 / 2_147_483_648.0).to_le_bytes()
+        }),
+    }
+}
+
+/// Both widths are constants: a copy whose length is known only at run time costs more than the
+/// rest of the work on a sample.
+fn convert_each<const SRC: usize, const DST: usize>(
+    src: &[u8],
+    gain: f32,
+    out: &mut Vec<u8>,
+    store: impl Fn(i32) -> [u8; DST],
+) {
+    let (samples, _) = src.as_chunks::<SRC>();
+    out.clear();
+    out.resize(samples.len() * DST, 0);
+    for (sample, stored) in samples.iter().zip(out.as_chunks_mut::<DST>().0) {
+        let mut word = [0; 4];
+        word[4 - SRC..].copy_from_slice(sample);
+        *stored = store(apply_gain(i32::from_le_bytes(word), gain));
+    }
+}
+
+fn upper_bytes<const DST: usize>(sample: i32) -> [u8; DST] {
+    let mut stored = [0; DST];
+    stored.copy_from_slice(&sample.to_le_bytes()[4 - DST..]);
+    stored
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/player/exclusive/pcm.rs"]
+mod tests;
