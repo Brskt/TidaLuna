@@ -171,8 +171,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 
-    /// Whether the backend is about to send an event the page waits for in silence: the length of the
-    /// track it opens, which the SDK needs before it plays, or the track's end.
+    /// Whether the backend is about to send an event that should not wait for the idle poll: the
+    /// length of the track it opens (the SDK needs it before it plays), its answer to a play or a
+    /// pause, or the track's end.
     pub(super) fn awaits_bypass_event(&self) -> bool {
         /// Longer than the wait between two position reports of a backend.
         const END_WATCH: f64 = 1.0;
@@ -186,7 +187,9 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
                     .last_pos
                     .is_some_and(|at| self.current_duration - at < END_WATCH)
         };
-        !self.duration_announced || self.is_playing && near_the_end()
+        !self.duration_announced
+            || self.is_playing != self.backend_live
+            || self.is_playing && near_the_end()
     }
 
     fn has_handle(&self, via: Bypass) -> bool {
