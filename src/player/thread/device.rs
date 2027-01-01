@@ -908,6 +908,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// Rebuild a torn-down pipeline on the selected device at the last-heard position.
     pub(super) fn recover_audio_device(&mut self) {
+        // The ring of a paused fade goes with a stream found dead.
+        self.cancel_crossfade();
         self.rebuild_pipeline_at(self.effective_position(), OpenBy::Held);
     }
 

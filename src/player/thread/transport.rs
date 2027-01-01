@@ -252,24 +252,23 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         // holds the landing once the seek is answered.
         self.pending_resume_seek = None;
         crate::vprintln!("[PLAY]   start at {:.1}s", self.effective_position());
-        // A device loss or a refused rebuild left no stream. Resuming is the retry point: the
-        // selected device reopens, or its failure is told.
-        if self.cpal_stream.is_none() {
+        // No stream is left after a device loss or a refused rebuild, and cpal ends the held one on
+        // an error it cannot name. Resuming is the retry point: the selected device reopens, or its
+        // failure is told.
+        if self.cpal_stream.is_none() || !self.start_playback() {
             self.recover_audio_device();
-        } else {
-            self.start_playback();
         }
     }
 
-    pub(super) fn start_playback(&mut self) {
-        // Both fields are set and cleared together everywhere, and both callers reach here only with
-        // a stream: the old `else` arms were dead; a missing stream already surfaces as a
-        // `DeviceError` from `recover_audio_device`, which runs instead of this. `stream.play()`
-        // failing is the one real failure left and nothing else reports it. It is logged ungated.
+    /// `false`: the stream would not start, and nothing was resumed.
+    pub(super) fn start_playback(&mut self) -> bool {
         if let Some(ref open) = self.cpal_stream {
             match open.stream.play() {
                 Ok(()) => crate::vprintln!("[PLAY]   stream.play() OK"),
-                Err(e) => crate::verr!("[ERROR]  cpal stream.play() failed: {e}"),
+                Err(e) => {
+                    crate::verr!("[ERROR]  cpal stream.play() failed: {e}");
+                    return false;
+                }
             }
         }
         // An unanswered reposition owes this Resume to its answer.
@@ -283,6 +282,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         if let Some(ref fade) = self.pending_crossfade {
             let _ = fade.cmd_tx.send(DecodeCommand::Resume);
         }
+        true
     }
 
     pub(super) fn handle_pause(&mut self) {
