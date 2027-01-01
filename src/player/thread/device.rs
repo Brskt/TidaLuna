@@ -648,11 +648,10 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         let gain = f32::from_bits(self.volume.load(Relaxed));
         self.exclusive_gain.store(f32::to_bits(gain), Relaxed);
         crate::vprintln!("[VOLUME] {} gain seeded: {gain:.3}", via.name());
+        // The level goes back to the software gain: shared output reopens at it, and keeps it if
+        // the sync is turned off meanwhile.
         #[cfg(target_os = "windows")]
-        {
-            self.volume_sync = None;
-            self.volume_rx = None;
-        }
+        self.drop_volume_sync();
         cut
     }
 

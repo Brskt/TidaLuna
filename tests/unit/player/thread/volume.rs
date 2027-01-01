@@ -70,3 +70,18 @@ fn lifting_the_volume_toggle_mute_does_not_end_the_track() {
     assert!(!muted.load(Relaxed), "the toggle's mute stayed");
     assert!(driven.player.has_track, "the track ended");
 }
+
+/// Synced, the session holds the level and the software gain stays full. Exclusive leaves the
+/// session behind: were the sync turned off there, shared output would come back at full scale.
+#[cfg(target_os = "windows")]
+#[test]
+fn leaving_a_synced_session_puts_its_level_back_in_software() {
+    let mut h = crate::player::thread::harness::harness();
+    h.player.volume.store(1.0f32.to_bits(), Relaxed);
+    h.player.last_volume.store(0.1f32.to_bits(), Relaxed);
+
+    h.player.drop_volume_sync();
+    h.player.handle_set_volume_sync(false);
+
+    assert_eq!(f32::from_bits(h.player.volume.load(Relaxed)), 0.1);
+}

@@ -209,7 +209,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
 
     /// Leave session sync for software gain at the app's level; the next load binds again.
     #[cfg(target_os = "windows")]
-    fn drop_volume_sync(&mut self) {
+    pub(super) fn drop_volume_sync(&mut self) {
         self.volume_sync = None;
         self.volume_rx = None;
         let app_vol = self.last_volume.load(Relaxed);
