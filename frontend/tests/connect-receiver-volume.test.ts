@@ -30,7 +30,7 @@ const sent: SentIpc[] = (globalThis as any).__LUNAR_TEST_IPC__;
 const volumes = () => sent.filter((s) => s.channel === "player.volume").map((s) => s.args[0]);
 const emit = (channel: string, data: unknown) => (window as any).__LUNAR_IPC_EMIT__(channel, data);
 
-// What Rust reports after applying a controller's `setMute` or `setVolume` (`receiver/mod.rs`).
+// What Rust reports after applying a controller's `setMute` or `setVolume` (`receiver/settle.rs`).
 const rustMute = (mute: boolean, volume: number, unmuteVolume: number) =>
 	emit("connect.receiver.mute_changed", { ...rustReport(volume, unmuteVolume), mute });
 const rustVolume = (volume: number) =>
@@ -99,7 +99,7 @@ test("the mute button after a remote mute restores the level Rust would", () => 
 
 const slider = (volume: number) => store.dispatch({ type: "playbackControls/SET_VOLUME", payload: { volume } });
 const muteButton = () => store.dispatch({ type: "playbackControls/TOGGLE_MUTE" });
-// Rust started the phone's track: `receiver/mod.rs` emits this after every receiver load.
+// Rust started the phone's track: `receiver/metadata.rs` emits this after every receiver load.
 const cast = () => emit("connect.receiver.media_changed", { mediaId: "1" });
 
 let unfollow: (() => void) | undefined;

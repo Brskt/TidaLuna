@@ -30,7 +30,12 @@ async fn a_kept_track_opens_by_the_phones_last_command() {
             body: String::new(),
         };
         queue.announce(named.clone(), kept, expired);
-        crate::connect::receiver::dispatch_playback(&mut playback, &mut queue, command, &payload);
+        crate::connect::receiver::routing::dispatch_playback(
+            &mut playback,
+            &mut queue,
+            command,
+            &payload,
+        );
         outbox.take();
 
         // Plain http: the replay is refused before any network.
