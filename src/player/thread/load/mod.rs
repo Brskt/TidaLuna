@@ -1,3 +1,9 @@
+mod awaited;
+mod failed;
+mod reassert;
+
+pub(super) use awaited::AwaitedLoad;
+
 use super::PlayerThread;
 #[cfg(not(target_os = "macos"))]
 use super::bypass::queued_seek_survives;
@@ -14,28 +20,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
-
-/// A load on its way to `handle_load`. A seek made meanwhile is for its track: the live pipeline
-/// still holds the outgoing one.
-pub(super) struct AwaitedLoad {
-    pub(super) generation: u32,
-    pub(super) seek: Option<f64>,
-    /// A pause made meanwhile: the load is delivered without its auto-play.
-    pub(super) paused: bool,
-}
-
-/// Apply a `LoadSettled` for `generation`: clear `loading_gen` and any play
-/// deferred on it. Gen-matched: a stale settle cannot clear a newer load.
-pub(super) fn settle_load(
-    loading_gen: Option<u32>,
-    pending_play: Option<u32>,
-    generation: u32,
-) -> (Option<u32>, Option<u32>) {
-    (
-        loading_gen.filter(|&g| g != generation),
-        pending_play.filter(|&g| g != generation),
-    )
-}
 
 /// The queued seek names where the listener asked to be, the auto-resume only where they left
 /// off. Every reader of the pair answers here; none can disagree with the one consuming it.
@@ -80,59 +64,6 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         #[cfg(target_os = "macos")]
         let queued: Option<f64> = None;
         resolve_start_position(queued, self.pending_resume_seek)
-    }
-
-    /// What a track that failed for good leaves: nothing committed, held, playing or pinned, and
-    /// Stopped. Left standing, `has_track` and the position answer for a track that is gone, and
-    /// a re-assert minted before the failure resumes a pipeline built from a cancelled buffer.
-    /// `current_seq` stays: it names the load any event emitted now belongs to.
-    pub(super) fn abandon_failed_load(&mut self) {
-        self.set_committed_track(None);
-        self.has_track = false;
-        self.is_playing = false;
-        self.clear_seek_pin();
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.exclusive.seek_tx = None;
-            self.asio.seek_tx = None;
-        }
-        self.current_track_id = None;
-        self.played_samples.store(0, Relaxed);
-        self.current_duration = 0.0;
-        self.idle_state = PlaybackState::Stopped;
-        self.governor.buffer_progress().set_playback_active(false);
-    }
-
-    /// End the committed track for good, naming its product: the page refuses it, and the
-    /// listener's next Play loads it again. `cause` is the device failure reported just before.
-    pub(super) fn end_failed_track(
-        &mut self,
-        error: String,
-        code: MediaErrorCode,
-        cause: Option<DeviceErrorKind>,
-    ) {
-        // A completed fade is adopted here, which renames the product the error must name.
-        self.cancel_crossfade();
-        (self.callback)(PlayerEvent::MediaError {
-            error,
-            code,
-            seq: self.current_seq,
-            product_id: self.current_product_id.clone(),
-            cause,
-        });
-        if !self.duration_announced {
-            // 0, not a stale `current_duration`: the SDK's load() awaits a length either way.
-            (self.callback)(PlayerEvent::Duration(
-                0.0,
-                self.current_seq,
-                self.current_product_id.clone(),
-            ));
-        }
-        self.abandon_failed_load();
-        (self.callback)(PlayerEvent::StateChange(
-            PlaybackState::Stopped,
-            self.current_seq,
-        ));
     }
 
     /// Announce a track that is loaded and silent. The bypass backends open their device on
@@ -574,168 +505,8 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
         true
     }
-
-    pub(super) fn handle_load_started(&mut self, generation: u32) {
-        // Accept only the current generation: a stale LoadStarted (a tokio load
-        // racing an IPC load) must not regress loading_gen past a newer load/stop.
-        if generation == current_gen() {
-            self.stopped_gen = None;
-            self.abandoned = false;
-            self.loading_gen = Some(generation);
-            self.awaited_load = Some(AwaitedLoad {
-                generation,
-                seek: None,
-                paused: false,
-            });
-        }
-    }
-
-    /// A pause made while the load was fetched is newer than the intent it carries.
-    pub(super) fn paused_while_fetched(&self, generation: u32) -> bool {
-        self.awaited_load
-            .as_ref()
-            .is_some_and(|load| load.generation == generation && load.paused)
-    }
-
-    pub(super) fn handle_load_settled(&mut self, generation: u32) {
-        // A `Load` is sent before its settle: one still awaited here failed or was dropped.
-        self.awaited_load
-            .take_if(|load| load.generation == generation);
-        let (loading_gen, pending_play) =
-            settle_load(self.loading_gen, self.pending_play, generation);
-        self.loading_gen = loading_gen;
-        self.pending_play = pending_play;
-    }
-
-    pub(super) fn handle_reassert_resume(
-        &mut self,
-        want_play: bool,
-        product_id: Option<String>,
-        track_id: String,
-        read_gen: u32,
-    ) {
-        // The caller matched a mirror of this thread's state. Here the state is known: a track
-        // this thread dropped (release, failure, idle release) while the retained slot still
-        // names it is loaded again for that page, as of `read_gen`, which a later mint outranks.
-        self.own_events_of(read_gen);
-        let held = self.has_track && self.current_track_id.as_deref() == Some(track_id.as_str());
-        if !held
-            && let Some(retained) = super::retained_track()
-            && crate::player::canonical_track_id(&retained.track.url) == track_id
-        {
-            crate::vprintln!(
-                "[LOAD]   re-assert names {}, which this thread no longer holds; reloading",
-                crate::util::fmt::short_id(&track_id, 60)
-            );
-            self.orphaned = false;
-            let play = want_play || self.resume_on_reassert;
-            self.request_replay(retained.track, read_gen, play);
-            return;
-        }
-        // Applied only while `track_id` still names the committed track (see the field
-        // docs on `ReassertResume`). Erasing instead of refreshing would cost a
-        // quality-swapped track its name, and a generation cannot stand in for the id
-        // match: the newer load mints its generation before this command is minted.
-        let names_committed = self.current_track_id.as_deref() == Some(track_id.as_str());
-        if !names_committed {
-            crate::vprintln!(
-                "[LOAD]   re-assert names {}, committed is {:?}; keeping the live id",
-                crate::util::fmt::short_id(&track_id, 60),
-                self.current_track_id
-                    .as_deref()
-                    .map(|id| crate::util::fmt::short_id(id, 60))
-            );
-        }
-        if names_committed && product_id.is_some() {
-            self.current_product_id = product_id;
-        }
-        // A page names the retained track again, by a load of its own.
-        if names_committed {
-            self.orphaned = false;
-        }
-        // Same-track re-assert (boombox does stop()+load(same)): its load() awaits
-        // `mediaduration` before the instance is seekable, but the idempotent skip
-        // never re-runs handle_load: that event is never re-emitted and boombox's
-        // load() stalls, dropping later progress-bar seeks. Re-emit Duration (at the
-        // committed track's seq), letting the re-load resolve and stay seekable.
-        if self.current_duration > 0.0 {
-            (self.callback)(PlayerEvent::Duration(
-                self.current_duration,
-                self.current_seq,
-                self.current_product_id.clone(),
-            ));
-        }
-        // Same re-drive for the format snapshot the renderer nulls on every
-        // forwarded load (None on ASIO/exclusive-probed tracks -> no stale send).
-        if let Some(fmt) = self.last_media_format {
-            (self.callback)(fmt.to_event());
-        }
-        // Resume if the track was playing pre-stop (resume_on_reassert) or the
-        // load carried the user's play-intent (want_play); the resume then drives
-        // StateChange(Active), resolving boombox's post-duration active await so
-        // it applies the assetPosition and completes.
-        if self.resume_on_reassert || want_play {
-            self.handle_play();
-        }
-    }
-
-    pub(super) fn handle_load_failed(
-        &mut self,
-        error: String,
-        code: MediaErrorCode,
-        seq: u32,
-        load_gen: u32,
-        product_id: Option<String>,
-    ) {
-        // Superseded load (stop() keeps its task alive; abort is
-        // cooperative): checked at processing time, like handle_load's
-        // stale-Load gate; it also covers send/process races.
-        if load_gen != current_gen() {
-            crate::vprintln!("[LOAD #{load_gen}] stale LoadFailed, ignoring");
-            return;
-        }
-        // The failed load's own owner: a cast's that failed is the controller's to hear.
-        self.own_events_of(load_gen);
-        // No answer for a page's load: no length follows, which leaves the SDK's load() pending
-        // for the page to load again. A cast's controller hears it as any failed fetch.
-        let pending = code == MediaErrorCode::NoConnection
-            && self.event_owner.get() == crate::player::LoadOrigin::Local;
-        let code = match code {
-            MediaErrorCode::NoConnection if !pending => MediaErrorCode::NoSuchFile,
-            code => code,
-        };
-        // The SDK's reset() left the replaced track paused; a Play would now resume it under
-        // the failed product. Ended at this load's seq, the next Play re-arms the failed track.
-        let retire = super::transport::decide_failed_load(self.has_track, self.is_playing)
-            == super::transport::FailedLoad::Retire;
-        // Ahead of the error for a pending load: the page's state for it has to outlast Stopped.
-        if retire && pending {
-            self.handle_release(seq);
-        }
-        // Error first (cause), then Duration(0) (effect): the SDK's load()
-        // awaits `mediaduration` with no timeout, and 0 is its own
-        // unknown-duration sentinel.
-        // The failed load's own id, carried on the command: this runs before
-        // `handle_load`; the thread is still committed to the previous track, and
-        // `self.current_product_id` would name it instead.
-        (self.callback)(PlayerEvent::MediaError {
-            error,
-            code,
-            seq,
-            product_id: product_id.clone(),
-            cause: None,
-        });
-        if pending {
-            crate::vprintln!("[LOAD #{load_gen}] no answer: left to the page");
-        } else {
-            (self.callback)(PlayerEvent::Duration(0.0, seq, product_id));
-            if retire {
-                self.handle_release(seq);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/player/thread/load.rs"]
+#[path = "../../../../tests/unit/player/thread/load.rs"]
 mod tests;

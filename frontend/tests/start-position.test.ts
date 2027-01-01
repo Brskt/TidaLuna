@@ -1,4 +1,4 @@
-// Tests the position Rust announces as a load starts (`starttime`, src/player/thread/load.rs). It
+// Tests the position Rust announces as a load starts (`starttime`, src/player/thread/load/). It
 // is the page's to show, never the SDK's to adopt: its `currentTime` holds the position its
 // own load() was given until that load resolves, and reads it to restore a track at launch.
 
