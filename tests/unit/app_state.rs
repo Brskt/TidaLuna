@@ -1,10 +1,10 @@
-//! Tests for `src/app_state.rs`, attached to it by `#[path]`.
+//! Tests for `src/app_state/mod.rs`, attached to it by `#[path]`.
 
 use std::sync::Arc;
 
 use super::{
-    AppState, MeasuredDuration, PagePhase, PassStood, PluginCredential, Ticket, TokenCommit,
-    TokenGrant, UserCommit, end_page_music, js_string_literal, settle_recorded_duration,
+    AppState, MeasuredDuration, PluginCredential, TokenCommit, TokenGrant, UserCommit,
+    end_page_music, settle_recorded_duration,
 };
 use crate::bridge::PlayerBridgeEvent;
 use crate::platform::secure_store::{ClientBinding, StoredTokenState, TokenGeneration};
@@ -45,14 +45,6 @@ fn a_fresh_measurement_of_a_named_track_replaces_the_earlier_one() {
         settle_recorded_duration(Some(measured(Some("A"), 300.0)), measured(Some("A"), 301.5));
 
     assert_eq!(slot.map(|m| m.secs), Some(301.5));
-}
-
-#[test]
-fn js_string_literal_escapes_line_and_paragraph_separators() {
-    // serde_json leaves U+2028/U+2029 raw (RFC 8259), but they are JS line
-    // terminators; \u-escape them for the literal to stay valid in any position.
-    assert_eq!(js_string_literal("a\u{2028}b"), "\"a\\u2028b\"");
-    assert_eq!(js_string_literal("a\u{2029}b"), "\"a\\u2029b\"");
 }
 
 /// What the page had queued for itself: a position and a state, both its own track's.
@@ -109,56 +101,6 @@ async fn the_end_of_a_page_leaves_a_cast_playing() {
     assert!(
         events.is_empty() && time.is_none(),
         "what the page queued is its own either way"
-    );
-}
-
-/// A reload keeps the session, not one plugin of the page: the plugins the old page left waiting
-/// on a store move would be injected a second time by the new page's own pass.
-#[test]
-fn a_new_page_drops_the_plugins_the_old_one_left_waiting() {
-    let mut page = PagePhase::default();
-    page.next();
-    page.wait([("https://x/A".to_string(), "A".to_string())].into());
-
-    page.next();
-
-    assert!(
-        page.take_waiting().is_empty(),
-        "the old page's waiting plugins carried over"
-    );
-}
-
-/// A store move's answer loads its plugins only once a pass tried every plugin, counting the rest
-/// as live. A later pass that could not prepare one takes that back: the answer after it would
-/// load a dependant against a library that never started.
-#[test]
-fn the_last_pass_of_a_page_says_whether_its_plugins_were_all_tried() {
-    let mut page = PagePhase::default();
-    let ticket = Ticket {
-        epoch: 1,
-        page: page.next(),
-        signed_out: 0,
-    };
-    let other = Ticket {
-        epoch: 2,
-        page: ticket.page,
-        signed_out: 0,
-    };
-    assert_eq!(page.pass_stood(ticket), PassStood::NotYet);
-
-    page.mark_loaded(ticket);
-    assert_eq!(page.pass_stood(ticket), PassStood::Completed);
-    assert_eq!(
-        page.pass_stood(other),
-        PassStood::NotYet,
-        "a pass of another session vouched for this one"
-    );
-
-    page.mark_incomplete(ticket);
-    assert_eq!(
-        page.pass_stood(ticket),
-        PassStood::Incomplete,
-        "an earlier complete pass outweighed the later one that could not load everything"
     );
 }
 

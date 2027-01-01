@@ -1,5 +1,8 @@
+mod js;
+mod message;
+mod page;
+
 use cef::*;
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,81 +10,12 @@ use std::sync::{Arc, Mutex};
 use crate::platform::secure_store::ClientBinding;
 use crate::ui::nav::LoginProof;
 
-pub(crate) type IpcCallback = Arc<Mutex<dyn cef::wrapper::message_router::BrowserSideCallback>>;
-
-/// A query whose work runs off the UI thread: its answer, and the token the page's cancel
-/// fires. A read stops at once; a request that may write stops only while it waits for a permit.
-pub(crate) struct PendingQuery {
-    pub(crate) callback: IpcCallback,
-    pub(crate) cancel: tokio_util::sync::CancellationToken,
-}
-
-#[derive(Deserialize, Debug)]
-pub(crate) struct IpcMessage {
-    pub(crate) channel: String,
-    #[serde(default)]
-    pub(crate) args: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub(crate) id: Option<String>,
-    /// Caller capability, resolved to a `Caller` at ingress. A reserved envelope field, not a
-    /// positional argument: `arg(i)` indices stay correct; absent rather than a parse failure for
-    /// unattributed callers. Omitted from `Display` below on purpose. It must not reach the log.
-    #[serde(default)]
-    pub(crate) cap: Option<String>,
-    /// Bytes of the request as it arrived: what a queue holding the message is charged.
-    #[serde(skip)]
-    pub(crate) raw_len: usize,
-}
-
-impl std::fmt::Display for IpcMessage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "IpcMessage {{ channel: {:?}, args: [", self.channel)?;
-        for (i, arg) in self.args.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            let s = arg.to_string();
-            if s.len() > 200 {
-                write!(
-                    f,
-                    "{}...({} chars)",
-                    crate::util::truncate_str(&s, 200),
-                    s.len()
-                )?;
-            } else {
-                write!(f, "{s}")?;
-            }
-        }
-        write!(f, "]")?;
-        if let Some(id) = &self.id {
-            write!(f, ", id: {id:?}")?;
-        }
-        write!(f, " }}")
-    }
-}
-
-impl IpcMessage {
-    /// Parses a renderer `cefQuery` request, recording its length in `raw_len`.
-    pub(crate) fn parse(raw: &str) -> serde_json::Result<Self> {
-        let mut msg: Self = serde_json::from_str(raw)?;
-        msg.raw_len = raw.len();
-        Ok(msg)
-    }
-
-    pub(crate) fn arg(&self, index: usize) -> &str {
-        self.args.get(index).and_then(|v| v.as_str()).unwrap_or("")
-    }
-
-    /// A screen coordinate, rounded: the page measures in CSS pixels, which can be fractional.
-    /// `None` for an absent or non-numeric argument, or one outside `i32`.
-    pub(crate) fn pixel_arg(&self, index: usize) -> Option<i32> {
-        let px = self.args.get(index)?.as_f64()?.round();
-        // `as` would saturate an out-of-range value into a point nobody asked for.
-        (f64::from(i32::MIN)..=f64::from(i32::MAX))
-            .contains(&px)
-            .then_some(px as i32)
-    }
-}
+pub(crate) use js::{
+    emit_ipc_event, emit_ipc_event_with_args, emit_ipc_event_with_data, escape_js_line_terminators,
+    eval_js, exec_js_on_frame, js_emit_call, js_emit_data, js_string_literal,
+};
+pub(crate) use message::{IpcCallback, IpcMessage, PendingQuery};
+pub(crate) use page::{PagePhase, PageUser, PassStood, Ticket};
 
 /// A track length and the track it was measured on. The identity cannot be recovered
 /// later: the current-metadata slot has already moved on to the next track.
@@ -167,126 +101,6 @@ fn settle_recorded_duration(
         return current;
     }
     Some(measured)
-}
-
-/// The session and the main document a piece of plugin work was started for. Neither outlives a
-/// change: a logout bumps the epoch, a reload or a navigation the page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ticket {
-    pub(crate) epoch: u64,
-    pub(crate) page: u64,
-    /// How many times a page signed out: work started before the page reported no user is not
-    /// for the page after it, though the document and the session both stayed.
-    pub(crate) signed_out: u64,
-}
-
-/// What the running document said of its user. It lives with the document: a new one starts
-/// unreported.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PageUser {
-    #[default]
-    Unreported,
-    /// TIDAL's page cleared its session: it shows the sign-in screen, whatever Rust still holds.
-    SignedOut,
-}
-
-/// What a main document holds of the plugin loading, gone with it. A reload keeps the session but
-/// not one plugin of the page: work started for the old document must neither run in the new one,
-/// before it pinned the host modules its plugins resolve through, nor be counted there.
-#[derive(Default)]
-pub(crate) struct PagePhase {
-    generation: u64,
-    user: PageUser,
-    /// Counts the sign-outs, never reset: a ticket taken before one never equals one after.
-    sign_outs: u64,
-    /// How the last load pass of this page ended. The last one wins: a later pass that could not
-    /// load everything takes back what an earlier one vouched for.
-    pass_end: PassEnd,
-    /// The plugins a pass left waiting on a store move's answer, url to name.
-    waiting: HashMap<String, String>,
-}
-
-#[derive(Default)]
-enum PassEnd {
-    #[default]
-    Pending,
-    Completed(Ticket),
-    Incomplete(Ticket),
-}
-
-/// What a page's load passes stand for, asked under one ticket.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PassStood {
-    /// No pass of this ticket ended yet: the pass to come reads the rows itself.
-    NotYet,
-    /// Every enabled plugin was tried: the ones not failed are live, parked on a store move, or
-    /// kept on without running and told why.
-    Completed,
-    /// A pass ended without trying every plugin, or was refused: nothing loads the rest here.
-    Incomplete,
-}
-
-impl PagePhase {
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// A new main document: nothing of the old one carries over.
-    pub(crate) fn next(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.pass_end = PassEnd::Pending;
-        self.waiting.clear();
-        self.user = PageUser::Unreported;
-        self.generation
-    }
-
-    /// The page reported no user. True only on the first report of a document: a second clear
-    /// changes nothing, and moves no ticket.
-    pub(crate) fn sign_out(&mut self) -> bool {
-        if self.user == PageUser::SignedOut {
-            return false;
-        }
-        self.user = PageUser::SignedOut;
-        self.sign_outs = self.sign_outs.wrapping_add(1);
-        true
-    }
-
-    /// The same document left its sign-in screen for the app: what it reported no longer holds.
-    pub(crate) fn user_returned(&mut self) {
-        self.user = PageUser::Unreported;
-    }
-
-    pub(crate) fn user(&self) -> PageUser {
-        self.user
-    }
-
-    pub(crate) fn sign_outs(&self) -> u64 {
-        self.sign_outs
-    }
-
-    pub(crate) fn mark_loaded(&mut self, ticket: Ticket) {
-        self.pass_end = PassEnd::Completed(ticket);
-    }
-
-    pub(crate) fn mark_incomplete(&mut self, ticket: Ticket) {
-        self.pass_end = PassEnd::Incomplete(ticket);
-    }
-
-    pub(crate) fn pass_stood(&self, ticket: Ticket) -> PassStood {
-        match self.pass_end {
-            PassEnd::Completed(of) if of == ticket => PassStood::Completed,
-            PassEnd::Incomplete(of) if of == ticket => PassStood::Incomplete,
-            _ => PassStood::NotYet,
-        }
-    }
-
-    pub(crate) fn wait(&mut self, plugins: HashMap<String, String>) {
-        self.waiting.extend(plugins);
-    }
-
-    pub(crate) fn take_waiting(&mut self) -> HashMap<String, String> {
-        std::mem::take(&mut self.waiting)
-    }
 }
 
 /// What a session that has just ended, or a page that signed out, was still holding, for the
@@ -905,90 +719,6 @@ pub(crate) fn with_media_controls(
     with_state(|state| state.media_controls = Some(controls));
 }
 
-pub(crate) fn exec_js_on_frame(frame: &Frame, js: &str) {
-    let code = CefString::from(js);
-    let url = CefString::from("");
-    frame.execute_java_script(Some(&code), Some(&url), 0);
-}
-
-/// Dispatch JS to the renderer's main frame; false if no frame. Targeting the main
-/// frame regardless of origin is safe: payloads are injection-safe and secret-free,
-/// and subframe-drivable channels are gated upstream.
-pub(crate) fn eval_js(js: &str) -> bool {
-    let browser = with_state(|state| state.browser.clone());
-    if let Some(Some(browser)) = browser
-        && let Some(frame) = browser.main_frame()
-    {
-        exec_js_on_frame(&frame, js);
-        true
-    } else {
-        false
-    }
-}
-
-const IPC_EMIT_PREFIX: &str =
-    "if(typeof window.__LUNAR_IPC_EMIT__==='function')window.__LUNAR_IPC_EMIT__(";
-
-// Escape U+2028/U+2029 (JS line terminators serde leaves raw inside string
-// literals): an embedded value can't terminate the statement.
-pub(crate) fn escape_js_line_terminators(s: String) -> String {
-    // Fast path: U+2028/U+2029 are vanishingly rare; avoid two full-string
-    // scans + an allocation when neither is present (the normal case).
-    if !s.contains(['\u{2028}', '\u{2029}']) {
-        return s;
-    }
-    s.replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
-// JSON-encode as a JS string literal: a controlled value can't break out and inject.
-pub(crate) fn js_string_literal(s: &str) -> String {
-    escape_js_line_terminators(serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()))
-}
-
-/// `json` as a JS expression whose value is the one JSON describes. Spliced raw as an object
-/// literal instead, a `"__proto__"` key would set the object's prototype, not make an own key.
-pub(crate) fn js_json_expr(json: &str) -> String {
-    format!("JSON.parse({})", js_string_literal(json))
-}
-
-/// The JS that hands `args`, JS expressions, to the page's listeners on `channel`.
-pub(crate) fn js_emit_call(channel: &str, args: &[String]) -> String {
-    // The channel only: the args may carry a plugin's data.
-    crate::vprintln2!(
-        "[IPC]    Rust -> JS {}",
-        crate::ui::log_safe_channel(channel)
-    );
-    let mut js = format!("{IPC_EMIT_PREFIX}{}", js_string_literal(channel));
-    for arg in args {
-        js.push(',');
-        js.push_str(arg);
-    }
-    js.push_str(");");
-    js
-}
-
-/// The JS that hands `data` to the page's listeners on `channel`; `None` when it does not serialize.
-pub(crate) fn js_emit_data(channel: &str, data: &impl serde::Serialize) -> Option<String> {
-    let json = serde_json::to_string(data).ok()?;
-    Some(js_emit_call(channel, &[js_json_expr(&json)]))
-}
-
-pub(crate) fn emit_ipc_event(channel: &str) {
-    let _ = eval_js(&js_emit_call(channel, &[]));
-}
-
-pub(crate) fn emit_ipc_event_with_args(channel: &str, args: &[&str]) {
-    let args_js: Vec<String> = args.iter().copied().map(js_string_literal).collect();
-    let _ = eval_js(&js_emit_call(channel, &args_js));
-}
-
-pub(crate) fn emit_ipc_event_with_data(channel: &str, data: &impl serde::Serialize) {
-    if let Some(js) = js_emit_data(channel, data) {
-        let _ = eval_js(&js);
-    }
-}
-
 pub(crate) fn toggle_devtools() {
     let browser = with_state(|state| state.browser.clone());
     if let Some(Some(browser)) = browser
@@ -1003,5 +733,5 @@ pub(crate) fn toggle_devtools() {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/app_state.rs"]
+#[path = "../../tests/unit/app_state.rs"]
 mod tests;
