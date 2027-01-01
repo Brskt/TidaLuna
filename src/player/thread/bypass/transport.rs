@@ -213,3 +213,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/player/thread/bypass/transport.rs"]
+mod tests;

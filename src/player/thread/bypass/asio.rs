@@ -371,3 +371,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/player/thread/bypass/asio.rs"]
+mod tests;

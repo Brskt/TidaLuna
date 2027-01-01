@@ -354,3 +354,7 @@ impl LostEndpoint {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/player/thread/bypass/exclusive.rs"]
+mod tests;

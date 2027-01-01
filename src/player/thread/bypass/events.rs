@@ -334,3 +334,7 @@ impl<F: Fn(PlayerEvent) + Send + 'static> PlayerThread<F> {
         (had_track, was_playing)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/player/thread/bypass/events.rs"]
+mod tests;
