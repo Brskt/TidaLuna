@@ -21,6 +21,8 @@ pub(in crate::player::thread) enum StreamFault {
     DefaultGone,
     /// The stream's own device is gone or its stream invalidated.
     Lost,
+    /// The ring of the card ran dry: cpal restarts the stream by itself.
+    Underrun,
     Unknown,
 }
 
@@ -37,6 +39,7 @@ pub(in crate::player::thread) fn classify_stream_error(
         }
         cpal::ErrorKind::DeviceChanged if default_exists() => StreamFault::Rerouted,
         cpal::ErrorKind::DeviceChanged => StreamFault::DefaultGone,
+        cpal::ErrorKind::Xrun => StreamFault::Underrun,
         _ => StreamFault::Unknown,
     }
 }
@@ -45,7 +48,7 @@ pub(in crate::player::thread) fn classify_stream_error(
 /// lost default's own render error follows it by milliseconds, as an unknown one.
 pub(in crate::player::thread) fn record_stream_fault(flag: &AtomicU8, fault: StreamFault) {
     let code = match fault {
-        StreamFault::Rerouted => return,
+        StreamFault::Rerouted | StreamFault::Underrun => return,
         StreamFault::DefaultGone => STREAM_ERR_DEFAULT_GONE,
         StreamFault::Lost => STREAM_ERR_DEVICE_LOST,
         StreamFault::Unknown => STREAM_ERR_UNKNOWN,
@@ -409,6 +412,7 @@ fn open_with_config(
                     crate::vprintln!("[CPAL]   Default output gone, none left: {err}");
                 }
                 StreamFault::Lost => crate::vprintln!("[CPAL]   Stream error (device lost): {err}"),
+                StreamFault::Underrun => crate::vprintln!("[CPAL]   Underrun: {err}"),
                 StreamFault::Unknown => crate::vprintln!("[CPAL]   Stream error: {err}"),
             }
             record_stream_fault(&err_flag, fault);
