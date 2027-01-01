@@ -1,5 +1,5 @@
 //! Tests for `src/player/thread/bypass/mod.rs`, attached to it by `#[path]`, and for the switches
-//! between outputs of `device.rs`. Each other source of `bypass/` has its own file.
+//! between outputs of `device/`. Each other source of `bypass/` has its own file.
 
 use super::fixture::{
     NO_SUCH_DEVICE_A, NO_SUCH_DEVICE_B, ReplayableTrack, hold_a_dash_track, hold_a_landed_track,

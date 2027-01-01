@@ -5,7 +5,7 @@
 //! owes without a container to demux.
 //!
 //! The decode loop starts PAUSED, and that default carries weight: rebuilding the pipeline on a
-//! device change while the listener is paused sends no resume at all (`device.rs`, under
+//! device change while the listener is paused sends no resume at all (`device/rebuild.rs`, under
 //! `if was_playing`), and the seek it does send leaves `paused` alone: the new thread's silence
 //! rests on the default and nothing else. A test driving a real decode thread owes it a
 //! `DecodeCommand::Resume`, and the probe runs before the command loop, which is why one needing

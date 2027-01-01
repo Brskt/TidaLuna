@@ -884,7 +884,7 @@ impl Read for RamBuffer {
                 );
                 if starved_cycles >= STALL_CYCLES {
                     // Only this reader is told. Setting `error` or `cancelled` would outlive the
-                    // stall: three paths in `device.rs` respawn a decoder on this same buffer,
+                    // stall: three paths in `device/` respawn a decoder on this same buffer,
                     // two of them without consulting `is_reusable()`; a shared flag would turn
                     // an ordinary device switch into a dead track. Leaving `Inner` untouched lets
                     // a later respawn read on normally if the writer was alive after all.
