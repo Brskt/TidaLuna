@@ -1,7 +1,12 @@
-//! Tests for `src/player/buffer.rs`, attached to it by `#[path]`.
+//! Tests for `src/player/buffer/mod.rs`, attached to it by `#[path]`.
 
-use super::*;
+use super::fixture::parked;
+use super::{DownloadFailure, DownloadOwner, RamBuffer, ReadStop};
+use crate::audio::bandwidth::GovernorHandle;
 use std::io::{Read, Seek};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use tokio_util::sync::CancellationToken;
 
 /// A reader starved at the download frontier parks inside `read`, where it answers no command.
 /// Whoever joins that thread waits with it; retiring the reader has to end the wait on the
@@ -214,46 +219,6 @@ fn the_three_ways_a_read_fails_report_three_kinds() {
     }
 }
 
-/// Which stop it was has to survive the trip through `io::Error`, because the kind cannot say:
-/// `Other` is shared with symphonia, which mints its own inside the Vorbis bit reader. Read back
-/// off the payload, the site that knew why is the site that says so, and a real failure must
-/// not read back as a stop, since the answers the two owe the queue are opposite.
-#[test]
-fn a_stop_carries_which_stop_it_was() {
-    let mut sink = [0u8; 16];
-
-    let (cancelled, _writer) = RamBuffer::new_for_test(1024);
-    cancelled.cancel();
-    let err = cancelled
-        .clone()
-        .read(&mut sink)
-        .expect_err("a cancelled buffer cannot read");
-    assert_eq!(ReadStop::from_io(&err), Some(ReadStop::StreamCancelled));
-
-    let (buffer, _writer2) = RamBuffer::new_for_test(1024);
-    let retired = Arc::new(AtomicBool::new(true));
-    let err = buffer
-        .with_reader_cancel(retired)
-        .read(&mut sink)
-        .expect_err("a retired reader cannot read");
-    assert_eq!(ReadStop::from_io(&err), Some(ReadStop::ReaderRetired));
-
-    let (failed, writer3) = RamBuffer::new_for_test(1024);
-    writer3.finish_with_error(
-        DownloadFailure::Network,
-        "network error after 8 reconnects".to_string(),
-    );
-    let err = failed
-        .clone()
-        .read(&mut sink)
-        .expect_err("a failed download cannot read");
-    assert_eq!(
-        ReadStop::from_io(&err),
-        None,
-        "a dead network is not a stop anyone asked for"
-    );
-}
-
 /// A staged track is published while it is still filling, and becoming current is a fact
 /// about the BUFFER. The download's two decisions (which bucket pays, which url a
 /// reconnect uses) are read from it per chunk, and the handover reaches a task that was
@@ -323,44 +288,6 @@ fn a_clone_is_not_a_different_stream() {
     assert!(
         !first.is_same_stream(&second),
         "same size, different download"
-    );
-}
-
-/// A seek near the start probes past the frontier, then comes back into the head. The restart that
-/// probe armed must keep the head, or the track never reaches the disk cache; a stream back from
-/// the head's end then completes it.
-#[test]
-fn a_restart_ahead_keeps_the_head_and_a_return_to_its_end_makes_the_file_whole() {
-    let (buffer, writer) = RamBuffer::new_for_test(100);
-    writer.write_counted(&[1u8; 40]);
-    assert!(
-        !writer.reset_for_range(70),
-        "a stream opened past the head does not continue it"
-    );
-    writer.write_counted(&[3u8; 30]);
-
-    let mut reader = buffer.clone();
-    let mut head = [0u8; 40];
-    reader
-        .read_exact(&mut head)
-        .expect("the head is still in memory after a restart ahead of it");
-    assert_eq!(head, [1u8; 40]);
-
-    assert!(
-        writer.reset_for_range(40),
-        "a stream from the head's end continues it"
-    );
-    writer.write_counted(&[2u8; 60]);
-    writer.set_ciphertext(
-        tempfile::NamedTempFile::new().expect("a temp file for the staged ciphertext"),
-        100,
-    );
-    writer.finish();
-
-    assert!(buffer.is_complete(), "every byte from 0 arrived in order");
-    assert!(
-        buffer.take_ciphertext().is_some(),
-        "a track the listener seeked once near its start never reached the disk cache"
     );
 }
 
@@ -503,27 +430,6 @@ fn barred_bytes_never_reach_the_cache() {
     assert!(buffer.take_ciphertext().is_none());
 }
 
-/// A decoder's buffer with nothing landed, a reader of it parked in a thread.
-fn parked() -> (
-    RamBuffer,
-    RamBufferWriter,
-    std::sync::mpsc::Receiver<Option<ReadStop>>,
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    let (buffer, writer) = RamBuffer::new_for_test(1024);
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut reader = buffer.clone().with_reader_cancel(cancel.clone());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let read = std::io::Read::read(&mut reader, &mut [0; 8]);
-        let _ = tx.send(read.err().and_then(|e| ReadStop::from_io(&e)));
-    });
-    while !buffer.is_stalled() {
-        std::thread::yield_now();
-    }
-    (buffer, writer, rx, cancel)
-}
-
 /// A seek never reaches a decoder's probe: cut short, that fails the track for good.
 #[test]
 fn a_seek_leaves_a_probing_decoder_parked() {
@@ -578,37 +484,6 @@ fn a_read_cut_in_a_hole_leaves_the_end_known() {
     assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0);
 }
 
-/// Who a download waits for: a listener who is playing and whose decoder is dry.
-#[test]
-fn only_a_playing_decoder_is_a_listener() {
-    let (buffer, writer, _read, cancel) = parked();
-    let progress = writer.governor().buffer_progress().clone();
-    assert_eq!(writer.waiter(), Waiter::Nobody, "paused");
-    progress.set_playback_active(true);
-    assert_eq!(writer.waiter(), Waiter::Listener);
-    let cast = crate::player::OriginCell::new(crate::player::LoadOrigin::Connect);
-    buffer.follow_owner(Arc::new(cast));
-    assert_eq!(writer.waiter(), Waiter::Loader, "a cast");
-    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-    buffer.wake_readers();
-}
-
-/// A probe on the control thread is a load: it has to be able to fail.
-#[test]
-fn a_probe_is_no_listener() {
-    let (buffer, writer) = RamBuffer::new_for_test(1024);
-    let progress = writer.governor().buffer_progress().clone();
-    progress.set_playback_active(true);
-    let mut reader = buffer.clone();
-    let parked = std::thread::spawn(move || std::io::Read::read(&mut reader, &mut [0; 8]));
-    while !buffer.is_stalled() {
-        std::thread::yield_now();
-    }
-    assert_eq!(writer.waiter(), Waiter::Loader);
-    buffer.cancel();
-    let _ = parked.join();
-}
-
 /// A head still arriving is the track: another output starts on it with no new load. A download
 /// that failed is not, and takes one.
 #[test]
@@ -620,16 +495,4 @@ fn a_held_head_is_reusable_while_its_download_stands() {
     writer.reset_for_range(500);
     writer.finish_with_error(DownloadFailure::Source, "refused".into());
     assert!(!buffer.is_reusable());
-}
-
-/// A download that ended is asking no more, whatever it met on the way: a reader of a hole would
-/// wait for ever.
-#[test]
-fn a_download_that_ends_stops_retrying() {
-    let (buffer, writer) = RamBuffer::new_for_test(1_000);
-    let reader = buffer.with_reader_cancel(Default::default());
-    writer.set_retrying(true);
-    assert!(reader.lost_host());
-    writer.finish();
-    assert!(!reader.lost_host());
 }

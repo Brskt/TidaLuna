@@ -1,7 +1,13 @@
+mod stop;
+mod write;
+
+pub use stop::{DownloadFailure, ReadStop};
+pub use write::Waiter;
+
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{Relaxed, Release},
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -18,82 +24,6 @@ const INITIAL_BUFFER_CAP: usize = 2 * 1024 * 1024; // 2 MB
 /// governed download rate this lookahead arrives in well under a restart's
 /// TTFB; keep it small enough that waiting never loses to restarting.
 const SEEK_LOOKAHEAD: u64 = 32 * 1024; // 32 KB
-
-/// Why a download gave up. Kept alongside the message because the two answers the
-/// reader owes are opposite: a dead connection raises the no-connection banner and
-/// holds the queue where it is, an unusable source reports a media error and lets the
-/// queue advance. Reported as one kind, they were indistinguishable, and every source
-/// failure borrowed the network's answer.
-#[derive(Clone, Copy)]
-pub enum DownloadFailure {
-    /// The connection is gone: a send that never left, or a reconnect budget spent unanswered.
-    Network,
-    /// The connection worked and its answer is unusable: a rejected status, a key that does not
-    /// decrypt, or a status the reconnects still met when their budget ran out.
-    Source,
-}
-
-/// Why a read stopped because someone asked. Carried INSIDE the error rather than encoded as its
-/// kind, because `ErrorKind` is shared with std and symphonia, which mints `Other` for two
-/// meanings of its own: a stop deduced from a kind is a guess, read off the payload it is a fact.
-///
-/// The kind stays `Other` all the same: `Interrupted` is the one kind symphonia's
-/// `read_buf_exact` retries without limit, and both stops here are latched, so every retry
-/// returns at once and spins the decode thread at full CPU.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ReadStop {
-    /// The whole buffer was cancelled: no reader of it is served again.
-    StreamCancelled,
-    /// This reader alone was retired (a stale exclusive stream after a mode switch) while
-    /// the buffer goes on serving whoever else holds it.
-    ReaderRetired,
-    /// A seek is waiting on this decoder, which is parked for bytes: it reads on after it.
-    SeekPending,
-    /// The read asked for bytes nobody holds, and was told not to wait for them.
-    Unheld,
-}
-
-impl ReadStop {
-    /// Reads the stop back off an error a decoder caught, and owns that discrimination: no
-    /// consumer has to re-derive it from a kind.
-    pub fn from_io(err: &io::Error) -> Option<Self> {
-        err.get_ref()?.downcast_ref::<Self>().copied()
-    }
-
-    /// Which deliberate stop ended a read, if that is what ended it. Asked of the error's payload
-    /// rather than of its kind, because `ErrorKind::Other` is a shared vocabulary: the buffer keeps
-    /// every real failure out of it by naming discipline alone, and symphonia mints its own `Other`
-    /// inside the Vorbis bit reader. The payload is put there by the site that knew why.
-    pub fn of(e: &symphonia::core::errors::Error) -> Option<Self> {
-        match e {
-            symphonia::core::errors::Error::IoError(io) => Self::from_io(io),
-            _ => None,
-        }
-    }
-}
-
-impl std::fmt::Display for ReadStop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::StreamCancelled => "streaming cancelled",
-            Self::ReaderRetired => "reader retired",
-            Self::SeekPending => "a seek is waiting",
-            Self::Unheld => "bytes not held",
-        })
-    }
-}
-
-impl std::error::Error for ReadStop {}
-
-/// Who waits on a download's next byte, which decides how long it may stay away.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Waiter {
-    Nobody,
-    /// A load or a staging, which has to be able to fail.
-    Loader,
-    /// A decoder out of audio with the listener waiting on it.
-    Listener,
-}
 
 /// Who a download belongs to, which settles the bandwidth class its bytes are charged to
 /// and where a reconnect looks for a credential.
@@ -138,26 +68,6 @@ struct DownloadHandle {
     /// The governor pacing the download, whose seek boost a far read asks for. `None` for a
     /// buffer that arrived complete: no download, and `read` never arms a restart on it.
     governor: Option<GovernorHandle>,
-}
-
-impl DownloadFailure {
-    /// The two kinds a reader can tell apart. `Other` stays reserved for the deliberate
-    /// stops above, which announce nothing.
-    fn kind(self) -> io::ErrorKind {
-        match self {
-            Self::Network => io::ErrorKind::ConnectionAborted,
-            Self::Source => io::ErrorKind::InvalidData,
-        }
-    }
-}
-
-impl std::fmt::Display for DownloadFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Network => "connection gone",
-            Self::Source => "source unusable",
-        })
-    }
 }
 
 /// Where a wait for the first `target` bytes stands, as one answer.
@@ -958,195 +868,10 @@ impl MediaSource for RamBuffer {
     }
 }
 
-impl RamBufferWriter {
-    /// Write decrypted data to the buffer. Returns true if data was accepted,
-    /// false if discarded due to a pending restart.
-    pub fn write_counted(&self, data: &[u8]) -> bool {
-        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
-        // Discard writes if a restart is pending (stale data from old range)
-        if inner.restart_target.is_some() {
-            return false;
-        }
-        inner.aside = None;
-        let abs_written = match inner.window.as_mut() {
-            Some(window) => {
-                window.data.extend_from_slice(data);
-                window.end()
-            }
-            None => {
-                inner.data.extend_from_slice(data);
-                inner.data.len() as u64
-            }
-        };
-        self.shared.written.store(abs_written, Relaxed);
-        self.shared.cvar.notify_all();
-        self.shared.async_notify.notify_one();
-        true
-    }
-
-    /// Park the completed ciphertext staging file for the cache writer. Called
-    /// once, at EOF - never on the per-chunk path.
-    pub fn set_ciphertext(&self, staged: tempfile::NamedTempFile, len: u64) {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ciphertext = Some((staged, len));
-    }
-
-    pub fn finish(&self) {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.finished = true;
-        // Still set after the end, it would leave a reader of a hole waiting for ever.
-        inner.retrying = false;
-        self.shared.cvar.notify_all();
-        self.shared.async_notify.notify_one();
-    }
-
-    /// End the download on a failure. `cause` decides what the listener is told: it
-    /// answers "is the connection gone", never "how bad does this look".
-    pub fn finish_with_error(&self, cause: DownloadFailure, msg: String) {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.error = Some((cause, msg));
-        inner.finished = true;
-        self.shared.cvar.notify_all();
-        self.shared.async_notify.notify_one();
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.shared.cancelled_atomic.load(Relaxed)
-    }
-
-    /// Who the bytes being written belong to right now. Read per chunk and per reconnect
-    /// rather than captured at spawn: adoption changes the answer mid-download, and the
-    /// two decisions that follow from it (which bucket pays, which url reconnects) have
-    /// to change with it.
-    pub fn owner(&self) -> DownloadOwner {
-        DownloadOwner::from_bits(self.shared.download.owner.load(Relaxed))
-    }
-
-    /// Who waits on the next byte. A staging has to be able to fail: a load refuses a failed one,
-    /// but would adopt a stuck one. A paused or stopped listener waits on nothing, however long
-    /// their decoder has been parked.
-    pub fn waiter(&self) -> Waiter {
-        if self.owner() == DownloadOwner::Preload {
-            Waiter::Loader
-        } else if !self.shared.stalled.load(Acquire) {
-            Waiter::Nobody
-        } else if !self.shared.decoder_waits.load(Relaxed) || self.shared.cast_owned() {
-            Waiter::Loader
-        } else if self.governor.buffer_progress().is_playback_active() {
-            Waiter::Listener
-        } else {
-            Waiter::Nobody
-        }
-    }
-
-    pub fn set_retrying(&self, retrying: bool) {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.retrying = retrying;
-    }
-
-    /// The governor every chunk of this download waits on, whichever owner it has.
-    pub fn governor(&self) -> &GovernorHandle {
-        &self.governor
-    }
-
-    /// The token stopping this download, for the task filling the buffer to be raced
-    /// against it from the outside.
-    pub fn cancel_token(&self) -> CancellationToken {
-        self.shared.download.cancel.clone()
-    }
-
-    /// Take the pending restart target (if any). Returns the absolute byte offset
-    /// where the download should resume.
-    pub fn take_restart_target(&self) -> Option<u64> {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let target = inner.restart_target.take();
-        inner.restart_taken = target.or(inner.restart_taken);
-        target
-    }
-
-    /// Point the buffer at a new Range request starting at `new_offset`. True when that stream
-    /// continues the head (from its end, or from 0 over a server that ignored the Range), false
-    /// when it fills a window past it, which drops the previous window and keeps the head.
-    pub fn reset_for_range(&self, new_offset: u64) -> bool {
-        self.point_at(new_offset, true)
-    }
-
-    /// The same for a request that got no answer: the previous window is kept aside.
-    pub fn await_range(&self, new_offset: u64) -> bool {
-        self.point_at(new_offset, false)
-    }
-
-    fn point_at(&self, new_offset: u64, answered: bool) -> bool {
-        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
-        let continues_head = new_offset <= inner.head_end();
-        crate::vprintln3!(
-            "[BUFFER] point_at: {} -> {new_offset} | head={}KB continues_head={continues_head}",
-            inner.growing().1,
-            inner.data.len() / 1024,
-        );
-        let mut data = Vec::new();
-        match inner.window.take() {
-            Some(last) if answered => data = last.data,
-            Some(last) if !last.data.is_empty() => inner.aside = Some(last),
-            _ => {}
-        }
-        if answered {
-            inner.aside = None;
-        }
-        if continues_head {
-            inner.data.truncate(new_offset as usize);
-        } else {
-            data.clear();
-            inner.window = Some(Window {
-                base: new_offset,
-                data,
-            });
-        }
-        inner.finished = false;
-        inner.error = None;
-        inner.restart_taken = None;
-        self.shared.written.store(new_offset, Relaxed);
-        self.shared.cvar.notify_all();
-        continues_head
-    }
-
-    /// Wait for a restart request or cancellation (async).
-    pub async fn wait_for_restart_or_cancel(&self) {
-        loop {
-            {
-                let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if inner.restart_target.is_some() || inner.cancelled {
-                    return;
-                }
-            }
-            self.shared.async_notify.notified().await;
-        }
-    }
-
-    /// Check if a restart is pending without consuming it.
-    pub fn has_restart_pending(&self) -> bool {
-        let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.restart_target.is_some()
-    }
-}
-
-impl Drop for RamBufferWriter {
-    fn drop(&mut self) {
-        // If the download ended without finishing (cancelled mid-stream, an error
-        // path that returned, or a panic), retire the buffer; a reader blocked at
-        // the frontier bails instead of hanging. No-op once finished.
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.finished {
-            inner.cancelled = true;
-            self.shared.cancelled_atomic.store(true, Relaxed);
-            self.shared.cvar.notify_all();
-            self.shared.async_notify.notify_one();
-        }
-    }
-}
+#[cfg(test)]
+#[path = "../../../tests/unit/player/buffer.rs"]
+mod tests;
 
 #[cfg(test)]
-#[path = "../../tests/unit/player/buffer.rs"]
-mod tests;
+#[path = "../../../tests/unit/player/buffer/fixture.rs"]
+mod fixture;
