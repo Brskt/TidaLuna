@@ -1,6 +1,5 @@
 use super::output::AudioPipeline;
 use super::seek_epoch::SeekEpoch;
-use super::{DecodeCommand, DecodeEvent};
 use crate::player::buffer::{RamBuffer, ReadStop};
 use crate::player::packet_failure::{PacketFailure, classify_packet_failure};
 use crate::player::rewindable::rewindable;
@@ -8,13 +7,54 @@ use crate::player::source_format::SourceFormat;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
-use std::time::Duration;
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::formats::FormatOptions;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+
+mod push;
+mod seek;
+
+use push::{PushRun, push_until_settled};
+use seek::{SeekOutcome, do_decode_seek, seek_closure};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum DecodeCommand {
+    /// Target seconds plus the identity minted for this dispatch, echoed back untouched.
+    Seek(f64, u32),
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum DecodeEvent {
+    /// Track decoded to completion (EOF).
+    Finished,
+    /// Decode error (non-fatal, logged).
+    Error(String),
+    /// Bytes stopped arriving and never came back within `RamBuffer::read`'s own budget (six
+    /// cycles of a five second wait). Distinct from `Error`, which drops the cache entry and
+    /// moves the queue on, where a dead network is neither the track's fault nor a reason to
+    /// skip it. Distinct from `Finished` because announcing it as finished makes TIDAL advance.
+    NetworkStalled,
+    /// The read ended because someone asked it to (a retired reader, or a cancelled buffer).
+    /// Distinct from `Error`, which drops the cache entry and raises a media error: a stop the
+    /// control thread asked for has nothing to announce and nothing to destroy, the bytes being
+    /// good. Distinct from `Finished` because announcing a stop as finished makes TIDAL advance.
+    Stopped,
+    /// The answer to one dispatched seek. `position` travels with the event because
+    /// reading it back off `decoded_samples` at drain time is racy: ordinary decoding
+    /// advances that same counter. By the time the player drains the ack it has moved past
+    /// the landing point. `refused` says whether the decoder moved at all.
+    SeekComplete {
+        gen_id: u32,
+        position: f64,
+        refused: bool,
+    },
+}
 
 pub(super) struct DecodeThreadConfig {
     pub buffer: RamBuffer,
@@ -28,93 +68,6 @@ pub(super) struct DecodeThreadConfig {
     /// Retires this thread's reader. A field rather than a call the spawner has to remember:
     /// a decoder parked in a starved read answers no command, and whoever joins it waits.
     pub reader_cancel: Arc<AtomicBool>,
-}
-
-/// A command that ends a push, taken off the channel and owed to the caller. `Resume` is
-/// absent on purpose: it changes nothing while samples are still flowing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum PushInterrupt {
-    Stop,
-    Pause,
-    Seek(f64, u32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum PushOutcome {
-    /// Every sample reached the ring.
-    Drained,
-    /// The push stopped here, and this command is still unhandled. The count is how many
-    /// samples reached the ring; a producer that cannot replay its output needs it to know
-    /// what is left to deliver.
-    Interrupted(PushInterrupt, usize),
-}
-
-/// How long a push waits on a full ring before it looks again. The ring holds two seconds of
-/// audio, and a command ends the wait at once.
-const FULL_RING_WAIT: Duration = Duration::from_millis(100);
-
-/// The one path samples take to the ring. A push that cannot answer `Stop` leaves a decode
-/// thread nothing can retire, and both callers need that handling.
-fn push_samples(
-    samples: &[f32],
-    producer: &mut rtrb::Producer<f32>,
-    epoch: &SeekEpoch,
-    cmd_rx: &mpsc::Receiver<DecodeCommand>,
-    decoded_samples: &AtomicU64,
-    first_push_logged: &mut bool,
-) -> PushOutcome {
-    let mut offset = 0;
-    let mut received = None;
-    while offset < samples.len() {
-        if let Some(cmd) = received.take().or_else(|| cmd_rx.try_recv().ok()) {
-            let interrupt = match cmd {
-                DecodeCommand::Stop => Some(PushInterrupt::Stop),
-                DecodeCommand::Pause => Some(PushInterrupt::Pause),
-                DecodeCommand::Seek(time, gen_id) => Some(PushInterrupt::Seek(time, gen_id)),
-                DecodeCommand::Resume => None,
-            };
-            if let Some(interrupt) = interrupt {
-                return PushOutcome::Interrupted(interrupt, offset);
-            }
-        }
-
-        // Gated until the callback adopted the last seek: audio pushed before its drain would be
-        // drained with the old position's. The command poll above keeps running while gated.
-        if !epoch.caught_up() {
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
-        let available = producer.slots();
-        if available == 0 {
-            match cmd_rx.recv_timeout(FULL_RING_WAIT) {
-                Ok(cmd) => received = Some(cmd),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                // Nobody is left to send a `Stop`, and waiting again would return at once.
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return PushOutcome::Interrupted(PushInterrupt::Stop, offset);
-                }
-            }
-            continue;
-        }
-
-        let to_write = (samples.len() - offset).min(available);
-        match producer.write_chunk_uninit(to_write) {
-            Ok(chunk) => {
-                offset += chunk.fill_from_iter(samples[offset..offset + to_write].iter().copied());
-                decoded_samples.fetch_add(to_write as u64, Relaxed);
-                if !*first_push_logged {
-                    *first_push_logged = true;
-                    crate::vprintln!("[DECODE] First push to ring buffer: {} samples", to_write);
-                }
-            }
-            // Unreachable as called: the ring refuses only a count above the slots it re-reads
-            // for itself, `to_write` never exceeds the count read a line above, and only the
-            // consumer moves the head, always freeing more. Yielding rather than failing keeps
-            // that from becoming fatal.
-            Err(_) => std::thread::sleep(Duration::from_millis(1)),
-        }
-    }
-    PushOutcome::Drained
 }
 
 /// `None` when the OS refuses the thread, for the caller to report like any other pipeline
@@ -152,167 +105,6 @@ struct DecodeContext<'a> {
     decoded_samples: &'a AtomicU64,
     event_tx: &'a mpsc::Sender<DecodeEvent>,
     buffer: &'a RamBuffer,
-}
-
-/// Where the decoder stands right now, from the counter it shares with the ring. Used for
-/// the two outcomes that leave it untouched; the landing branch reports the timestamp the
-/// reader actually returned, which is exact at the source rate rather than the output one.
-fn undisturbed_position_secs(ctx: &DecodeContext) -> f64 {
-    let frames = ctx.decoded_samples.load(Relaxed) / ctx.output_channels.max(1) as u64;
-    frames as f64 / ctx.output_rate.max(1) as f64
-}
-
-/// Whether the seek moved the reader. A refusal leaves it exactly where it was, which is what
-/// tells a caller still holding unpushed samples that they are wanted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SeekOutcome {
-    Moved,
-    Refused,
-}
-
-/// Answer every generation one reader move stands for.
-///
-/// Each seek this move stands for gets one answer carrying its own generation, a folded one
-/// included, at the position reached. The player settles on the newest only (`seek_ack_gen`):
-/// folding never changes the answer it acts on.
-fn answer_seeks(
-    ctx: &DecodeContext,
-    gens: impl IntoIterator<Item = u32>,
-    position: f64,
-    refused: bool,
-) {
-    for gen_id in gens {
-        let _ = ctx.event_tx.send(DecodeEvent::SeekComplete {
-            gen_id,
-            position,
-            refused,
-        });
-    }
-}
-
-fn do_decode_seek(
-    time: f64,
-    gen_id: u32,
-    superseded: &[u32],
-    format: &mut dyn symphonia::core::formats::FormatReader,
-    decoder: &mut dyn AudioDecoder,
-    pipeline: &mut Option<AudioPipeline>,
-    ctx: &DecodeContext,
-) -> SeekOutcome {
-    // Folded generations answer first, in dispatch order, and the surviving one last: the order
-    // the seeks were asked in, as without folding.
-    let answered = || superseded.iter().copied().chain(std::iter::once(gen_id));
-    ctx.buffer.seek_taken(gen_id);
-    let seek_start = std::time::Instant::now();
-    let Some(time_pos) = symphonia::core::units::Time::try_from_secs_f64(time) else {
-        crate::vprintln!("[SEEK]   invalid seek target: {time}");
-        answer_seeks(ctx, answered(), undisturbed_position_secs(ctx), true);
-        return SeekOutcome::Refused;
-    };
-    let seek_to = SeekTo::Time {
-        time: time_pos,
-        track_id: Some(ctx.track_id),
-    };
-    match format.seek(SeekMode::Coarse, seek_to) {
-        Ok(seeked) => {
-            let seek_dur = seek_start.elapsed();
-            decoder.reset();
-            if let Some(p) = pipeline {
-                p.reset();
-            }
-            ctx.epoch.bump();
-            let actual_ts = seeked.actual_ts.get() as u64;
-            let out_ts = actual_ts * ctx.output_rate as u64 / ctx.source_rate as u64;
-            ctx.decoded_samples
-                .store(out_ts * ctx.output_channels as u64, Relaxed);
-            answer_seeks(
-                ctx,
-                answered(),
-                actual_ts as f64 / ctx.source_rate.max(1) as f64,
-                false,
-            );
-            let seek_ms = seek_dur.as_secs_f64() * 1000.0;
-            if seek_ms >= 1.0 {
-                crate::vprintln!("[SEEK]   decode: {:.0}ms (ts: {})", seek_ms, actual_ts);
-            } else {
-                crate::vprintln!(
-                    "[SEEK]   decode: {:.0}µs (ts: {})",
-                    seek_dur.as_micros(),
-                    actual_ts
-                );
-            }
-            SeekOutcome::Moved
-        }
-        Err(e) => {
-            answer_seeks(ctx, answered(), undisturbed_position_secs(ctx), true);
-            crate::vprintln!("[SEEK]   symphonia seek failed: {e}");
-            SeekOutcome::Refused
-        }
-    }
-}
-
-/// How a push of one buffer ended. `Paused` carries what the ring has not taken: neither the
-/// pipeline nor the reader hands those samples back a second time; dropping them here
-/// drops them for the track.
-#[derive(Debug, Clone, PartialEq)]
-enum PushRun {
-    Drained,
-    Stopped,
-    Paused(Vec<f32>),
-    /// A seek moved the reader, which makes what is left the old position's audio.
-    Moved,
-}
-
-/// Pushes a whole buffer and owns the retain-or-drop rule its callers kept diverging on: a
-/// refused seek leaves the reader on these samples and the rest still goes through; a moved
-/// one makes them the old position's; a pause owes them back. Seeking arrives as a closure so
-/// the rule can be exercised without a container to demux.
-fn push_until_settled(
-    samples: &[f32],
-    producer: &mut rtrb::Producer<f32>,
-    epoch: &SeekEpoch,
-    cmd_rx: &mpsc::Receiver<DecodeCommand>,
-    decoded_samples: &AtomicU64,
-    first_push_logged: &mut bool,
-    mut seek: impl FnMut(f64, u32) -> SeekOutcome,
-) -> PushRun {
-    let mut from = 0usize;
-    loop {
-        match push_samples(
-            &samples[from..],
-            producer,
-            epoch,
-            cmd_rx,
-            decoded_samples,
-            first_push_logged,
-        ) {
-            PushOutcome::Drained => return PushRun::Drained,
-            PushOutcome::Interrupted(PushInterrupt::Stop, _) => return PushRun::Stopped,
-            PushOutcome::Interrupted(PushInterrupt::Pause, written) => {
-                return PushRun::Paused(samples[from + written..].to_vec());
-            }
-            PushOutcome::Interrupted(PushInterrupt::Seek(time, gen_id), written) => {
-                if seek(time, gen_id) == SeekOutcome::Moved {
-                    return PushRun::Moved;
-                }
-                from += written;
-            }
-        }
-    }
-}
-
-/// The seek [`push_until_settled`] takes. Built fresh at each call site rather than held
-/// across the loop: the code between those calls uses the same reader, decoder and pipeline
-/// directly, and a value keeping all three borrowed would collide with every one of them.
-fn seek_closure<'a, 'c>(
-    format: &'a mut dyn symphonia::core::formats::FormatReader,
-    decoder: &'a mut dyn AudioDecoder,
-    pipeline: &'a mut Option<AudioPipeline>,
-    ctx: &'a DecodeContext<'c>,
-) -> impl FnMut(f64, u32) -> SeekOutcome + 'a {
-    // No folded generations here: this seek was taken mid-push, one at a time, and whatever is
-    // queued behind it is read by the command loop, which folds its own bursts.
-    move |time, gen_id| do_decode_seek(time, gen_id, &[], format, decoder, pipeline, ctx)
 }
 
 fn decode_loop(cfg: DecodeThreadConfig) {
@@ -801,5 +593,5 @@ fn decode_loop(cfg: DecodeThreadConfig) {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/player/thread/decode.rs"]
+#[path = "../../../../tests/unit/player/thread/decode.rs"]
 mod tests;

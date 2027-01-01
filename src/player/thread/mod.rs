@@ -15,6 +15,7 @@ use super::buffer::RamBuffer;
 use super::resume::ResumeStore;
 use super::track_identity::CommittedTrack;
 use super::{MediaFormatSnapshot, PlayerCommand, PlayerEvent};
+use decode::{DecodeCommand, DecodeEvent};
 use output::CrossfadeLink;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -69,42 +70,6 @@ pub(super) struct CrossfadeState {
     incoming_finished: bool,
     /// Raised by the preload record this fade was bound to when the page retires it.
     name_revoked: Arc<AtomicBool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum DecodeCommand {
-    /// Target seconds plus the identity minted for this dispatch, echoed back untouched.
-    Seek(f64, u32),
-    Pause,
-    Resume,
-    Stop,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum DecodeEvent {
-    /// Track decoded to completion (EOF).
-    Finished,
-    /// Decode error (non-fatal, logged).
-    Error(String),
-    /// Bytes stopped arriving and never came back within `RamBuffer::read`'s own budget (six
-    /// cycles of a five second wait). Distinct from `Error`, which drops the cache entry and
-    /// moves the queue on, where a dead network is neither the track's fault nor a reason to
-    /// skip it. Distinct from `Finished` because announcing it as finished makes TIDAL advance.
-    NetworkStalled,
-    /// The read ended because someone asked it to (a retired reader, or a cancelled buffer).
-    /// Distinct from `Error`, which drops the cache entry and raises a media error: a stop the
-    /// control thread asked for has nothing to announce and nothing to destroy, the bytes being
-    /// good. Distinct from `Finished` because announcing a stop as finished makes TIDAL advance.
-    Stopped,
-    /// The answer to one dispatched seek. `position` travels with the event because
-    /// reading it back off `decoded_samples` at drain time is racy: ordinary decoding
-    /// advances that same counter. By the time the player drains the ack it has moved past
-    /// the landing point. `refused` says whether the decoder moved at all.
-    SeekComplete {
-        gen_id: u32,
-        position: f64,
-        refused: bool,
-    },
 }
 
 /// The shared stream with what it plays on, dropped together: the identity cannot outlive it.
