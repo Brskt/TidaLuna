@@ -216,6 +216,13 @@ fn remap_channels(data: &[f32], src_ch: usize, out_ch: usize, output: &mut Vec<f
         return;
     }
 
+    // A headset in call mode has one channel: both sides of the track go to it.
+    if (src_ch, out_ch) == (2, 1) {
+        let (frames, _) = data.as_chunks::<2>();
+        output.extend(frames.iter().map(|[left, right]| (left + right) / 2.0));
+        return;
+    }
+
     for frame in data.chunks_exact(src_ch) {
         // Past the source's channels: a mono source repeats, a wider one is silent.
         let pad = if src_ch == 1 { frame[0] } else { 0.0 };

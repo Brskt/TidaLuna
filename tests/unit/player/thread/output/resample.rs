@@ -145,25 +145,20 @@ fn reset_drops_the_filter_history_a_seek_would_bleed() {
 }
 
 #[test]
-fn a_narrower_output_takes_the_first_channels_and_drops_the_rest() {
+fn an_output_of_one_channel_plays_both_sides() {
     let mut pipe = pipeline(2, 1);
-    // The tone on the left, silence on the right: truncation keeps the tone at full
-    // amplitude, where a downmix would halve it.
+    // The tone on the right alone: taking the first channel would lose it.
     let mut input = Vec::with_capacity(SRC_RATE as usize * 2);
     for f in 0..SRC_RATE as usize {
-        input.push((std::f32::consts::TAU * TONE_HZ * f as f32 / SRC_RATE as f32).sin());
         input.push(0.0);
+        input.push((std::f32::consts::TAU * TONE_HZ * f as f32 / SRC_RATE as f32).sin());
     }
     let out = run(&mut pipe, &input);
     let settled = &out[SETTLE_FRAMES..];
 
     let hz = dominant_hz(settled, 1, 0, OUT_RATE);
     assert!((hz - TONE_HZ).abs() < TONE_HZ * 0.02, "got {hz} Hz");
-    assert!(
-        peak(settled) > 0.9,
-        "peak {}: the channels were mixed, not taken",
-        peak(settled)
-    );
+    assert!((peak(settled) - 0.5).abs() < 0.05, "peak {}", peak(settled));
 }
 
 #[test]
