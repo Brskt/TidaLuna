@@ -1,4 +1,4 @@
-use crate::app_state::{Opener, open_in_os, web_url};
+use crate::platform::opener::{Opener, open_in_os, web_url};
 use crate::ui::activation::ACTIVATION;
 use cef::wrapper::message_router::{BrowserSideRouter, MessageRouterBrowserSideHandlerCallbacks};
 use cef::*;

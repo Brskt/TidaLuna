@@ -4,8 +4,9 @@
 
 use super::path_probe::DIALOG_PATHS;
 use super::{ipc_callback_err, ipc_callback_ok, park_query, take_ipc_callback};
-use crate::app_state::{IpcCallback, IpcMessage, Opener, Settle, open_in_os_then, safe_open_url};
+use crate::app_state::{IpcCallback, IpcMessage};
 use crate::platform::clipboard::WriteFault;
+use crate::platform::opener::{Opener, Settle, open_in_os_then, safe_open_url};
 use crate::state::{NotAdmitted, Pool};
 use crate::ui::activation::{ACTIVATION, Activation};
 use crate::ui::destination_dialog::{Native, Refusal, Request, choose_destination, classify};

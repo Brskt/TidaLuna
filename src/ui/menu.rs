@@ -1,4 +1,5 @@
-use crate::app_state::{Opener, eval_js, open_in_os, toggle_devtools, with_state};
+use crate::app_state::{eval_js, toggle_devtools, with_state};
+use crate::platform::opener::{Opener, open_in_os};
 use cef::*;
 
 pub(crate) fn about_dialog_js() -> String {

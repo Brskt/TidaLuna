@@ -1,5 +1,6 @@
-use crate::app_state::{AppState, IpcMessage, Opener, open_in_os, toggle_devtools, with_state};
+use crate::app_state::{AppState, IpcMessage, toggle_devtools, with_state};
 use crate::db::Setting;
+use crate::platform::opener::{Opener, open_in_os};
 use crate::ui::activation::ACTIVATION;
 use crate::ui::app_window::AppWindow;
 use crate::ui::flush::{FlushBatch, run_flush_batch, take_flush_batch};
@@ -114,7 +115,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
         "window.open_url" => {
             let url = msg.arg(0);
             if !url.is_empty() {
-                if let Some(parsed) = crate::app_state::safe_open_url(url) {
+                if let Some(parsed) = crate::platform::opener::safe_open_url(url) {
                     open_for_page("window.open_url", || parsed.as_str().to_owned());
                 } else {
                     crate::vprintln!("[IPC]    Blocked window.open_url: not https");
@@ -125,7 +126,7 @@ pub(crate) fn handle_window_ipc(msg: &IpcMessage) {
             let url = msg.arg(0);
             if !url.is_empty() {
                 let kind = crate::ui::nav::PageKind::classify(url);
-                let allowed = crate::app_state::safe_open_url(url).is_some()
+                let allowed = crate::platform::opener::safe_open_url(url).is_some()
                     && matches!(kind, crate::ui::nav::PageKind::AuthHost);
                 if allowed {
                     crate::vprintln!(

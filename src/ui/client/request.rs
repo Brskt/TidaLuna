@@ -1,4 +1,5 @@
-use crate::app_state::{Opener, open_in_os, with_state};
+use crate::app_state::with_state;
+use crate::platform::opener::{Opener, open_in_os};
 use crate::ui::nav::{self, NavigationPolicy, PageKind};
 use crate::ui::request_dispatch::{Dispatch, Inbound, Surface, refuse};
 use cef::wrapper::message_router::{BrowserSideRouter, MessageRouterBrowserSideHandlerCallbacks};
