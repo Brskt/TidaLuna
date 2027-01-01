@@ -1,4 +1,4 @@
-//! Tests for `src/logging.rs`, attached to it by `#[path]`.
+//! Tests for `src/logging/mod.rs`, attached to it by `#[path]`.
 
 use super::*;
 use std::fs;
@@ -61,102 +61,6 @@ fn hard_failures_write_at_level_zero_while_gated_logs_do_not() {
         !written.contains("gated-line-marker"),
         "a gated log must stay silent at level 0"
     );
-}
-
-/// `verr!` is never level-gated, so anything an untrusted caller can repeat reaches the disk at
-/// every level. The budget is what stands between a loop and the persistent log; its shape is the
-/// kernel's `___ratelimit`, where the flood's own next call past the window is what reports the
-/// drops and re-arms the burst.
-#[test]
-fn the_ungated_path_spends_a_burst_then_counts_what_it_drops() {
-    let state = AtomicU64::new(u64::from(ERR_BURST));
-    let missed = AtomicU32::new(0);
-
-    for _ in 0..ERR_BURST {
-        assert!(matches!(err_budget(0, &state, &missed), ErrBudget::Write));
-    }
-
-    for _ in 0..100 {
-        assert!(matches!(err_budget(0, &state, &missed), ErrBudget::Drop));
-    }
-    assert_eq!(missed.load(Ordering::Relaxed), 100);
-
-    assert!(matches!(
-        err_budget(ERR_INTERVAL_MS, &state, &missed),
-        ErrBudget::WroteAfterMissing(100)
-    ));
-    assert_eq!(
-        missed.load(Ordering::Relaxed),
-        0,
-        "the report clears what it reported"
-    );
-}
-
-/// A caller that trickles below the burst is never suppressed, however long it runs: each window
-/// it crosses re-arms the whole budget. Only a burst inside one window costs anything.
-#[test]
-fn a_slow_caller_never_spends_its_budget() {
-    let state = AtomicU64::new(u64::from(ERR_BURST));
-    let missed = AtomicU32::new(0);
-
-    for window in 0..50 {
-        let now = window * ERR_INTERVAL_MS;
-        assert!(matches!(
-            err_budget(now, &state, &missed),
-            ErrBudget::Write | ErrBudget::WroteAfterMissing(0)
-        ));
-    }
-    assert_eq!(missed.load(Ordering::Relaxed), 0);
-}
-
-/// `verr!` is reachable from CEF, request and audio threads at once, and the budget is what an
-/// untrusted caller races. Held as two atomics it leaked twice: a pair reading the last unit both
-/// subtracted and wrapped the cap away, a pair finding the window expired both took a write.
-/// Statistical, not deterministic: the compare-and-swap is what holds, this only guards it.
-#[test]
-fn a_contended_budget_never_grants_more_than_its_burst() {
-    const THREADS: u32 = 8;
-    const EACH: u32 = 500;
-    const ROUNDS: u32 = 20;
-
-    for _ in 0..ROUNDS {
-        let state = AtomicU64::new(u64::from(ERR_BURST));
-        let missed = AtomicU32::new(0);
-        let granted = AtomicU32::new(0);
-
-        std::thread::scope(|scope| {
-            for _ in 0..THREADS {
-                scope.spawn(|| {
-                    for _ in 0..EACH {
-                        // A fixed `now` keeps every call inside the one window under test, so any
-                        // grant past the burst is the race and not a legitimate re-arm.
-                        match err_budget(1, &state, &missed) {
-                            ErrBudget::Write | ErrBudget::WroteAfterMissing(_) => {
-                                granted.fetch_add(1, Ordering::Relaxed);
-                            }
-                            ErrBudget::Drop => {}
-                        }
-                    }
-                });
-            }
-        });
-
-        assert_eq!(
-            granted.load(Ordering::Relaxed),
-            ERR_BURST,
-            "the window granted more writes than its burst allows"
-        );
-        assert_eq!(
-            state.load(Ordering::Relaxed) & ERR_LEFT_MASK,
-            0,
-            "a wrapped budget reads as a huge remainder, not as a spent one"
-        );
-        assert_eq!(
-            missed.load(Ordering::Relaxed),
-            THREADS * EACH - ERR_BURST,
-            "every refused call owes the report a line"
-        );
-    }
 }
 
 /// Fails every write the way a stderr that outlived its pipe or its disk does.
@@ -423,48 +327,4 @@ fn a_panic_before_the_rotation_is_written_once_the_log_opens() {
     let early = log.find("thread 'early' panicked");
     let late = log.find("thread 'late' panicked");
     assert!(early.is_some() && late.is_some() && early < late, "{log}");
-}
-
-/// A plugin chooses the method, the URL and the channel name the log quotes. Any of them carrying
-/// a line break or a bidi override could forge a line the reader takes for the app's own.
-#[test]
-fn a_logged_line_cannot_carry_a_second_one() {
-    let breakers =
-        "a\nb\r\nc\rd\u{85}e\u{2028}f\u{2029}g\u{b}h\u{c}i\u{1b}[31mj\0k\u{202e}l\u{200b}m";
-    let line = compose_line(
-        OffsetDateTime::UNIX_EPOCH,
-        format_args!("[PLUGIN] {breakers}\ttab é 日本"),
-    );
-
-    let physical: Vec<&str> = line.trim_end_matches('\n').split('\n').collect();
-    assert!(
-        physical[0].starts_with("[00:00:00:000] [PLUGIN] a"),
-        "{line:?}"
-    );
-    for continuation in &physical[1..] {
-        assert!(continuation.starts_with("  | "), "{line:?}");
-    }
-    for raw in [
-        '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}', '\u{1b}', '\0', '\u{202e}',
-        '\u{200b}',
-    ] {
-        assert!(!line.contains(raw), "{raw:?} reached the log raw: {line:?}");
-    }
-    assert!(line.contains("\ttab é 日本\n"), "{line:?}");
-}
-
-/// A plugin chooses the channel name `[IPC] Refused {channel}` quotes, up to V8's string limit.
-#[test]
-fn a_plugin_chosen_string_cannot_make_a_line_longer_than_the_bound() {
-    let huge = "日\né".repeat(LINE_MAX);
-    let line = compose_line(
-        OffsetDateTime::UNIX_EPOCH,
-        format_args!("[IPC] Refused {huge}: no plugin"),
-    );
-
-    let marker = format!(" ...(cut at {LINE_MAX} bytes)\n");
-    assert!(line.ends_with(&marker), "{} bytes", line.len());
-    let args = line.len() - "[00:00:00:000] ".len() - marker.len();
-    // An escape or a continuation may overshoot the bound by one `\u{XXXXXX}` at most.
-    assert!(args <= LINE_MAX + 10, "{args} bytes");
 }

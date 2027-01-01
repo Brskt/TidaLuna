@@ -1,3 +1,10 @@
+mod budget;
+mod line;
+
+pub(crate) use line::{LINE_MAX, is_invisible_or_bidi};
+
+use budget::{ERR_BURST, ErrBudget, PROCESS_START, budget_now_ms, err_budget};
+use line::compose_line;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -164,71 +171,8 @@ pub fn vlog3(args: std::fmt::Arguments<'_>) {
     print_log(args);
 }
 
-/// Burst and window for the ungated path, taken from the Linux kernel's own `___ratelimit`
-/// defaults (`DEFAULT_RATELIMIT_BURST`, `DEFAULT_RATELIMIT_INTERVAL`) rather than chosen here.
-const ERR_BURST: u32 = 10;
-const ERR_INTERVAL_MS: u64 = 5_000;
-
-/// The monotonic origin the budget measures against. A wall clock would let a system-time change
-/// re-arm the burst or freeze it.
-static PROCESS_START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
-
-/// The window's start and the budget left move together in one word. Split across two atomics
-/// they could not: two callers reading a spent budget both subtracted and wrapped the count past
-/// `u32::MAX`, and two finding the window expired both granted a write. Budget in the low 16 bits.
-const ERR_LEFT_BITS: u32 = 16;
-const ERR_LEFT_MASK: u64 = (1 << ERR_LEFT_BITS) - 1;
-const ERR_WINDOW_MASK: u64 = u64::MAX >> ERR_LEFT_BITS;
-const _: () = assert!(ERR_BURST as u64 <= ERR_LEFT_MASK);
-
 static ERR_STATE: AtomicU64 = AtomicU64::new(ERR_BURST as u64);
 static ERR_MISSED: AtomicU32 = AtomicU32::new(0);
-
-/// What the ungated path owes one caller. Three outcomes, so a named enum: the report is a write
-/// as well, but one that has to carry what the silence cost.
-enum ErrBudget {
-    Write,
-    /// First write past a window that had been spent, naming the lines it swallowed.
-    WroteAfterMissing(u32),
-    Drop,
-}
-
-/// The rule, kept free of IO so the budget can be exercised without a sink. Nothing but the
-/// flood's own next call past a spent window ever reports what it dropped, which is what makes a
-/// timer unnecessary.
-fn err_budget(now_ms: u64, state: &AtomicU64, missed: &AtomicU32) -> ErrBudget {
-    // Masking keeps a saturated clock from shifting into the budget's own bits.
-    let now_ms = now_ms & ERR_WINDOW_MASK;
-    // One compare-and-swap settles both halves: roll the window, or claim a unit from the one
-    // standing. `try_update` retries until it wins: whoever succeeds is the only caller to
-    // have acted on the value it read, which a load followed by a separate subtract cannot promise.
-    let claimed = state.try_update(Ordering::Relaxed, Ordering::Relaxed, |packed| {
-        if now_ms.saturating_sub(packed >> ERR_LEFT_BITS) >= ERR_INTERVAL_MS {
-            return Some((now_ms << ERR_LEFT_BITS) | u64::from(ERR_BURST - 1));
-        }
-        // A plain decrement never borrows from the window, because the budget sits in the low bits.
-        if packed & ERR_LEFT_MASK > 0 {
-            return Some(packed - 1);
-        }
-        None
-    });
-    match claimed {
-        // The word this caller replaced says which of the two it did. Reading the pre-image beats
-        // a flag set inside the closure, which every retry would have to leave in step.
-        Ok(previous) if now_ms.saturating_sub(previous >> ERR_LEFT_BITS) >= ERR_INTERVAL_MS => {
-            ErrBudget::WroteAfterMissing(missed.swap(0, Ordering::Relaxed))
-        }
-        Ok(_) => ErrBudget::Write,
-        Err(_) => {
-            missed.fetch_add(1, Ordering::Relaxed);
-            ErrBudget::Drop
-        }
-    }
-}
-
-fn budget_now_ms() -> u64 {
-    u64::try_from(PROCESS_START.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
 
 /// A hard failure with no other user-facing channel: never gated by `LOGS`, and it opens the sink
 /// itself, so the trace survives at level 0. Being ungated is also what lets an untrusted caller
@@ -273,94 +217,6 @@ pub(crate) fn vlog_err_once(args: std::fmt::Arguments<'_>) {
     TEST_LINES.with(|lines| lines.borrow_mut().push(args.to_string()));
     ensure_file_sink();
     emit(&compose_line(local_now(), args));
-}
-
-/// One timestamped line, its newline included.
-///
-/// The newline belongs to the buffer, not to the call that writes it. Several
-/// processes of this app share one `console.log`, and `O_APPEND` makes each
-/// WRITE atomic, not each line: emitting the text and the newline separately
-/// interleaved four fifths of the lines under four concurrent writers.
-fn compose_line(now: OffsetDateTime, args: std::fmt::Arguments<'_>) -> String {
-    let mut line = format!(
-        "[{:02}:{:02}:{:02}:{:03}] ",
-        now.hour(),
-        now.minute(),
-        now.second(),
-        now.millisecond(),
-    );
-    let mut sink = LineSink {
-        start: line.len(),
-        out: &mut line,
-        full: false,
-    };
-    let written = std::fmt::Write::write_fmt(&mut sink, args);
-    if sink.full {
-        line.push_str(&format!(" ...(cut at {LINE_MAX} bytes)"));
-    } else {
-        // Short of the bound the sink never fails: an `Err` comes from a broken `Display`, which
-        // `format!` also treats as a bug.
-        written.expect("a Display implementation returned an error");
-    }
-    line.push('\n');
-    line
-}
-
-/// The most one line's arguments may write, as journald's `LineMax`. A plugin picks many of the
-/// strings logged, and a channel name can be hundreds of megabytes long.
-pub(crate) const LINE_MAX: usize = 48 << 10;
-
-/// Where the arguments of a line are written. A physical line of the log starts with a timestamp
-/// only when `compose_line` made it: a plugin's method, URL or channel name cannot forge one.
-struct LineSink<'a> {
-    out: &'a mut String,
-    /// Where the arguments begin, after the timestamp.
-    start: usize,
-    full: bool,
-}
-
-/// Marks the continuation of a value that spans several lines, such as a JS stack.
-const CONTINUATION: &str = "  | ";
-
-impl std::fmt::Write for LineSink<'_> {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        for c in text.chars() {
-            // Failing stops the formatter as well: a `{:?}` of a huge value would otherwise go on
-            // escaping it piece by piece into a line that keeps none of it.
-            if self.out.len() - self.start >= LINE_MAX {
-                self.full = true;
-                return Err(std::fmt::Error);
-            }
-            match c {
-                '\n' => {
-                    self.out.push('\n');
-                    self.out.push_str(CONTINUATION);
-                }
-                '\t' => self.out.push('\t'),
-                c if c.is_control() => self.out.extend(c.escape_default()),
-                c if is_invisible_or_bidi(c) => self.out.extend(c.escape_unicode()),
-                c => self.out.push(c),
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Format characters a terminal does not show but obeys: bidi overrides reorder the line, line
-/// separators break it, zero-width ones hide text inside it.
-pub(crate) fn is_invisible_or_bidi(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
 }
 
 fn local_now() -> OffsetDateTime {
@@ -704,5 +560,5 @@ fn rotate_console_log(data_dir: &Path) {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/logging.rs"]
+#[path = "../../tests/unit/logging.rs"]
 mod tests;
