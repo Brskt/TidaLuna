@@ -15,6 +15,7 @@ use super::buffer::RamBuffer;
 use super::resume::ResumeStore;
 use super::track_identity::CommittedTrack;
 use super::{MediaFormatSnapshot, PlayerCommand, PlayerEvent};
+use crossfade::CrossfadeState;
 use decode::{DecodeCommand, DecodeEvent};
 use output::CrossfadeLink;
 use std::collections::VecDeque;
@@ -32,45 +33,6 @@ use super::exclusive::ExclusiveHandle;
 /// the drain check calls the ring empty: longer than a device buffer of the size cpal is asked for.
 /// On the sound server, `OutputStream::held` can make that wait longer.
 const IDLE_POLL: Duration = Duration::from_millis(250);
-
-/// The incoming track during a fade. Held in ONE `Option` rather than doubling
-/// every per-track field, and with its OWN event channel: the shared
-/// `decode_event_rx` carries no stream tag; a second producer on it would make
-/// every event ambiguous.
-pub(super) struct CrossfadeState {
-    cmd_tx: mpsc::Sender<DecodeCommand>,
-    /// Kept, not dropped. Without it the promoted decoder can never report
-    /// `SeekComplete` (pinning `seeking` forever and leaving cpal muted) nor
-    /// `Finished` (leaving the track with no completion path).
-    event_rx: mpsc::Receiver<DecodeEvent>,
-    handle: Option<std::thread::JoinHandle<()>>,
-    reader_cancel: Arc<AtomicBool>,
-    decoded: Arc<AtomicU64>,
-    /// The incoming track and the load generation it was validated under, as ONE value handed
-    /// over already paired by `peek_next_track`, so there is no second read to race. Held as two
-    /// fields, the track was validated at the top of `arm_crossfade` and the generation sampled
-    /// again at the bottom: a load minting one in between stamped this track with a generation
-    /// belonging to a different one, which every replay guard passes. Promotion publishes the
-    /// pair untouched, a stale stamp refusing the replay, which is the safe direction.
-    next: crate::state::RetainedTrack,
-    /// The source publication this fade leaves. A load published since then owns the slot.
-    armed_over: crate::state::Publication,
-    buffer: RamBuffer,
-    /// The disk entry `buffer` was read from, `None` for the preload record's own bytes.
-    cached: Option<crate::player::cache::Generation>,
-    /// Probed at arm time and carried; promotion rebases the clock and the
-    /// format badge without a second probe. Both must keep describing the outgoing
-    /// track until the swap is final.
-    duration: f64,
-    media_format: Option<MediaFormatSnapshot>,
-    /// The incoming track reached its end DURING the overlap, i.e. it is shorter
-    /// than the fade. Its `Finished` is consumed by the fade's own drain, and
-    /// promotion has to replay what that event would have done: complete the track
-    /// and store its ciphertext.
-    incoming_finished: bool,
-    /// Raised by the preload record this fade was bound to when the page retires it.
-    name_revoked: Arc<AtomicBool>,
-}
 
 /// The shared stream with what it plays on, dropped together: the identity cannot outlive it.
 struct OpenStream {
